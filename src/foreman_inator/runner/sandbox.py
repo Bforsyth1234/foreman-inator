@@ -61,8 +61,13 @@ What the generated profile allows (``render_profile``):
   shared ``packed-refs`` stays read-only).
 * Network: ``none`` = nothing (DNS fails too); with ``proxy_port`` set, outbound TCP to
   that loopback port only; ``listen_loopback`` lets a server (``opencode serve``) bind and
-  accept on loopback; ``allow`` (``sandbox_network = "allow"`` for a repo) = all network
-  plus the DNS and certificate-trust services.
+  accept on loopback; ``loopback`` (``sandbox_network = "loopback"`` for a repo) = bind,
+  accept and connect on loopback only, any port, no DNS and no other host (a test suite
+  that starts its own fake servers); ``allow`` (``sandbox_network = "allow"``) = all
+  network plus the DNS and certificate-trust services.
+* Nesting: a process that is already sandboxed (``sandbox_check``) cannot apply another
+  ``(deny default)`` profile, so ``SeatbeltBackend.available()`` is False there; ``on``
+  policies then fail closed and tests that need the real ``sandbox-exec`` skip.
 
 ``child_env`` moves HOME, TMPDIR and tool caches into the scratch dir and puts
 ``<scratch>/bin`` first on PATH (also in login shells, through the scratch HOME's
@@ -88,7 +93,9 @@ sandboxed, and the worker's own git calls in the worktree run outside it; with
 ``sandbox_network = "allow"`` code can send whatever it can read (the worktree) anywhere;
 a process can add or rewrite loose objects in the repo's shared mirror (content-addressed,
 so git detects a damaged one, but it could break another attempt of the same repo);
-local processes can connect to a port the sandboxed server listens on; the writer can
+local processes can connect to a port the sandboxed server listens on; with
+``sandbox_network = "loopback"`` check code can reach any local server (the model proxy,
+the metrics pages, a local model server); the writer can
 send anything it reads in the worktree to the proxy, which forwards only model calls.
 """
 
@@ -108,9 +115,9 @@ from pathlib import Path
 from typing import Any, Literal, Protocol
 
 Mode = Literal["on", "off"]
-Network = Literal["none", "allow"]
+Network = Literal["none", "loopback", "allow"]
 MODES: tuple[str, ...] = ("on", "off")
-NETWORKS: tuple[str, ...] = ("none", "allow")
+NETWORKS: tuple[str, ...] = ("none", "loopback", "allow")
 
 SANDBOX_EXEC = "/usr/bin/sandbox-exec"
 PROFILE_VERSION = 1
@@ -838,7 +845,9 @@ def _network(policy: Policy) -> list[str]:
         out += _rule("allow", "mach-lookup", _globals(NETWORK_MACH_SERVICES))
     if policy.proxy_port is not None:
         out.append(f'(allow network-outbound (remote ip "localhost:{int(policy.proxy_port)}"))')
-    if policy.listen_loopback:
+    if policy.network == "loopback":
+        out.append('(allow network-outbound (remote ip "localhost:*"))')
+    if policy.listen_loopback or policy.network == "loopback":
         out += [
             '(allow network-bind (local ip "localhost:*"))',
             '(allow network-inbound (local ip "localhost:*"))',
@@ -870,7 +879,9 @@ class SeatbeltBackend:
         self.platform = sys.platform if platform is None else platform
 
     def available(self) -> bool:
-        return self.platform == "darwin" and os.access(self.sandbox_exec, os.X_OK)
+        return (
+            self.platform == "darwin" and os.access(self.sandbox_exec, os.X_OK) and not in_sandbox()
+        )
 
     def wrap(self, argv: Sequence[str], policy: Policy) -> list[str]:
         if not argv:
@@ -878,10 +889,34 @@ class SeatbeltBackend:
         if not self.available():
             raise SandboxUnavailable(
                 f'sandbox = "on" but {self.sandbox_exec} is not usable on this machine '
-                f'({self.platform}); the attempt was not run. Set sandbox = "off" in '
+                f"({self.platform}{', already inside a sandbox' if in_sandbox() else ''}); "
+                'the attempt was not run. Set sandbox = "off" in '
                 "config.toml only if you accept running model-written code unsandboxed."
             )
         return [self.sandbox_exec, "-p", render_profile(policy), "--", *argv]
+
+
+def in_sandbox() -> bool:
+    """True when this process already runs under a Seatbelt sandbox, where applying a
+    ``(deny default)`` profile again fails ("sandbox_apply: Operation not permitted").
+    Asks libsystem's ``sandbox_check(pid, NULL, 0)``; False off macOS or if the call is
+    missing."""
+    if sys.platform != "darwin":
+        return False
+    return _sandbox_check()
+
+
+@functools.cache
+def _sandbox_check() -> bool:
+    import ctypes
+
+    try:
+        fn = ctypes.CDLL("/usr/lib/libSystem.B.dylib").sandbox_check
+    except (OSError, AttributeError):
+        return False
+    fn.restype = ctypes.c_int
+    fn.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int]
+    return bool(fn(os.getpid(), None, 0))
 
 
 _backend: Backend = SeatbeltBackend()
@@ -973,7 +1008,7 @@ def child_env(policy: Policy | None, base_path: str | None = None) -> dict[str, 
     if policy.sdkroot is not None:
         env["SDKROOT"] = str(policy.sdkroot)
     env["npm_config_update_notifier"] = "false"
-    if policy.network == "none" and not policy.outbound_ports:
+    if policy.network != "allow" and not policy.outbound_ports:
         env["UV_OFFLINE"] = "1"
         env["npm_config_offline"] = "true"
     return env
@@ -1053,6 +1088,8 @@ def describe(
     else:
         opened = sorted(r for r, n in (networks or {}).items() if n == "allow")
         extra = f"; network open for {', '.join(opened)}" if opened else ""
+        local = sorted(r for r, n in (networks or {}).items() if n == "loopback")
+        extra += f"; loopback only for {', '.join(local)}" if local else ""
         line = f"Sandbox: on ({SeatbeltBackend.name}){extra}."
     if installs is None:
         return line

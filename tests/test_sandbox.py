@@ -227,6 +227,16 @@ def test_network_allow_opens_everything(tmp_path):
     assert "(allow network*)" in net
 
 
+def test_network_loopback_is_localhost_only(tmp_path):
+    net = sb.render_profile(_plain_policy(tmp_path, network="loopback")).split(";; network")[1]
+    assert '(allow network-outbound (remote ip "localhost:*"))' in net
+    assert '(allow network-bind (local ip "localhost:*"))' in net
+    assert '(allow network-inbound (local ip "localhost:*"))' in net
+    assert "(allow network*)" not in net
+    assert '"*:' not in net and "mach-lookup" not in net  # no other host, no DNS
+    assert sb.child_env(_plain_policy(tmp_path, network="loopback"), "")["UV_OFFLINE"] == "1"
+
+
 def test_git_steering_files_are_never_writable(tmp_path):
     git = sb.GitAccess(protected=(tmp_path / "wt" / ".git", tmp_path / "m" / "commondir"))
     text = sb.render_profile(_plain_policy(tmp_path, git=git))
@@ -292,7 +302,8 @@ def test_verify_run_fails_closed_before_running_anything(tmp_path):
     assert not marker.exists()
 
 
-def test_wrap_shape(tmp_path):
+def test_wrap_shape(tmp_path, monkeypatch):
+    monkeypatch.setattr(sb, "in_sandbox", lambda: False)  # also when the suite is sandboxed
     backend = SeatbeltBackend(sandbox_exec="/bin/echo", platform="darwin")
     argv = backend.wrap(["npm", "test"], _plain_policy(tmp_path))
     assert argv[0] == "/bin/echo" and argv[1] == "-p" and argv[3:] == ["--", "npm", "test"]
@@ -360,6 +371,7 @@ def test_active_policy_is_scoped(tmp_path):
 def test_describe_for_status_and_pr():
     assert "OFF" in sb.describe("off")
     assert sb.describe("on", {"a/b": "allow", "c/d": "none"}).endswith("network open for a/b.")
+    assert sb.describe("on", {"a/b": "loopback"}).endswith("loopback only for a/b.")
 
 
 # --------------------------------------------------------------------------- discovery (everywhere)
@@ -417,6 +429,8 @@ def test_config_sandbox_defaults_on_and_round_trips():
     assert cfg.sandbox == "off" and cfg.sandbox_network_for("you/project") == "allow"
     again = config_mod.from_dict(config_mod.to_dict(cfg))
     assert again == cfg and hash(again) == hash(cfg)
+    cfg = config_mod.from_dict({"sandbox_network": {"a/b": "loopback"}})
+    assert cfg.sandbox_network_for("a/b") == "loopback"
 
 
 @pytest.mark.parametrize(
@@ -574,6 +588,43 @@ def test_network_allow_opens_outbound(att):
         assert res == {"loopback": "ok"}
     finally:
         other.close()
+
+
+@macos
+def test_network_loopback_reaches_any_local_port_but_nothing_outside(att):
+    a, b = Listener(), Listener()
+    try:
+        res = run_probe(
+            att,
+            att.policy(network="loopback"),
+            {
+                "a": ["connect", "127.0.0.1", a.port],
+                "b": ["connect", "127.0.0.1", b.port],
+                "outside": ["connect", "192.0.2.1", 9],  # TEST-NET-1, see above
+            },
+        )
+        assert res == {"a": "ok", "b": "ok", "outside": "EPERM"}
+    finally:
+        a.close()
+        b.close()
+
+
+@macos
+def test_already_sandboxed_process_reports_the_backend_unavailable():
+    """A test suite run by the worker's verify step is itself sandboxed and cannot nest a
+    (deny default) profile, so the real-sandbox tests must skip there, and an ``on``
+    policy must fail closed instead of exiting 71."""
+    code = (
+        "from foreman_inator.runner import sandbox as sb\n"
+        "print(sb.in_sandbox(), sb.SeatbeltBackend().available())"
+    )
+    outer = subprocess.run(
+        [sb.SANDBOX_EXEC, "-p", "(version 1)(allow default)", sys.executable, "-c", code],
+        capture_output=True, text=True, timeout=60,
+    )  # fmt: skip
+    assert outer.returncode == 0, outer.stderr
+    assert outer.stdout.split() == ["True", "False"]
+    assert not sb.in_sandbox() and SeatbeltBackend().available()
 
 
 @macos

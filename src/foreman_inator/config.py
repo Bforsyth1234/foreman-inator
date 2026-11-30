@@ -55,7 +55,8 @@ Layout (every key optional; missing keys take the defaults below)::
     fork_budget_usd = 1.0        # #18: cloud spend one `fman replay --fork` may use
     fork_writer_timeout_s = 1200 # #18: one fork's writer session
 
-    [sandbox_network]    # per repo: "allow" opens outbound network for its verify + checks
+    [sandbox_network]    # per repo: "allow" opens outbound network for its verify + checks;
+                         # "loopback" allows localhost only (tests with fake servers)
     "you/project" = "none"
 
     [sandbox_install]    # per repo (#45): "off" skips the dependency-install step
@@ -115,7 +116,7 @@ MAX_PARALLEL_PER_REPO = 16
 DEFAULT_MAX_OPEN_PRS_PER_REPO = 5
 MAX_OPEN_PRS_PER_REPO = 100
 SANDBOX_MODES = ("on", "off")
-SANDBOX_NETWORKS = ("none", "allow")
+SANDBOX_NETWORKS = ("none", "loopback", "allow")
 SANDBOX_INSTALLS = ("on", "off")
 #: #58 per-attempt limits (``spend.Spend`` re-exports them as ``DEFAULT_ATTEMPT_*``).
 DEFAULT_ATTEMPT_BUDGET_USD = 1.50
@@ -526,7 +527,8 @@ class Config:
         return (*self.models, self.embedder())
 
     def sandbox_network_for(self, repo: str) -> str:
-        """``"allow"`` or ``"none"``: the verify/check network for ``repo`` (#40)."""
+        """``"allow"``, ``"loopback"`` or ``"none"``: the verify/check network for
+        ``repo`` (#40)."""
         lowered = {k.lower(): v for k, v in self.sandbox_network}
         return lowered.get(repo.lower(), "none")
 
