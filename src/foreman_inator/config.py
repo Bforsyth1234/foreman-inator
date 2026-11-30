@@ -120,7 +120,7 @@ SANDBOX_NETWORKS = ("none", "loopback", "allow")
 SANDBOX_INSTALLS = ("on", "off")
 #: #58 per-attempt limits (``spend.Spend`` re-exports them as ``DEFAULT_ATTEMPT_*``).
 DEFAULT_ATTEMPT_BUDGET_USD = 1.50
-DEFAULT_ATTEMPT_MAX_INPUT_TOKENS_CLOUD = 1_500_000
+DEFAULT_ATTEMPT_MAX_INPUT_TOKENS_CLOUD = 3_000_000
 DEFAULT_ATTEMPT_MAX_INPUT_TOKENS_LOCAL = 4_000_000
 #: #71: chat sessions' monthly sub-cap (``spend_caps.chat_monthly_usd``), option C.
 DEFAULT_CHAT_MONTHLY_USD = 20.0
