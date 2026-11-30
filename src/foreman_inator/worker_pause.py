@@ -100,6 +100,7 @@ class PauseSteps:
         body = self.spend.approval_comment(ticket, refusal)
         self.post_once(ticket, key, body, name="spend_paused")  # type: ignore[attr-defined]
         self.store.flag_ticket(ticket.id, refusal.flag_reason)
+        self.spend.note_pause(ticket.id, refusal)
         self.spend.clear_refusals(ticket.id)
         log.info(
             "ticket %d: paused at the %s spend cap; waits for `fman approve-spend %d`",
