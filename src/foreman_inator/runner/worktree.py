@@ -624,23 +624,54 @@ class RepoMirror:
         (ab:pair ``side="b"``: ``fman/issue-<n>-b/a<attempt>``, #16).
 
         ``start_point`` (a commit or ``origin/fman/...``) starts the branch from earlier
-        work instead, while diffs stay measured against the base branch's commit. A stale
-        worktree or branch for the same attempt is replaced.
+        work instead, while diffs stay measured against the base branch's commit. When the
+        base branch has moved past that work's base, the work is carried onto the current
+        base (a squash merge, committed) so the attempt gets the base's fixes; if that
+        conflicts, the branch starts from ``start_point`` as it is. A stale worktree or
+        branch for the same attempt is replaced.
         """
         branch = check_branch(branch_name(issue, attempt, side))
         if fetch or not self._mirror_ok():
             self.ensure(token)
         base_sha = self.resolve(base_branch)
         start_sha = self.resolve(start_point) if start_point else base_sha
+        stale = start_sha != base_sha and not self._is_ancestor(base_sha, start_sha)
         path = self.attempt_path(issue, attempt, side=side)
         self._remove_path(path)
         self._delete_local_branch(branch)
+        first = base_sha if stale else start_sha
         _git(
-            ["worktree", "add", "-q", "--no-track", "-b", branch, str(path), start_sha],
+            ["worktree", "add", "-q", "--no-track", "-b", branch, str(path), first],
             cwd=self.mirror_path,
         )
+        if stale and not self._carry_onto_base(path, start_sha, base_sha):
+            _git(["checkout", "-q", "-B", branch, start_sha], cwd=path)
         _write_base(path, base_sha)
         return Worktree(self, path, branch, base_sha, can_push=True)
+
+    def _is_ancestor(self, ancestor: str, sha: str) -> bool:
+        args = ["merge-base", "--is-ancestor", ancestor, sha]
+        return _git(args, cwd=self.mirror_path, check=False).returncode == 0
+
+    def _carry_onto_base(self, path: Path, start_sha: str, base_sha: str) -> bool:
+        """Squash ``start_sha``'s own change (since its merge base with ``base_sha``) onto
+        the worktree at ``base_sha`` and commit it. False, with the worktree reset, when
+        git cannot do it cleanly (a conflict)."""
+        ident = self.identity
+        env = {
+            "GIT_AUTHOR_NAME": ident.name,
+            "GIT_AUTHOR_EMAIL": ident.email,
+            "GIT_COMMITTER_NAME": ident.name,
+            "GIT_COMMITTER_EMAIL": ident.email,
+        }
+        merge = _git(["merge", "--squash", "-q", start_sha], cwd=path, env=env, check=False)
+        if merge.returncode != 0:
+            _git(["reset", "-q", "--hard", base_sha], cwd=path, check=False)
+            return False
+        if _git(["diff", "--cached", "--quiet"], cwd=path, check=False).returncode != 0:
+            msg = f"Carry earlier attempts' work ({start_sha[:12]}) onto {base_sha[:12]}"
+            _git(["commit", "-q", "--no-verify", "-m", msg], cwd=path, env=env)
+        return True
 
     @_locked
     def replay_onto_base(

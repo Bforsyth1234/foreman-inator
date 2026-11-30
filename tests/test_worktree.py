@@ -225,6 +225,48 @@ def test_start_point_continues_previous_attempt(mgr, origin, token):
     assert a2.changed_files() == ["one.py"]  # diff is the PR's whole change vs base
 
 
+def _advance_trunk(tmp_path: Path, origin: dict, name: str, text: str) -> str:
+    """A new commit on origin's trunk (someone merged a PR), from the fixture's seed."""
+    seed = tmp_path / "seed"
+    (seed / name).write_text(text)
+    git("add", "-A", cwd=seed)
+    git("commit", "-q", "--no-gpg-sign", "-m", f"edit {name}", cwd=seed)
+    git("push", "-q", origin["url"], "trunk", cwd=seed)
+    return git("rev-parse", "HEAD", cwd=seed)
+
+
+def test_start_point_is_carried_onto_a_moved_base(mgr, origin, token, tmp_path):
+    """Seen live (ticket 36): retries built on attempt 98's branch forever, so a sandbox
+    fix merged to the base never reached the attempts' worktrees."""
+    a1 = mgr.create("acme/widgets", "trunk", 6, 1, clone_url=origin["url"], token=token)
+    (a1.path / "one.py").write_text("1\n")
+    a1.commit_all("a1")
+    a1.push(token)
+    moved = _advance_trunk(tmp_path, origin, "fix.py", "fixed\n")
+    a2 = mgr.create("acme/widgets", "trunk", 6, 2, clone_url=origin["url"], token=token,
+                    start_point="origin/fman/issue-6/a1")  # fmt: skip
+    assert a2.base_sha == moved
+    assert (a2.path / "fix.py").read_text() == "fixed\n"  # the base's fix is there
+    assert (a2.path / "one.py").read_text() == "1\n"  # and the earlier work
+    assert a2.changed_files() == ["one.py"]
+    git("merge-base", "--is-ancestor", moved, "HEAD", cwd=a2.path)
+    assert git("status", "--porcelain", cwd=a2.path) == ""  # carried work is committed
+
+
+def test_start_point_that_conflicts_with_the_moved_base_is_kept_as_is(mgr, origin, token, tmp_path):
+    a1 = mgr.create("acme/widgets", "trunk", 7, 1, clone_url=origin["url"], token=token)
+    (a1.path / "app.py").write_text("def hello():\n    return 'from the attempt'\n")
+    a1.commit_all("a1")
+    a1.push(token)
+    a1_sha = git("rev-parse", "HEAD", cwd=a1.path)
+    _advance_trunk(tmp_path, origin, "app.py", "def hello():\n    return 'from trunk'\n")
+    a2 = mgr.create("acme/widgets", "trunk", 7, 2, clone_url=origin["url"], token=token,
+                    start_point="origin/fman/issue-7/a1")  # fmt: skip
+    assert git("rev-parse", "HEAD", cwd=a2.path) == a1_sha  # as before this change
+    assert "from the attempt" in (a2.path / "app.py").read_text()
+    assert git("status", "--porcelain", cwd=a2.path) == ""
+
+
 # ----------------------------------------------------------------------------- token handling
 
 
