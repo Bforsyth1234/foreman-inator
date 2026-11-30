@@ -331,7 +331,10 @@ class Worktree:
         with tempfile.TemporaryDirectory(prefix="fman-index-") as tmp:
             index = Path(tmp) / "index"
             if git_index.exists():
-                shutil.copyfile(git_index, index)
+                # copy2 keeps the index's mtime: git treats an entry written in the
+                # index's own second as "racy" and compares its content. A fresh mtime
+                # made a same-size edit in that second invisible (CI, whole-second git).
+                shutil.copy2(git_index, index)
             env = {"GIT_INDEX_FILE": str(index)}
             _git(["add", "-A"], cwd=self.path, env=env)
             return _git(

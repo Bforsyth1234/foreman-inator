@@ -7,6 +7,7 @@ import os
 import secrets
 import shutil
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -416,3 +417,23 @@ def test_scratch_name_and_mirror_required(mgr, origin):
         mirror.scratch(origin["first"], "x")
     with pytest.raises(ValueError):
         mirror.scratch(origin["first"], "../x")
+
+
+def test_same_size_edit_in_the_same_second_is_seen(mgr, origin, token):
+    """CI (macOS runner, 2026-11-30): writing ``x = 1`` over ``x = 0`` right after the
+    worktree was made gave ``changed_files() == []``. ``_diff`` copied the index with a
+    new mtime, so git no longer saw the entry as "racy" (written in the index's second)
+    and trusted its stat data. ``core.checkStat = minimal`` (whole seconds and size)
+    plus pinned times make that deterministic here."""
+    wt = mgr.create("acme/widgets", "trunk", 11, 1, clone_url=origin["url"], token=token)
+    git("config", "core.checkStat", "minimal", cwd=wt.path)
+    git("config", "core.trustctime", "false", cwd=wt.path)
+    app = wt.path / "app.py"
+    checked_out = app.stat().st_mtime_ns  # what the index entry recorded
+    app.write_text(app.read_text().replace("hi", "ho"))  # same size
+    index = Path(git("rev-parse", "--git-path", "index", cwd=wt.path))
+    index = index if index.is_absolute() else wt.path / index
+    os.utime(app, ns=(checked_out, checked_out))  # same stat as the index entry
+    os.utime(index, ns=(checked_out, checked_out))  # index written in that second
+    time.sleep(1.1)  # a copy made now has a later mtime than the entry
+    assert wt.changed_files() == ["app.py"]
