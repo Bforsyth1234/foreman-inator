@@ -342,6 +342,16 @@ def test_launch_writer_passes_the_configured_timeout(tmp_path):
     )
     AttemptSteps._launch_writer(stub, ticket=None, worktree=tmp_path, attempt_id=1, prompt="p")
     assert seen["timeout"] == 2700.0
+    # The worker passes ``timeout=self.attempt_timeout``, None in production: the config
+    # still applies (seen live: every attempt stopped at the driver's 1200s default).
+    AttemptSteps._launch_writer(
+        stub, ticket=None, worktree=tmp_path, attempt_id=1, prompt="p", timeout=None
+    )
+    assert seen["timeout"] == 2700.0
+    AttemptSteps._launch_writer(  # an explicit timeout (tests) still wins
+        stub, ticket=None, worktree=tmp_path, attempt_id=1, prompt="p", timeout=5.0
+    )
+    assert seen["timeout"] == 5.0
 
 
 # --------------------------------------------------------------------------- #52 wire
