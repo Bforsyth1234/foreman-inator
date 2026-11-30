@@ -82,7 +82,9 @@ class SandboxSteps:
     ) -> sandbox.Policy:
         """The policy for one launch: ``wt_path`` read/write, its own scratch dir, and the
         network the launch point gets (writer: none but the proxy port, which the
-        OpenCode driver fills in from the proxy URL)."""
+        OpenCode driver fills in from the proxy URL; for a ``"loopback"`` repo also
+        loopback, so the tests the writer runs itself can reach their fake servers. An
+        ``"allow"`` repo's writer still gets no outbound network)."""
         plan = None if writer else self._install_plan(t)
         if self.config.sandbox == "off":  # no discovery work: every launch runs as is
             return sandbox.Policy(
@@ -92,7 +94,9 @@ class SandboxSteps:
                 install=plan,
             )
         scratch = self._sandbox_scratch(key)
-        network = "none" if writer else self.config.sandbox_network_for(t.repo)
+        network = self.config.sandbox_network_for(t.repo)
+        if writer and network != "loopback":
+            network = "none"
         reads: list[Path] = []
         if self.config.sandbox_install_for(t.repo) == "on":
             cache = install.cache_root(t.repo)
