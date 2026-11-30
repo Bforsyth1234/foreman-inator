@@ -92,8 +92,13 @@ the model proxy. Repos not listed get `"none"`.
 
 ```toml
 [sandbox_network]
-"owner/name" = "allow"   # or "none"
+"owner/name" = "allow"   # or "loopback", or "none"
 ```
+
+`"loopback"` lets the checks bind, accept and connect on localhost (any port)
+and nothing else: no DNS, no other host. Use it for a test suite that starts its
+own fake servers on 127.0.0.1. Check code can then reach any local server,
+including the model proxy and the metrics pages.
 
 `"allow"` is needed today for a repo whose checks install dependencies (todo
 #45). It also lets check code send anything it can read.
