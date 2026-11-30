@@ -596,3 +596,23 @@ def test_raises_the_real_setup_failed_when_slot_a_module_is_there(tmp_path):
         w.prepare_worktree(_Ticket(), 4, att.wt)
     assert err.value.flag_reason.startswith("setup_failed: dependency_install: ")
     assert "tail-marker" in err.value.flag_reason
+
+
+@pytest.mark.parametrize(
+    ("repo_network", "writer_network"),
+    [("loopback", "loopback"), ("none", "none"), ("allow", "none")],
+)
+def test_writer_gets_loopback_only_for_a_loopback_repo(tmp_path, repo_network, writer_network):
+    """Seen live (ticket 36, attempt 111): with loopback for verify only, the writer ran
+    the suite itself under "none", got 350 failures and spent its 1200s on them."""
+    w = FakeWorker(
+        tmp_path,
+        sandbox_network=((REPO, repo_network),),
+        sandbox_install=((REPO, "off"),),
+    )
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    writer = w._sandbox_policy(_Ticket(), wt, "a1-writer", writer=True)
+    check = w._sandbox_policy(_Ticket(), wt, "a1-verify", writer=False)
+    assert writer.network == writer_network
+    assert check.network == repo_network
