@@ -372,3 +372,22 @@ def test_thrifty_pause_lifts_when_the_next_writer_is_a_plan_model(env: Env) -> N
     env.worker.config = replace(cfg, models=plan)
     assert env.worker.resume_paused(REPO) == [t.id]  # nothing would gate it: no approval
     assert env.ticket(n).flag_reason is None
+
+
+def test_cap_pause_does_not_lift_while_the_refused_call_cannot_fit(env: Env) -> None:
+    """The worker's pause remembers the refused call's estimate (``note_pause``), so
+    ``resume_paused`` keeps the ticket paused at $1 of headroom for a $1.39 call."""
+    from foreman_inator.spend import Refusal
+
+    n = env.label("Big", "Please add feature().", "tier:3")  # the issue, not polled yet
+    t = env.store.create_ticket(
+        repo=REPO, issue_number=n, title="Big", request="r", base_branch="main"
+    )
+    env.store.set_column(t.id, "in_progress")
+    env.worker.spend.record(4.0, "live")
+    now = datetime.now(UTC)
+    refusal = Refusal("live", "daily", 5.0, 4.0, 0.0, 1.39, now, now, ticket_id=t.id)
+    env.worker.pause_for_spend(env.store.get_ticket(t.id), refusal)
+    assert env.store.get_ticket(t.id).flag_reason
+    assert env.worker.resume_paused(REPO) == []
+    assert env.store.get_ticket(t.id).flag_reason

@@ -337,6 +337,34 @@ def test_paused_ticket_may_resume_when_the_cap_resets(store, clock):
     assert spend.resume_reason(other) is None
 
 
+def test_cap_pause_waits_until_the_refused_call_fits(store, clock):
+    """Seen live (ticket 36): $4 of a $5 daily cap spent, a $1.39 claude-fable call is
+    refused, the ticket pauses, and "cap clear" lifted the pause a second later because
+    $1 of headroom was left; the next attempt's first call was refused again, forever."""
+    spend = make_spend(store)
+    tid, aid = ticket_attempt(store)
+    spend.record(4.0, "live")
+    assert not call(spend, 1.39, ctx(aid))
+    refusal = spend.refusal_for_attempt(aid)
+    assert refusal is not None and refusal.estimate_usd == pytest.approx(1.39)
+    ticket = store.flag_ticket(tid, refusal.flag_reason)
+    spend.note_pause(tid, refusal)
+    spend.clear_refusals(tid)
+    assert spend.blocked() is None  # some headroom is left ...
+    assert spend.resume_reason(ticket) is None  # ... but not enough for that call
+    clock.set("2026-11-24T05:00:00+00:00")  # the daily window resets
+    assert spend.resume_reason(ticket) == "cap_clear"
+
+
+def test_blocked_with_an_estimate_needs_room_for_it(store):
+    spend = make_spend(store)
+    spend.record(4.0, "live")
+    assert spend.blocked() is None
+    assert spend.blocked(estimate_usd=0.5) is None
+    r = spend.blocked(estimate_usd=1.39)
+    assert r is not None and r.cap == "daily" and r.estimate_usd == pytest.approx(1.39)
+
+
 def test_summary_numbers(store):
     spend = make_spend(store, daily=5.0, monthly=50.0, experiments=10.0)
     spend.record(1.25, "live")

@@ -485,6 +485,9 @@ class Spend:
             "local": attempt_max_input_tokens_local,
         }
         self._budget_stops: dict[int, Refusal] = {}
+        #: The refused call's estimate per ticket paused at a live cap: a cap pause lifts
+        #: only once that much fits again, not at the first cent of headroom (in memory).
+        self._pause_estimates: dict[int, float] = {}
         if chat_monthly_usd is None:
             chat_monthly_usd = getattr(self.caps, "chat_monthly_usd", DEFAULT_CHAT_MONTHLY_USD)
         self.chat_monthly_usd = float(chat_monthly_usd)
@@ -1313,6 +1316,11 @@ class Spend:
         with self._lock:
             return self._refusals_by_ticket.get(ticket_id)
 
+    def note_pause(self, ticket_id: int, refusal: Refusal) -> None:
+        """Remember what the call that paused ``ticket_id`` needed (``resume_reason``)."""
+        with self._lock:
+            self._pause_estimates[ticket_id] = max(0.0, refusal.estimate_usd)
+
     def clear_refusals(self, ticket_id: int) -> None:
         """Forget a ticket's refusals (after it is paused, or resumes)."""
         with self._lock:
@@ -1321,17 +1329,20 @@ class Spend:
                 if r.ticket_id == ticket_id:
                     del self._refusals_by_attempt[aid]
 
-    def blocked(self, ticket_id: int | None = None) -> Refusal | None:
+    def blocked(self, ticket_id: int | None = None, *, estimate_usd: float = 0.0) -> Refusal | None:
         """Before starting a cloud (tier 3) attempt: is a live cap reached (no headroom
-        left) with no open approval for ``ticket_id``? A Refusal means pause and ask."""
+        left, or no room for ``estimate_usd`` more) with no open approval for
+        ``ticket_id``? A Refusal means pause and ask."""
         with self._lock:
             now = self.now()
             reserved = self._reserved("live", now)
             refusal = None
             for cap, cap_usd, window in self._live_caps(now):
                 spent = self._total("live", window)
-                if spent + reserved >= cap_usd - _EPS:
-                    refusal = Refusal("live", cap, cap_usd, spent, reserved, 0.0, window[1], now)
+                if not _room(spent + reserved, estimate_usd, cap_usd):
+                    refusal = Refusal(
+                        "live", cap, cap_usd, spent, reserved, estimate_usd, window[1], now
+                    )
                     break
         if refusal is None:
             return None
@@ -1397,7 +1408,13 @@ class Spend:
             return None  # #51: only the user's approval lifts a thrifty pause
         if (m := _PLAN_QUOTA_MODEL.match(ticket.flag_reason or "")) is not None:
             return self._plan_resume(m.group(1))
-        return "cap_clear" if self.blocked(None) is None else None
+        with self._lock:
+            need = self._pause_estimates.get(ticket.id, 0.0)
+        if self.blocked(None, estimate_usd=need) is not None:
+            return None
+        with self._lock:
+            self._pause_estimates.pop(ticket.id, None)
+        return "cap_clear"
 
     def _plan_endpoint(self, model: str) -> ModelEndpoint | None:
         for eps in self.quota.accounts.values():
