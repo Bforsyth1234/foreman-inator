@@ -744,6 +744,9 @@ def run_command(
     the champion on merged cases with a planted bug (``replay_runner.run_seeded``);
     ``seed`` and ``kinds`` choose the mutations. ``cancel`` (#67): an event that stops the
     run cleanly when set, as SIGINT does on the CLI (the metrics page's Stop button)."""
+    from foreman_inator.runner import check_slot
+
+    check_slot.install_shared()  # take turns with the worker's checks
     from foreman_inator import config as config_mod
     from foreman_inator.spend import Spend
 

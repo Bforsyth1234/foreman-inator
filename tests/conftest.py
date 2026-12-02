@@ -14,6 +14,17 @@ def foreman_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 
 @pytest.fixture(autouse=True)
+def no_check_gate():
+    """A test that runs the worker or an experiment installs the shared check gate
+    (``runner.check_slot``); drop it afterwards so it never throttles the next test."""
+    from foreman_inator.runner import check_slot
+
+    old = check_slot.set_gate(None)
+    yield
+    check_slot.set_gate(old)
+
+
+@pytest.fixture(autouse=True)
 def no_ollama_probe(monkeypatch: pytest.MonkeyPatch) -> None:
     """The worker writes its resource snapshot once per poll (#37), which asks the local
     Ollama what it holds and runs vm_stat/sysctl. Tests never reach a real Ollama (it
