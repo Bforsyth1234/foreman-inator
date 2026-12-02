@@ -86,7 +86,10 @@ def plist_dict(fman: Path, *, home: Path | None = None, path_env: str | None = N
         "StandardOutPath": str(logs / "worker.out.log"),
         "StandardErrorPath": str(logs / "worker.err.log"),
         "EnvironmentVariables": env,
-        "ProcessType": "Background",
+        # Not "Background": every child (agents, checks) inherits it. Measured 2026-12-02:
+        # the same 35 tests took 92s under `taskpolicy -b` and 9s without it, so suites
+        # with a per-test timeout failed only when the worker ran them.
+        "ProcessType": "Interactive",
     }
 
 
