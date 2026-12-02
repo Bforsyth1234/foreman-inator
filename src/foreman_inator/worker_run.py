@@ -181,6 +181,9 @@ def run_worker(*, once: bool = False) -> int:
 
     _setup_logging()
     cfg = config_mod.load()
+    from foreman_inator.runner import check_slot
+
+    check_slot.install_shared()  # one check run at a time, shared with experiment runs
     too_many = repo_count_warning(cfg)
     if too_many:
         log.warning(too_many)

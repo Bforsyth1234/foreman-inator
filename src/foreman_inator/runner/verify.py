@@ -42,6 +42,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+from foreman_inator.runner import check_slot
 from foreman_inator.runner import sandbox as sandbox_mod
 from foreman_inator.runner.sandbox import Policy
 
@@ -284,11 +285,40 @@ def run(
             return failed
     full_env = _child_env(env)
     argv, full_env, missing = _sandboxed(cmd.argv, cwd, full_env, sandbox)
+    gate = check_slot.gate()
+    try:
+        held = gate.hold(cancel) if gate is not None else contextlib.nullcontext(0.0)
+        with held as waited:
+            return _run_command(cmd, cwd, argv, full_env, missing, out, timeout, cancel, waited)
+    except check_slot.Cancelled:
+        out.write_text(f"$ {cmd.display}\nforeman-inator: cancelled while waiting for the "
+                       "check slot (another check run)\n")  # fmt: skip
+        return VerifyResult(
+            passed=False, tests_run=None, tests_failed=None, output_path=out, exit_code=None,
+            timed_out=False, seconds=0.0, command=cmd.display,
+        )  # fmt: skip
+
+
+def _run_command(
+    cmd: VerifyCommand,
+    cwd: Path,
+    argv: list[str],
+    full_env: dict[str, str],
+    missing: bool,
+    out: Path,
+    timeout: float,
+    cancel: threading.Event | None,
+    waited: float,
+) -> VerifyResult:
+    """The command itself, under the check slot (``check_slot``): the timeout starts
+    once the slot is held, so waiting for another repo's checks never counts."""
     start = time.monotonic()
     exit_code: int | None
     timed_out = False
     with out.open("wb") as fh:
         fh.write(f"$ {cmd.display}\n".encode())
+        if waited >= 1.0:
+            fh.write(f"foreman-inator: waited {waited:.0f}s for another check run\n".encode())
         fh.flush()
         try:
             if missing:
