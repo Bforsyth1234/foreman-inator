@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import secrets
 from pathlib import Path
 
@@ -360,8 +361,12 @@ def worktree(tmp_path: Path):
             "GIT_AUTHOR_EMAIL": "seed@example.invalid",
             "GIT_COMMITTER_NAME": "Seed",
             "GIT_COMMITTER_EMAIL": "seed@example.invalid",
-            "PATH": "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin",
+            # Inherited, not hardcoded: in foreman-inator's own sandbox PATH starts with a
+            # direct link to git. /usr/bin/git is an xcrun shim that, without TMPDIR there,
+            # cannot use its cache and runs xcodebuild on every call (seconds each).
+            "PATH": os.environ["PATH"],
             "HOME": str(tmp_path),
+            **{k: os.environ[k] for k in ("TMPDIR",) if k in os.environ},
         }
         subprocess.run(["git", *args], cwd=cwd, check=True, env=env, capture_output=True)
 
