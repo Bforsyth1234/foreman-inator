@@ -235,7 +235,7 @@ editing SPEC.md.
 
 ### Milestone 3 — bot-inator integration (optional)
 
-#22 — Add a foreman-inator item to bot-inator's todo.md [~] live · item #154 added to bot-inator's todo.md (uncommitted in that repo) (wave 18) · GH #11
+#22 — Add a foreman-inator item to bot-inator's todo.md [~] live · item #154 written in wave 18, left uncommitted in bot-inator (its commit is the user's step) · GH #11
 Wave: 7 · Agent: A · Added: 2026-11-23 · Source: spec
 Ask: Open issues from bot-inator chat or ideas, "PR ready" cards, approve or request changes from the iPhone remote.
 DECISIONS (spec, 2026-11-23): bot-inator's consent rules apply (an idea becomes an issue only after its idea card); it talks to GitHub directly, not to the worker.
@@ -244,8 +244,9 @@ Files:
 Approach: write the bot-inator item (its template, its next ID) when milestone 2 is live. Nothing here depends on it.
 Verify: the bot-inator item exists and links to this SPEC.
 Live (user): commit item #154 in `~/dev/bot-inator/todo.md` (it sits among other uncommitted local edits there), then confirm it links to this SPEC.
+Results (2026-12-02, GH #11): in this repo only todo.md (the wave 7 row, the Live checks line, this item) and `tests/test_todo_md.py`, which fails unless all three name the same bot-inator item and the GH mirror. The item itself is outside this repo, so its link to SPEC stays the live check.
 Deviations: 2026-11-25 (GH #11): the item was written in wave 18 but left uncommitted in bot-inator. An agent on this repo cannot commit another repo's checkout (rule 10), so the commit is the user's step and #22 stays open until it lands.
-⚬ 2026-12-02 (GH #11): the attempts' checks went red on load, not on this change (this file only). `uv run pytest` with 16 xdist workers under a load average of 23–27 on 16 cores: 33 failed, 4 errors, all wall-clock (34 `Timeout (>60.0s)` in the subprocess-heavy suites, plus two 1–1.5 s timer races, `test_replay_sets.py::test_cancel_stops_kills_and_cleans_up` and `test_check_slot.py::test_waiting_does_not_count_against_the_timeout`); the same 37 tests pass serially (37 passed in 614 s). This is the hazard `runner/check_slot.py` records.
+⚬ 2026-12-02 (GH #11): the earlier attempts' checks went red on machine load, not on this change (todo.md only): `uv run pytest` with 16 xdist workers under a load average of 23–27 on 16 cores gave 33–44 failures and 4 errors, nearly all `Timeout (>60.0s)` in the subprocess-heavy suites plus a few timer races, and the same tests passed serially. With the machine otherwise quiet (load average 6–8) the full suite passed the same day: 2535 passed, 39 skipped in 72 s. This is the hazard `runner/check_slot.py` records.
 
 ### Milestone 4 — Learning router, experiments, trace analysis
 
