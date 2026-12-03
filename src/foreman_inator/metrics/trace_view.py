@@ -5,8 +5,8 @@ Route handlers for #29 to mount next to the metrics page::
     create_app(store_path, extra_routes=trace_routes(recordings_dir, traces_dir,
                store_path=store_path, ladder=ladder), nav=NAV)
 
-* ``GET /traces``: the tickets that have recordings (title and column from the store
-  when one is given).
+* ``GET /traces``: the tickets that have recordings (title, column and when each was
+  created and finished, from the store when one is given; #87).
 * ``GET /traces/{ticket}``: one page per ticket: the decision check (``replay.regress``:
   what the current router, escalation, review policy and lifecycle would decide, and
   where that differs from what was recorded), whether the replayed span tree matches the
@@ -35,6 +35,7 @@ import html
 import json
 import sqlite3
 from collections.abc import Callable, Mapping, Sequence
+from datetime import UTC, datetime, tzinfo
 from pathlib import Path
 from typing import Any
 
@@ -110,6 +111,23 @@ def store_rows_for(
 
 def _num(n: float | int | None) -> str:
     return "-" if n is None else f"{n:,}"
+
+
+def fmt_when(dt: datetime, tz: tzinfo | None = None) -> str:
+    """A store timestamp as local time (``tz``: None means the machine's), short:
+    ``Nov 26 14:05``. A timestamp without a zone is taken as UTC, as the store writes them."""
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    local = dt.astimezone(tz)
+    return f"{local:%b} {local.day} {local:%H:%M}"
+
+
+def _when(created: datetime, done: datetime | None) -> str:
+    """When a ticket was created, then (``&rarr;``) when it finished, if it has (#87)."""
+    text = fmt_when(created)
+    if done is not None:
+        text += f" &rarr; {fmt_when(done)}"
+    return f"<small>{text}</small>"
 
 
 def _step(s: replay.Step, anchor: str) -> str:
@@ -310,7 +328,7 @@ def render_ticket(
             f'<p class="lede">{e(t.repo)} #{t.issue_number} &middot; {e(t.column)}'
             f" &middot; routed tier {e(str(t.routed_tier) if t.routed_tier else '-')}"
             + (f" &middot; flagged: {e(t.flag_reason)}" if t.flag_reason else "")
-            + "</p>"
+            + f" &middot; {_when(t.created_at, t.done_at)}</p>"
         )
     recs = report.timeline.recordings
     if attempt_id is not None:
@@ -340,7 +358,7 @@ def render_list(
             t = rows.ticket
             extra = (
                 f" &middot; {e(t.title)} &middot; {e(t.repo)} #{t.issue_number}"
-                f" &middot; {e(t.column)}"
+                f" &middot; {e(t.column)} &middot; {_when(t.created_at, t.done_at)}"
             )
         items.append(f'<li><a href="/traces/{tid}">Ticket {tid}</a>{extra}</li>')
     body = (
@@ -420,6 +438,7 @@ def trace_routes(
 __all__ = [
     "NAV",
     "attempt_resources",
+    "fmt_when",
     "render_list",
     "render_ticket",
     "store_rows_for",
