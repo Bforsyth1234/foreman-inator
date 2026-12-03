@@ -443,6 +443,9 @@ def test_plist_runs_fman_run_at_login_and_keeps_alive(tmp_path):
     assert data["ProgramArguments"] == [str(fman), "run"]
     assert Path(data["ProgramArguments"][0]).is_absolute()
     assert data["RunAtLoad"] is True and data["KeepAlive"] is True
+    # "Background" throttles every child about 10x (agents and checks inherit it).
+    assert data["ProcessType"] == "Interactive"
+    assert launchd.nightly_plist_dict(fman, home=paths.home())["ProcessType"] == "Background"
     logs = paths.home() / "logs"
     assert data["StandardOutPath"] == str(logs / "worker.out.log")
     assert data["StandardErrorPath"] == str(logs / "worker.err.log")
