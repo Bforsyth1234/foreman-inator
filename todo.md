@@ -94,7 +94,7 @@ Package root below is `src/foreman_inator/` (written `pkg/`).
 | 5 | A: #15 · B: #16 · C: #17 · D: #18 · E: #19 · F: #20 | A `pkg/routing/rules.py`, `pkg/routing/__init__.py`, `pkg/prompts/router-v1.md` · B `pkg/routing/escalation.py` · C `pkg/review/reviewer.py`, `pkg/review/checks.py`, `pkg/review/__init__.py`, `pkg/prompts/reviewer-v1.md` · D `pkg/spend.py` · E `pkg/locks.py` · F `pkg/metrics/queries.py`, `pkg/metrics/web.py`, `pkg/metrics/__init__.py`, `pkg/pr/summary.py` (+ own tests). Runner at close: `pyproject.toml` deps | [x] built; live check open for #17 |
 | 6 | A: #21 (alone: the main loop) | `pkg/worker.py`, `pkg/cli.py` (`metrics`), `pkg/pr/publisher.py` (ready-for-review + bot review posting), `tests/test_worker_v2.py` | [x] built; live check open for #21 |
 | 6b | A: #40 · B: #41, #42, #43 (one agent, in order: all three edit the GitHub client and poller) · C: #44 | A `pkg/runner/sandbox.py`; edits `pkg/runner/opencode.py`, `pkg/runner/verify.py`, `pkg/review/checks.py`, `pkg/config.py` · B `pkg/github/client.py`, `tests/fakes/github.py`, `pkg/github/poller.py`, `pkg/tickets/lifecycle.py`, `pkg/tickets/prompt.py`, `pkg/setup/manifest.py`, `pkg/runner/worktree.py`, `pkg/db/store.py`, `pkg/db/migrations/002_*.sql` · C `pkg/tickets/clarify.py`, `pkg/prompts/clarify-v1.md` (+ own tests). Runner at close: `worker.py` wiring for all five; for #44 the `NeedsInfoAnswered` event in `poller.py`/`lifecycle.py` and the Q&A block in `tickets/prompt.py` (after slot B is merged into the wave branch); `pyproject.toml` deps | [x] built and wired; live checks open for #40, #41, #44 |
-| 7 | A: #22 (cross-repo, optional) | bot-inator repo only; nothing in this repo | [ ] |
+| 7 | A: #22 (cross-repo, optional) | bot-inator repo only; nothing in this repo | [~] live: item #154 written (wave 18); its commit in bot-inator is the user's step |
 | 8 | A: #23 · B: #24 · C: #25 · D: #26 · E: #27 · F: #28 | A `pkg/routing/knn.py`, `pkg/routing/explore.py` · B `pkg/experiments/variants.py`, `pkg/experiments/__init__.py`, `pkg/prompts/__init__.py` · C `pkg/experiments/replay_sets.py`, `pkg/experiments/replay_runner.py` · D `pkg/experiments/shadow.py` · E `pkg/tracing/failure_label.py`, `pkg/prompts/failure-label-v1.md` · F `pkg/tracing/replay.py`, `pkg/metrics/trace_view.py`, `tests/recordings/` (+ own tests). Runner at close: `pyproject.toml` deps | [x] |
 | 9 | A: #29 (alone: wiring) | `pkg/worker.py`, `pkg/cli.py` (`experiment`, `replay`), `pkg/metrics/web.py` (new routes and failure-step columns), `tests/test_worker_v3.py` | [x] built; live check open for #29 |
 | 10 | A: #30 · B: #31 · C: #32 | A `pkg/export.py` · B `pyproject.toml` (metadata, entry points), `.github/workflows/release.yml`, `docs/releasing.md` · C `README.md`, `docs/setup.md`, `docs/how-it-works.md`, `docs/demo.gif` (+ own tests). Runner at close: `cli.py` (`export`) | [x] built; live checks open for #31, #32 |
@@ -151,6 +151,7 @@ One combined step list for wave 6b is in DONE.md's #40, #41 and #44 entries.
 - #71/#75 chat (design section 14): a chat on a real repo at tier 1 (`fman chat <repo>` and the `/chat` page), `/tier up` to a cloud tier, the cost matches `fman status`'s chat figure, `/pr` opens a draft, `/discard` leaves no branch.
 - #34 `ab:pair` (GH #16): label a real issue `agent` + `ab:pair`; two PRs open on two models, each naming the other; merge one: the other PR is closed and its `fman/issue-<n>-b/...` (or `-a`) branch deleted, and `fman status` shows won / lost.
 - #82 approval carry: approve a thrifty or over-cap ticket, `launchctl kickstart -k` the worker mid-attempt; the next attempt runs without a new approval and `fman status` shows `SPEND: approval #N: $x of $y left` under the ticket.
+- #22 bot-inator item (GH #11): commit item #154 in `~/dev/bot-inator/todo.md` (written in wave 18, left among other uncommitted local edits there); confirm it links to SPEC.md's bot-inator paragraph.
 - #32 docs: follow `docs/setup.md` on a second Mac account from scratch; record `docs/demo.gif` from a real run.
 
 ## Completed items (archived to DONE.md)
@@ -234,7 +235,7 @@ editing SPEC.md.
 
 ### Milestone 3 — bot-inator integration (optional)
 
-#22 — Add a foreman-inator item to bot-inator's todo.md [~] item #154 added to bot-inator's todo.md (uncommitted in that repo) (wave 18)
+#22 — Add a foreman-inator item to bot-inator's todo.md [~] live · item #154 added to bot-inator's todo.md (uncommitted in that repo) (wave 18) · GH #11
 Wave: 7 · Agent: A · Added: 2026-11-23 · Source: spec
 Ask: Open issues from bot-inator chat or ideas, "PR ready" cards, approve or request changes from the iPhone remote.
 DECISIONS (spec, 2026-11-23): bot-inator's consent rules apply (an idea becomes an issue only after its idea card); it talks to GitHub directly, not to the worker.
@@ -242,7 +243,9 @@ Files:
 ⚬ OWNED: none in this repo; the work is an item in `~/dev/bot-inator/todo.md`.
 Approach: write the bot-inator item (its template, its next ID) when milestone 2 is live. Nothing here depends on it.
 Verify: the bot-inator item exists and links to this SPEC.
-Deviations:
+Live (user): commit item #154 in `~/dev/bot-inator/todo.md` (it sits among other uncommitted local edits there), then confirm it links to this SPEC.
+Deviations: 2026-11-25 (GH #11): the item was written in wave 18 but left uncommitted in bot-inator. An agent on this repo cannot commit another repo's checkout (rule 10), so the commit is the user's step and #22 stays open until it lands.
+⚬ 2026-12-02 (GH #11): the attempts' checks went red on load, not on this change (this file only). `uv run pytest` with 16 xdist workers under a load average of 23–27 on 16 cores: 33 failed, 4 errors, all wall-clock (34 `Timeout (>60.0s)` in the subprocess-heavy suites, plus two 1–1.5 s timer races, `test_replay_sets.py::test_cancel_stops_kills_and_cleans_up` and `test_check_slot.py::test_waiting_does_not_count_against_the_timeout`); the same 37 tests pass serially (37 passed in 614 s). This is the hazard `runner/check_slot.py` records.
 
 ### Milestone 4 — Learning router, experiments, trace analysis
 
