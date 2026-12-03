@@ -17,9 +17,11 @@ import re
 import shutil
 import socket
 import sys
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import httpx
 import pytest
@@ -947,12 +949,64 @@ def client(cases: Path, tmp_path: Path) -> TestClient:
     return TestClient(app, base_url=BASE_URL)
 
 
-def test_list_page(client: TestClient) -> None:
+def test_list_page(client: TestClient, cases: Path) -> None:
     r = client.get("/traces")
     assert r.status_code == 200
     assert 'href="/traces/1"' in r.text and 'href="/traces/2"' in r.text
     assert 'href="/traces">Traces</a>' in r.text
     assert "<script" not in r.text
+    t = _rows(cases, 1).ticket
+    assert f"{trace_view.fmt_when(t.created_at)} &rarr; {trace_view.fmt_when(t.done_at)}" in r.text
+
+
+def test_when_is_shown_in_local_time() -> None:
+    at = datetime(2026, 1, 5, 9, 6, tzinfo=UTC)
+    assert trace_view.fmt_when(at, ZoneInfo("Asia/Kolkata")) == "Jan 5 14:36"
+    # The store may be given a naive clock: taken as UTC, the same local time.
+    assert trace_view.fmt_when(at.replace(tzinfo=None), ZoneInfo("Asia/Kolkata")) == "Jan 5 14:36"
+    # West of UTC the day moves too: not just the clock time reformatted.
+    assert trace_view.fmt_when(at, ZoneInfo("Pacific/Honolulu")) == "Jan 4 23:06"
+
+
+def _listed_row(page: str, tid: int) -> str:
+    (li,) = re.findall(rf'<li><a href="/traces/{tid}">.*?</li>', page)
+    return li
+
+
+def test_list_page_shows_when_each_ticket_ran_and_finished(cases: Path) -> None:
+    """#87: several runs of one issue differ only by when they ran."""
+    rows = _rows(cases, 1)
+    t = rows.ticket
+    assert t.created_at == datetime(2026, 1, 5, 9, 6, tzinfo=UTC)
+    assert t.done_at == datetime(2026, 1, 5, 9, 20, tzinfo=UTC)
+    created, done = trace_view.fmt_when(t.created_at), trace_view.fmt_when(t.done_at)
+    li = _listed_row(trace_view.render_list([1], {1: rows}.get), 1)
+    assert li == (
+        '<li><a href="/traces/1">Ticket 1</a> &middot; Add a --verbose flag to greet'
+        f" &middot; example/widgets #7 &middot; done"
+        f" &middot; <small>{created} &rarr; {done}</small></li>"
+    )
+    # Still open: when it was created, and no finish time.
+    open_ = replace(rows, ticket=replace(t, done_at=None))
+    li = _listed_row(trace_view.render_list([1], {1: open_}.get), 1)
+    assert li == (
+        '<li><a href="/traces/1">Ticket 1</a> &middot; Add a --verbose flag to greet'
+        f" &middot; example/widgets #7 &middot; done &middot; <small>{created}</small></li>"
+    )
+    # No store row: the id alone, as before.
+    assert _listed_row(trace_view.render_list([1], None), 1) == (
+        '<li><a href="/traces/1">Ticket 1</a></li>'
+    )
+
+
+def test_ticket_page_header_shows_when_the_ticket_ran(client: TestClient, cases: Path) -> None:
+    t = _rows(cases, 1).ticket
+    lede = re.search(r'<p class="lede">.*?</p>', client.get("/traces/1").text)
+    assert lede is not None
+    assert lede.group().endswith(
+        f" &middot; <small>{trace_view.fmt_when(t.created_at)} &rarr;"
+        f" {trace_view.fmt_when(t.done_at)}</small></p>"
+    )
 
 
 def test_ticket_page_shows_the_timeline_and_marks_the_failure_step(client: TestClient) -> None:
