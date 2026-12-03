@@ -48,6 +48,8 @@ RESTART_FIELDS: tuple[str, ...] = (
     "sandbox",
     "sandbox_network",
     "sandbox_install",
+    "classifier_model",
+    "classifier_base_url",
     "embedding_model",
     "embedding_base_url",
     "allow_cloud_embedder",

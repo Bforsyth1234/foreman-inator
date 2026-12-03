@@ -853,8 +853,7 @@ def _label(
     )
     if not summary.steps:
         return none("recording has no steps; not labeled", summary=summary)
-    models = config.models if isinstance(config, Config) else tuple(config)
-    clf = labeler or default_classifier(models)
+    clf = labeler or default_classifier(config)
     if clf is None:
         return none("no local model configured to label with", summary=summary)
     if clf.is_cloud and not _repo_allows_cloud(store, ticket):

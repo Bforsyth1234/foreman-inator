@@ -134,6 +134,9 @@ def check_models(
         for m in cfg.models_for_tier(t)
         if m.kind == "local"
     ]
+    clf = cfg.classifier()
+    if clf is not None and all(clf.model != model for _, model, _ in wanted):
+        wanted.append((f"classifier model: {clf.model}", clf.model, clf.base_url))
     emb = cfg.embedder()
     if embedding and emb.kind == "local":
         wanted.append((f"embedding model: {emb.model}", emb.model, emb.base_url))

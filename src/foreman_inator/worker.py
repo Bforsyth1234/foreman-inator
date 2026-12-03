@@ -629,10 +629,13 @@ class Worker(
 
 
 def ollama_watch_for(config: Config) -> OllamaWatch:
-    """#52: one ``OllamaWatch`` on tier 1's local endpoint (else any local one, else the
-    embedding host): the Ollama the clarity check and the router ask about cold loads."""
+    """#52: one ``OllamaWatch`` on the ``classifier_model``'s endpoint when set, else tier
+    1's local endpoint (else any local one, else the embedding host): the Ollama the
+    clarity check and the router ask about cold loads."""
     local = [m for m in config.models if m.kind == "local"]
-    first = next((m for m in local if m.tier == 1), local[0] if local else None)
+    first = config.classifier() or next(
+        (m for m in local if m.tier == 1), local[0] if local else None
+    )
     return OllamaWatch(first.base_url if first is not None else config.embedding_base_url)
 
 

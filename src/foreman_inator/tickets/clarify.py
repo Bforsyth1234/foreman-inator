@@ -277,6 +277,8 @@ def assess(
     ``classifier`` / ``allow_cloud_classifier`` / ``watch`` / ``cold_load_allowance`` work
     as in ``routing.route``: a classifier Ollama has unloaded gets ``timeout +
     cold_load_allowance`` and the log says "waiting for cold load of <model>"."""
+    if classifier is None and isinstance(config, Config):
+        classifier = rules.default_classifier(config)
     models = config.models if isinstance(config, Config) else tuple(config)
     with tracing.span(SPAN_NAME) as span:
         result = _assess(
