@@ -9,7 +9,10 @@ the tests skip instead of failing.
 
 The release workflow (``.github/workflows/release.yml``) runs only on a tag or by hand, so
 the rest of this file runs its ``build``-job checks against the built files here, and
-checks that the workflow, ``pyproject.toml`` and ``docs/releasing.md`` agree.
+checks that the workflow, ``pyproject.toml`` and ``docs/releasing.md`` agree. The release
+checklist in ``docs/releasing.md`` is the maintainer's path through the first publish, so
+it must carry the two things the issue asks for: the name check before that publish, and
+TestPyPI before PyPI.
 """
 
 from __future__ import annotations
@@ -303,3 +306,50 @@ def test_release_workflow_smoke_tests_every_entry_point() -> None:
     smoke = workflow[workflow.index("\n  smoke:\n") : workflow.index("\n  publish-skipped:\n")]
     for name in scripts:
         assert f"--no-sync {name} --version" in smoke, f"the smoke job never runs `{name}`"
+
+
+def _release_checklist(docs: str) -> list[str]:
+    """The numbered steps of the "Release checklist" section of docs/releasing.md."""
+    assert "\n## Release checklist\n" in docs, f"{RELEASING.name} has no release checklist"
+    section = re.split(r"\n#{2,} ", docs.split("\n## Release checklist\n", 1)[1], maxsplit=1)[0]
+    parts = re.split(r"^(\d+)\. ", section, flags=re.M)
+    numbers, steps = parts[1::2], parts[2::2]
+    assert numbers == [str(n) for n in range(1, len(numbers) + 1)], "steps are not numbered 1..N"
+    assert steps, "the release checklist has no numbered steps"
+    return [s.strip() for s in steps]
+
+
+def test_release_checklist_reruns_the_name_check_before_the_first_publish() -> None:
+    """The issue's approach: confirm the name is free on PyPI and as a GitHub App name
+    before the first publish, and record the date. The name check is written down with
+    its date, and step 1 of the checklist sends the maintainer back to it, because a free
+    name is not reserved."""
+    docs = RELEASING.read_text()
+    heading = re.search(r"^## Name check \((\d{4}-\d{2}-\d{2})\)$", docs, re.M)
+    assert heading, f"{RELEASING.name} has no dated '## Name check (YYYY-MM-DD)' section"
+    table = re.split(r"\n#{2,} ", docs[heading.end() :], maxsplit=1)[0]
+    checked = set(re.findall(r"^\| `foreman-inator` \| ([^|]+?) \|", table, re.M))
+    assert {"PyPI", "GitHub App slug"} <= checked, (
+        f"the name check covers only {sorted(checked)}, not PyPI and the GitHub App slug"
+    )
+    first = _release_checklist(docs)[0]
+    assert "name check" in first, (
+        "step 1 of the release checklist must re-run the name check before the first "
+        "publish: a free name is not reserved"
+    )
+
+
+def test_release_checklist_dry_runs_on_testpypi_before_the_tag_that_publishes_to_pypi() -> None:
+    """The issue: the first release goes to TestPyPI, then PyPI. A `v*` tag is what
+    publishes to PyPI, so the checklist's TestPyPI step must come before its tag step, and
+    it must be required for a first release, not optional."""
+    steps = _release_checklist(RELEASING.read_text())
+    dry_run = [i for i, s in enumerate(steps) if "TestPyPI" in s]
+    tag = [i for i, s in enumerate(steps) if "git tag v" in s]
+    assert dry_run and tag, "the checklist needs a TestPyPI step and a tag step"
+    assert dry_run[0] < tag[0], (
+        f"the TestPyPI step ({dry_run[0] + 1}) must come before the tag step ({tag[0] + 1})"
+    )
+    assert "first release" in steps[dry_run[0]], (
+        "the TestPyPI step must say it is done for the first release, not only optionally"
+    )
