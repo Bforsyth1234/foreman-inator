@@ -6,25 +6,38 @@ wheel's own ``fman`` / ``foreman-inator`` entry points. The wheel is unpacked wi
 ``--no-deps`` on top of this test environment, so no network is needed for that part.
 If the build itself cannot run (no ``uv``, or it needs the network and there is none),
 the tests skip instead of failing.
+
+The release workflow (``.github/workflows/release.yml``) runs only on a tag or by hand, so
+the rest of this file runs its ``build``-job checks against the built files here, and
+checks that the workflow, ``pyproject.toml`` and ``docs/releasing.md`` agree.
 """
 
 from __future__ import annotations
 
 import email
 import os
+import re
 import shutil
 import socket
 import subprocess
 import sys
 import tarfile
+import textwrap
+import tomllib
 import zipfile
 from pathlib import Path
 
 import pytest
 
+from foreman_inator import __version__
+
 REPO = Path(__file__).resolve().parents[1]
 PKG_SRC = REPO / "src" / "foreman_inator"
+WORKFLOW = REPO / ".github" / "workflows" / "release.yml"
+RELEASING = REPO / "docs" / "releasing.md"
 ENTRY_POINTS = {"foreman-inator", "fman"}
+TAG_CHECK = "Read version; check it matches the tag"
+CONTENTS_CHECK = "Check package contents and metadata"
 
 
 def _online() -> bool:
@@ -172,8 +185,6 @@ def test_built_wheel_entry_points_run(dists: dict[str, Path], tmp_path: Path) ->
         assert proc.returncode == 0, proc.stderr
         return proc.stdout
 
-    from foreman_inator import __version__
-
     for script in sorted(ENTRY_POINTS):
         assert run(script, "--version").strip() == f"foreman-inator {__version__}"
 
@@ -186,3 +197,109 @@ def test_built_wheel_entry_points_run(dists: dict[str, Path], tmp_path: Path) ->
     help_text = run("fman", "--help")
     missing = sorted(c for c in commands if c not in help_text)
     assert not missing, f"`fman --help` from the wheel does not list: {missing}"
+
+
+def _inline_check(workflow: str, step: str) -> str:
+    """The Python body of a ``python3 - <<'PY'`` step of the release workflow, dedented."""
+    try:
+        start = workflow.index(f"- name: {step}\n")
+    except ValueError:
+        pytest.fail(f"{WORKFLOW.name} has no step named {step!r}")
+    body_at = workflow.index("<<'PY'\n", start) + len("<<'PY'\n")
+    end = re.search(r"\n[ \t]*PY[ \t]*\n", workflow[body_at:]).start() + body_at
+    return textwrap.dedent(workflow[body_at:end]) + "\n"
+
+
+def _as_seen_by_the_build_job(tmp_path: Path, dists: dict[str, Path]) -> Path:
+    """A directory with what the `build` job's checks read: `src/` and the built `dist/`."""
+    work = tmp_path / "build-job"
+    (work / "dist").mkdir(parents=True)
+    for kind in ("wheel", "sdist"):
+        shutil.copy2(dists[kind], work / "dist")
+    (work / "src").mkdir()
+    (work / "src" / "foreman_inator").symlink_to(PKG_SRC, target_is_directory=True)
+    return work
+
+
+def _run_check(script: str, cwd: Path, tag: str | None = None) -> subprocess.CompletedProcess[str]:
+    env = {"PATH": os.environ["PATH"], "GITHUB_OUTPUT": str(cwd / "github_output.txt")}
+    if tag is not None:
+        env.update(REF_TYPE="tag", REF_NAME=tag)
+    return subprocess.run(
+        [sys.executable, "-"],
+        input=script,
+        text=True,
+        capture_output=True,
+        cwd=cwd,
+        env=env,
+        timeout=60,
+    )
+
+
+def test_release_workflow_checks_pass_on_the_built_distributions(
+    dists: dict[str, Path], tmp_path: Path
+) -> None:
+    """On a `v<version>` tag, the `build` job's two checks accept what `uv build` makes."""
+    workflow = WORKFLOW.read_text()
+    work = _as_seen_by_the_build_job(tmp_path, dists)
+
+    proc = _run_check(_inline_check(workflow, TAG_CHECK), work, tag=f"v{__version__}")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert f"version={__version__}\n" in (work / "github_output.txt").read_text()
+
+    proc = _run_check(_inline_check(workflow, CONTENTS_CHECK), work)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+
+
+def test_release_workflow_checks_reject_a_bad_tag_and_a_missing_file(
+    dists: dict[str, Path], tmp_path: Path
+) -> None:
+    """The same checks fail the build for a tag that is not `v<version>`, or a file the
+    source tree has and the wheel does not."""
+    workflow = WORKFLOW.read_text()
+    work = _as_seen_by_the_build_job(tmp_path, dists)
+
+    proc = _run_check(_inline_check(workflow, TAG_CHECK), work, tag=f"v{__version__}-wrong")
+    assert proc.returncode == 1, proc.stdout
+    assert "::error::" in proc.stdout and "does not match package version" in proc.stdout
+
+    # Replace the link to the real source tree with a copy that has one prompt more.
+    link = work / "src" / "foreman_inator"
+    assert link.is_symlink()
+    link.unlink()
+    shutil.copytree(PKG_SRC / "prompts", link / "prompts")
+    (link / "prompts" / "extra.md").write_text("# not in the wheel\n")
+    (link / "db").symlink_to(PKG_SRC / "db", target_is_directory=True)
+
+    proc = _run_check(_inline_check(workflow, CONTENTS_CHECK), work)
+    assert proc.returncode == 1, proc.stdout
+    assert "wheel is missing foreman_inator/prompts/extra.md" in proc.stdout
+
+
+def test_release_workflow_is_pinned_and_documented() -> None:
+    """Every action is pinned to a full commit SHA, the docs give the same pins, and the
+    docs describe every job."""
+    workflow = WORKFLOW.read_text()
+    docs = RELEASING.read_text()
+    uses = re.findall(r"^[ \t]*(?:- )?uses:[ \t]*(\S+)", workflow, re.M)
+    pins = re.findall(
+        r"uses:\s*([\w.-]+/[\w.-]+)@([0-9a-f]{40})\s*#\s*(v[\w.-]+)\s*$", workflow, re.M
+    )
+    assert uses and len(pins) == len(uses), f"not pinned to a full commit SHA: {uses}"
+    for action, sha, tag in pins:
+        row = f"| `{action}` | {tag} | `{sha}` |"
+        assert row in docs, f"{RELEASING.name} lacks the pin row for {action} {tag} {sha}"
+    jobs = re.findall(r"^  ([\w-]+):\s*$", workflow[workflow.index("\njobs:\n") :], re.M)
+    assert {"build", "smoke", "github-release"} <= set(jobs)
+    for job in jobs:
+        assert f"| `{job}` |" in docs, f"{RELEASING.name} does not describe the `{job}` job"
+
+
+def test_release_workflow_smoke_tests_every_entry_point() -> None:
+    """The `smoke` job runs each console script that `pyproject.toml` declares."""
+    scripts = tomllib.loads((REPO / "pyproject.toml").read_text())["project"]["scripts"]
+    assert scripts
+    workflow = WORKFLOW.read_text()
+    smoke = workflow[workflow.index("\n  smoke:\n") : workflow.index("\n  publish-skipped:\n")]
+    for name in scripts:
+        assert f"--no-sync {name} --version" in smoke, f"the smoke job never runs `{name}`"
