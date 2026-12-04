@@ -795,3 +795,56 @@ def test_refused_param_matcher_rules():
     assert DROPPABLE_PARAMS.isdisjoint(
         {"model", "messages", "tools", "max_tokens", "max_completion_tokens", "stop"}
     )
+
+
+# --------------------------------------------------------------------------- a shared model id
+
+ZAI = "https://api.z.ai/api/coding/paas/v4"
+
+
+def _glm(name: str, tier: int, **kw) -> ModelEndpoint:
+    return ModelEndpoint(name, tier, "cloud", "glm-5.4", ZAI, "glm", kw.pop("ref", key_ref("glm")),
+                         plan_usd_month=18.0, plan_tier="lite", **kw)  # fmt: skip
+
+
+async def test_a_model_id_two_interchangeable_names_share_is_forwarded(fake, fake_keychain):
+    """Seen live (2026-12-04): with "glm-small" (tier 1) and "glm" (tier 2) both glm-5.4,
+    OpenCode asked for "glm-5.4" and every call was refused as not configured."""
+    fake_keychain[("foreman-inator", "glm")] = key = "zai-fake-" + secrets.token_hex(8)
+    proxy = ModelProxy((_glm("glm-small", 1), _glm("glm", 2)), transport=fake.transport)
+    async with client_for(proxy) as c:
+        r = await c.post("/a/1/v1/chat/completions", json=chat("glm-5.4"))
+    assert r.status_code == 200, r.text
+    (sent,) = fake.requests
+    assert sent.url == f"{ZAI}/chat/completions"
+    assert sent.headers["authorization"] == f"Bearer {key}"
+    assert sent.json["model"] == "glm-5.4"
+
+
+@pytest.mark.parametrize(
+    "other",
+    [
+        _glm("glm-b", 2, ref=key_ref("glm-other")),  # another key
+        ModelEndpoint("glm-b", 2, "cloud", "glm-5.4", "https://other.example/v1", "glm",
+                      key_ref("glm"), plan_usd_month=18.0, plan_tier="lite"),  # elsewhere
+        ModelEndpoint("glm-b", 2, "cloud", "glm-5.4", ZAI, "glm", key_ref("glm")),  # metered
+    ],
+)  # fmt: skip
+async def test_a_shared_model_id_is_refused_when_the_names_differ_in_routing_key_or_billing(
+    fake, fake_keychain, other
+):
+    fake_keychain[("foreman-inator", "glm")] = "zai-fake-" + secrets.token_hex(8)
+    proxy = ModelProxy((_glm("glm-small", 1), other), transport=fake.transport)
+    async with client_for(proxy) as c:
+        r = await c.post("/a/1/v1/chat/completions", json=chat("glm-5.4"))
+    assert r.status_code == 404
+    assert r.json()["error"]["code"] == "model_not_found"
+    assert fake.requests == []
+
+
+async def test_a_local_and_an_off_mac_model_sharing_an_id_stay_refused(fake):
+    """MODELS lists "qwen-small" (loopback) and "sneaky" (another host) with one id."""
+    proxy = make_proxy(fake)
+    async with client_for(proxy) as c:
+        r = await c.post("/a/1/v1/chat/completions", json=chat("qwen3.6:35b-a3b"))
+    assert r.status_code == 404 and fake.requests == []
