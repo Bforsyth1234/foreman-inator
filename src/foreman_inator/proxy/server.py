@@ -772,6 +772,13 @@ class _Tee:
         return out
 
 
+def _forwarding_key(ep: ModelEndpoint) -> tuple[Any, ...]:
+    """What decides where a call goes, with which key and how it is billed: entries
+    equal here are interchangeable for forwarding (only their name and tier differ)."""
+    return (ep.kind, ep.model, ep.base_url, ep.wire, ep.api_key_ref, ep.plan_usd_month,
+            ep.plan_tier, ep.family)  # fmt: skip
+
+
 def _with_model(body: dict[str, Any], model: str) -> bytes:
     """``body`` with ``model`` replaced, re-serialized (the only Messages body change)."""
     return json.dumps({**body, "model": model}, separators=(",", ":")).encode()
@@ -1195,7 +1202,11 @@ class ModelProxy:
         ep = self.models.get(requested)
         if ep is None:
             by_id = [m for m in self.models.values() if m.model == requested]
-            ep = by_id[0] if len(by_id) == 1 else None
+            # Several names may share one model id (e.g. "glm-small" at tier 1 and "glm"
+            # at tier 2, both glm-5.4). Forwarding is the same for each when everything
+            # that routes, authenticates or is billed matches; then use the first.
+            same = len({_forwarding_key(m) for m in by_id}) == 1
+            ep = by_id[0] if by_id and same else None
         if ep is None:
             raise _Refused(
                 404,
