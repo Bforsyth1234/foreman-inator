@@ -8,7 +8,7 @@ or save on the metrics page's `/settings` or `/tiers`. A file that does not
 validate is not applied: the worker keeps its old config and logs the error.
 These fields are read once at start and need a restart
 (see [setup.md](setup.md#8-stopping-restarting-and-uninstalling)); the worker
-logs `<field> changed; restart the worker to apply it`: `app_id`, `app_slug`, `installation_ids`, `models`, `sandbox`, `sandbox_network`, `sandbox_install`, the `embedding_*` keys, `allow_cloud_embedder`, `max_local_inference`, `relay_url` and `relay_secret_ref`
+logs `<field> changed; restart the worker to apply it`: `app_id`, `app_slug`, `installation_ids`, `models`, `sandbox`, `sandbox_network`, `sandbox_install`, the `embedding_*` keys, `classifier_model`, `classifier_base_url`, `allow_cloud_embedder`, `max_local_inference`, `relay_url` and `relay_secret_ref`
 (`RESTART_FIELDS` in `src/foreman_inator/worker_config_reload.py`).
 `fman setup` writes the file with every key filled in, so you edit values
 rather than add keys. Every key is optional; a missing key takes the default
@@ -40,6 +40,8 @@ as `"keychain:foreman-inator/<name>"`.
 | `router_timeout_seconds` | `30` | Time limit for the router's classification call. Above 0, at most 600. |
 | `sandbox` | `"on"` | `"on"`: OpenCode, the verify command and the reviewer's checks run under `sandbox-exec`, and nothing runs if the sandbox cannot start. `"off"`: they run unsandboxed, and `fman status` and every PR description say so. |
 | `clarify` | `true` | Ask questions on a vague issue before working on it. |
+| `classifier_model` | none | Local model for the small jobs: routing, the clarity check and failure labels. A `[[models]]` `name` (local), or an Ollama model that then never writes code, so every tier can be cloud. None: the first local model of the lowest tier that has one. Restart the worker to apply it. |
+| `classifier_base_url` | `"http://127.0.0.1:11434/v1"` | Its OpenAI-compatible endpoint when it is not in `[[models]]`. Localhost only. |
 | `embedding_model` | `"embeddinggemma"` | Model the nearest-neighbor router embeds issues with. Must differ from every writer model `name`. |
 | `embedding_base_url` | `"http://127.0.0.1:11434/v1"` | Its OpenAI-compatible endpoint (Ollama by default). A non-localhost URL needs `allow_cloud_embedder = true`, https and `embedding_api_key_ref`. |
 | `allow_cloud_embedder` | `false` | Allow sending issue text to a cloud embedding service. |
@@ -47,15 +49,15 @@ as `"keychain:foreman-inator/<name>"`.
 | `knn_threshold` | `50` | Accepted tickets before the nearest-neighbor router replaces the rules router. At least 1. |
 | `knn_k` | `10` | Neighbors that vote. At least 1. |
 | `knn_timeout_seconds` | `5` | Time limit for one routing embedding call. Above 0, at most 600. |
-| `explore_rate` | `0.10` | Share of tickets started one tier below the router's pick. 0 to 1; 0 turns it off. |
+| `explore_rate` | `0.10` | Share of tickets started one tier below the router's pick. 0 to 1; 0 turns it off for every repo, whatever its profile. |
 | `failure_labels` | `true` | After each kickback, label the failure step with a local model, in the background. |
 | `failure_label_timeout_seconds` | `30` | Time limit for one labeling call. Above 0, at most 600. |
-| `allow_cloud_labeler` | `false` | Allow a cloud model as the failure labeler (by default it is the first local model). |
+| `allow_cloud_labeler` | `false` | Allow a cloud model as the failure labeler (by default it is `classifier_model`, else the first local model). |
 | `install_refill_cache` | `true` | When an install after a model edit (offline) misses the empty package cache and the dependency files are unchanged from the base commit, fill the cache once from a scratch checkout of the base commit (with network) and retry offline. `false`: flag the ticket instead. |
 | `attempt_budget_usd` | `1.50` | Cloud spend one attempt may use. Over it, the attempt ends and the ticket is handed to you (`attempt_budget`), with no retry on any tier. Above 0. |
 | `attempt_max_input_tokens_cloud` | `1500000` | Input tokens one attempt may send to cloud models, with the same effect. At least 1. |
 | `attempt_max_input_tokens_local` | `4000000` | Input tokens one attempt may send to local models, with the same effect. At least 1. |
-| `cold_load_timeout_seconds` | `120` | Extra seconds the clarity check and the router wait when Ollama says their model is not loaded yet (a cold load); a timeout while the model loads is retried once. The worker asks tier 1's local Ollama (`/api/ps`). 0 to 3600. |
+| `cold_load_timeout_seconds` | `120` | Extra seconds the clarity check and the router wait when Ollama says their model is not loaded yet (a cold load); a timeout while the model loads is retried once. The worker asks the `classifier_model`'s Ollama, else tier 1's (`/api/ps`). 0 to 3600. |
 | `max_local_inference` | `1` | Local-model calls in flight at once, across the worker and its experiment runs; the rest queue. Time spent queued never counts against an attempt's writer timeout. Cloud calls and embeddings are not limited. 1 to 16. |
 | `retention_days` | `90` | Days `fman prune` and the worker's daily prune keep an unmerged ticket's recordings and traces and ended attempts' scratch. At least 1. |
 | `classifier_router` | `true` | Route with a trained classifier on the issue embeddings once it beats the nearest-neighbor router on the held-out newest 20% of accepted tickets (chronological split; a tie keeps nearest-neighbor). The comparison is rechecked daily. `false`: nearest-neighbor only. |

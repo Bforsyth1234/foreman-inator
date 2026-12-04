@@ -299,7 +299,10 @@ def resolve_tier(wanted: int, tiers: Iterable[int]) -> tuple[int, str | None, bo
 
 
 def default_classifier(models: Config | Iterable[ModelEndpoint]) -> ModelEndpoint | None:
-    """The first local model of the lowest tier that has one (SPEC: "small local model")."""
+    """``classifier_model`` when the config sets it, else the first local model of the
+    lowest tier that has one (SPEC: "small local model")."""
+    if isinstance(models, Config) and (clf := models.classifier()) is not None:
+        return clf
     eps = models.models if isinstance(models, Config) else tuple(models)
     for tier in TIERS:
         for m in eps:
@@ -509,6 +512,8 @@ def route(
     opened inside the ``route`` span, so its ``llm.call`` is a child of ``route``. Or
     ``base_url``: an OpenAI base URL on loopback (the proxy's own ``.../v1``); anything
     else is refused. ``classifier`` defaults to ``default_classifier(config)``."""
+    if classifier is None and isinstance(config, Config):
+        classifier = default_classifier(config)
     models = config.models if isinstance(config, Config) else tuple(config)
     tiers = configured_tiers(models)
     if override is not None:

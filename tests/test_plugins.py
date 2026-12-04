@@ -238,5 +238,7 @@ def test_ollama_line_unreachable_gives_reason(store):
 def test_local_ollama_host_picks_first_local_model():
     assert local_ollama_host(Config()) == "http://127.0.0.1:11434/v1"
     # A Config refuses to have no writer tiers, so stand in with just the models.
-    cloud_only = SimpleNamespace(models=tuple(m for m in Config().models if m.is_cloud))
+    cloud_only = SimpleNamespace(
+        models=tuple(m for m in Config().models if m.is_cloud), classifier=lambda: None
+    )
     assert local_ollama_host(cloud_only) is None  # type: ignore[arg-type]

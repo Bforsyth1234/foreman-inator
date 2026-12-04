@@ -22,6 +22,7 @@ Layout (every key optional; missing keys take the defaults below)::
     sandbox = "on"       # on | off: model-written code runs under sandbox-exec (#40)
     clarify = true       # ask on a vague issue before working on it (#44)
     embedding_model = "embeddinggemma"   # kNN router (#23); local, never a writer rung
+    # classifier_model = "inkling-2-mini"  # local model that only sorts issues (never a rung)
     knn_threshold = 50   # accepted tickets before the kNN start rule replaces the rules
     explore_rate = 0.10  # share of tickets started one tier lower (#23)
     failure_labels = true  # label every kickback's failure step (#27), local model
@@ -435,6 +436,11 @@ class Config:
     embedding_base_url: str = OLLAMA_URL
     allow_cloud_embedder: bool = False
     embedding_api_key_ref: str | None = None
+    #: The local model for the small jobs (router, clarity check, failure labels). A
+    #: ``[[models]]`` name, or an Ollama model that is then served by the proxy but is never
+    #: a writer rung. None: the first local model of the lowest tier that has one.
+    classifier_model: str | None = None
+    classifier_base_url: str = OLLAMA_URL  # loopback only (7c)
     knn_threshold: int = 50  # accepted tickets before kNN replaces the rules router
     knn_k: int = 10  # neighbours that vote
     knn_timeout_seconds: float = 5.0  # one route-time embedding call, wall clock
@@ -521,10 +527,28 @@ class Config:
             api_key_ref=None if local else self.embedding_api_key_ref,
         )
 
+    def classifier(self) -> ModelEndpoint | None:
+        """The endpoint ``classifier_model`` names, or None when it is not set."""
+        if self.classifier_model is None:
+            return None
+        for m in self.models:
+            if m.name == self.classifier_model:
+                return m
+        return ModelEndpoint(
+            name=self.classifier_model,
+            tier=1,  # a placeholder, as in ``embedder``: it is never a rung
+            kind="local",
+            model=self.classifier_model,
+            base_url=self.classifier_base_url,
+            family="classifier",
+        )
+
     def proxy_models(self) -> tuple[ModelEndpoint, ...]:
         """Every model the worker's proxy serves: the writers and reviewers, plus the
-        embedding model."""
-        return (*self.models, self.embedder())
+        embedding model and a classifier that is not one of the writers."""
+        clf = self.classifier()
+        extra = () if clf is None or clf in self.models else (clf,)
+        return (*self.models, self.embedder(), *extra)
 
     def sandbox_network_for(self, repo: str) -> str:
         """``"allow"``, ``"loopback"`` or ``"none"``: the verify/check network for
@@ -646,6 +670,7 @@ def _validate_learning(cfg: Config) -> None:
             raise ConfigError("a cloud embedding model needs https and embedding_api_key_ref")
     if cfg.embedding_api_key_ref is not None:
         parse_key_ref(cfg.embedding_api_key_ref)
+    _validate_classifier(cfg)
     for name in ("knn_threshold", "knn_k"):
         if getattr(cfg, name) < 1:
             raise ConfigError(f"{name} must be >= 1")
@@ -670,6 +695,19 @@ def _validate_learning(cfg: Config) -> None:
         raise ConfigError("experiments.nightly_hour must be 0-23 and nightly_minute 0-59")
     if not isinstance(ex.shadow, bool):
         raise ConfigError("experiments.shadow must be true or false")
+
+
+def _validate_classifier(cfg: Config) -> None:
+    url = urlparse(cfg.classifier_base_url)
+    if url.scheme not in ("http", "https") or not _is_loopback(url.hostname or ""):
+        raise ConfigError("classifier_base_url must be an http(s) URL on localhost")
+    clf = cfg.classifier()
+    if clf is None:
+        return
+    if not clf.name.strip() or clf.name == cfg.embedding_model:
+        raise ConfigError("classifier_model must not be empty or the embedding model")
+    if clf.kind != "local":
+        raise ConfigError(f"classifier_model {clf.name!r} is a cloud model; it must be local")
 
 
 def _validate_wave17(cfg: Config) -> None:
@@ -932,6 +970,8 @@ _LEARNING_TYPES: dict[str, Any] = {
     "embedding_base_url": str,
     "allow_cloud_embedder": bool,
     "embedding_api_key_ref": str,
+    "classifier_model": str,
+    "classifier_base_url": str,
     "knn_threshold": int,
     "knn_k": int,
     "knn_timeout_seconds": float,

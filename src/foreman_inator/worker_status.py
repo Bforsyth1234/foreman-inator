@@ -334,12 +334,13 @@ def render_status(
 
 
 def local_ollama_host(config: Config) -> str | None:
-    """#35: the base URL of the first local model in ``config`` (its Ollama), or None
-    when every model is cloud (then there is no Ollama to ask)."""
+    """#35: the base URL of the first local model in ``config`` (its Ollama), else the
+    ``classifier_model``'s, or None (then there is no Ollama to ask)."""
     for m in config.models:
         if m.kind == "local":
             return m.base_url
-    return None
+    clf = config.classifier()
+    return clf.base_url if clf is not None else None
 
 
 def ollama_line(host: str, *, transport: httpx.BaseTransport | None = None) -> str:

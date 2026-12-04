@@ -167,7 +167,10 @@ def limits_for(p: Profile) -> Limits:
 
 
 def explore_rate(limits: Limits, config_rate: float) -> float:
-    """The rate the explore draw uses: the profile's, else the config's (``normal``)."""
+    """The rate the explore draw uses: the profile's, else the config's (``normal``). A
+    config rate of 0 turns exploring off for every profile."""
+    if config_rate <= 0:
+        return 0.0
     return config_rate if limits.explore_rate is None else float(limits.explore_rate)
 
 

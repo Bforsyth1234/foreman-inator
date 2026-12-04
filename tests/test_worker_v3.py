@@ -424,14 +424,15 @@ def test_killed_while_labeling_relabels_after_the_restart_within_the_cap(
     stays NULL with no third call (7e)."""
     e = Env(tmp_path, failure_labels=True)
     try:
-        hang = threading.Event()
-        e.worker.label_fn = lambda *a, **k: hang.wait(30)  # the process "dies" here
+        hang, started = threading.Event(), threading.Event()
+        e.worker.label_fn = lambda *a, **k: (started.set(), hang.wait(30))  # "dies" here
         e.label_reply = "not json"  # the model's answer is rejected
         e.review_replies.append(request_changes())
         n = e.label()
         e.once(passing())
         (k,) = e.store.list_kickbacks(ticket_id=e.ticket(n).id)
         repo = e.ticket(n).repo
+        assert started.wait(20)  # the lane's thread has counted the try
         assert e.store.get_cursor(repo, label_tries_cursor(k.id)) == "1"
         before = (e.ticket(n), gh_writes(e))
         e.restart()  # the old worker is gone mid-label
