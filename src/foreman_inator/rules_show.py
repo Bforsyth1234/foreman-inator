@@ -271,7 +271,7 @@ def run(
     return 0
 
 
-# --------------------------------------------------------------------------- checking a recording (#64)
+# ---------------------------------------------------------------- checking a recording (#64)
 
 BEGIN_FENCE = "----- BEGIN REPO INSTRUCTIONS -----"
 END_FENCE = "----- END REPO INSTRUCTIONS -----"
@@ -284,9 +284,11 @@ class RulesCheck:
     """``check_attempt`` on one recorded attempt.
 
     ``verdict``: ``once`` (our rules block is in the first model call once and no rules
-    line is outside it), ``duplicated`` (rules lines found outside our block: OpenCode, or
-    something else in the request, carried them too), ``prompt_missing`` (our block is not
-    in the call verbatim), ``no_rules`` (the prompt has no rules block), ``no_call`` (the
+    line is outside it), ``duplicated`` (our block is in the call, and rules lines are
+    found again outside it, or the block itself more than once: OpenCode, or something
+    else in the request, carried them too), ``prompt_missing`` (our block is not in the
+    call verbatim, whatever rules lines are found: OpenCode changed our prompt, or the
+    recording is partial), ``no_rules`` (the prompt has no rules block), ``no_call`` (the
     attempt made no model call)."""
 
     attempt_id: int | None
@@ -347,7 +349,8 @@ def check_attempt(record: Any) -> RulesCheck:
     prompt the worker sent (its ``user`` row) must be in the first ``llm`` row's request
     once, and none of its lines anywhere else in that request. The text of a rules file
     is looked for line by line, so a copy OpenCode made before our ``defuse`` (or a cut)
-    still counts."""
+    still counts. A prompt OpenCode changed is not a duplicate: lines found while our
+    block itself is missing are our own prompt's."""
     header = getattr(record, "header", None) or {}
     attempt_id = header.get("attempt_id")
     rows: list[dict[str, Any]] = list(getattr(record, "rows", ()) or ())
@@ -370,7 +373,8 @@ def check_attempt(record: Any) -> RulesCheck:
             copies += 1
             rest = text.replace(block, "", 1)
         hits += [(where, line) for line in probes if line in rest]
-    verdict = "duplicated" if hits else ("once" if copies == 1 else "prompt_missing")
+    duplicated = copies >= 1 and (bool(hits) or copies > 1)
+    verdict = "duplicated" if duplicated else ("once" if copies == 1 else "prompt_missing")
     return RulesCheck(attempt_id, verdict, len(block), copies, len(probes), tuple(hits))
 
 
@@ -403,11 +407,14 @@ def format_check(rec: Any, chk: RulesCheck) -> list[str]:
             " the block itself. OpenCode changed our prompt, or the recording is partial:"
             " look at the first call on the traces page.",
         ]
-    lines = [
-        head + "rules DUPLICATED in the first model call.",
-        f"{what}; {chk.probed} rules line(s) looked for outside it: {len(chk.hits)} found."
-        " OpenCode loaded the rules itself as well as our prompt:",
-    ]
+    lines = [head + "rules DUPLICATED in the first model call.", f"{what} in the request."]
+    if not chk.hits:
+        lines.append(f"OpenCode carried our whole prompt {chk.copies} times.")
+        return lines
+    lines.append(
+        f"{chk.probed} rules line(s) looked for outside it: {len(chk.hits)} found."
+        " OpenCode loaded the rules itself as well as our prompt:"
+    )
     lines += [f"  {where}: {line}" for where, line in chk.hits[:SHOW_HITS]]
     if len(chk.hits) > SHOW_HITS:
         lines.append(f"  ... {len(chk.hits) - SHOW_HITS} more")
