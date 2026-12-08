@@ -11,7 +11,8 @@ local ones fail.
 **Status:** built and tested against fakes (over 1,100 automated tests), but not
 yet run end to end (label to merged PR) against real GitHub and real models.
 A first partial run on a private test repo found problems that are still open,
-and the live checks are listed in [todo.md](todo.md#live-checks).
+and the live checks are listed in [todo.md](todo.md#live-checks). It is a
+personal project with no promised support.
 
 ## What happens when you label an issue
 
@@ -63,9 +64,8 @@ ollama pull inkling-2-mini
 fman setup
 ```
 
-This installs from the repo's `main` branch. At the time of writing `main`
-holds only the spec, and the code is on the `wave-*` branches waiting to be
-merged; until they are, install from a checkout as described in
+This installs from the repo's `main` branch. If the install fails, or you want
+a branch that is not merged yet, install from a checkout as described in
 [docs/setup.md](docs/setup.md#1-install-the-fman-command).
 
 `fman setup` opens your browser to register your own private GitHub App, asks
@@ -114,4 +114,4 @@ review, is [docs/setup.md](docs/setup.md).
 - [docs/chat-design.md](docs/chat-design.md): the chat feature's design and decisions (built; live checks pending)
 - [SPEC.md](SPEC.md): the full design; [DONE.md](DONE.md): what was built and where it differs
 
-This is a personal project with no promised support. It is MIT licensed.
+It is MIT licensed.
