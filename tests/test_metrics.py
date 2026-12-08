@@ -353,7 +353,8 @@ def test_trend_lines(ro: Store) -> None:
     """SPEC: "Cost per accepted ticket over time" and "Share of tickets solved locally".
 
     Week of 11-02: T1 T2 T3 T9, spend .63, all local. Week of 11-09: T4 T5 T6, spend 3.60,
-    local T4 only.
+    local T4 only. (Every fixture ticket was accepted in the week it was created; the
+    week of acceptance is what buckets it, see the next tests.)
     """
     pts = q.trend(ro, bucket="week")
     assert [p.bucket for p in pts] == ["2026-11-02", "2026-11-09"]
@@ -370,14 +371,65 @@ def test_trend_lines(ro: Store) -> None:
 
 def test_trend_fills_empty_buckets(ro: Store) -> None:
     days = q.trend(ro, bucket="day")
-    assert days[0].bucket == "2026-11-02" and days[-1].bucket == "2026-11-12"
-    assert len(days) == 11
+    assert days[0].bucket == "2026-11-02" and days[-1].bucket == "2026-11-13"  # T1, T6 accepted
+    assert len(days) == 12
     gap = next(p for p in days if p.bucket == "2026-11-05")  # only dropped T8
     assert (gap.accepted, gap.cost_per_accepted, gap.local_share) == (0, None, None)
     months = q.trend(ro, bucket="month")
     assert [p.bucket for p in months] == ["2026-11-01"]
     with pytest.raises(ValueError):
         q.trend(ro, bucket="year")  # type: ignore[arg-type]
+
+
+def test_trend_buckets_by_the_week_the_ticket_was_accepted(tmp_path: Path) -> None:
+    """#125: a ticket counts in the bucket it was accepted in (``done_at``), not the one
+    it was created in.
+
+    Three tickets created on 11-02 and accepted 11-03 ($1.00), 11-17 ($2.00) and 12-01
+    ($3.00): one point per accepted week with its count and cost per accepted ticket,
+    and the weeks of 11-09 and 11-23, with no accepted ticket, are empty points in
+    between. Bucketed by ``created_at`` this would be a single point (3 accepted).
+    """
+    clock = Clock()
+    s = Store(tmp_path / "accepted.db", clock=clock)
+    accepted = [
+        ("2026-11-03T12:00:00", 1.00),
+        ("2026-11-17T12:00:00", 2.00),
+        ("2026-12-01T12:00:00", 3.00),
+    ]
+    for n, (done, cost) in enumerate(accepted, 1):
+        clock.at("2026-11-02T10:00:00")
+        t = s.create_ticket(
+            repo=APP, issue_number=n, title=f"t{n}", request="r", base_branch="main", routed_tier=1
+        )
+        a = s.add_attempt(t.id, model="small", tier=1, trigger="first")
+        s.finish_attempt(a.id, "accepted", cost_usd=cost)
+        s.set_accepted_attempt(t.id, a.id)
+        clock.at(done)
+        s.set_column(t.id, "done")
+    pts = q.trend(s, bucket="week")
+    assert [(p.bucket, p.accepted) for p in pts] == [
+        ("2026-11-02", 1),
+        ("2026-11-09", 0),
+        ("2026-11-16", 1),
+        ("2026-11-23", 0),
+        ("2026-11-30", 1),
+    ]
+    assert [(p.bucket, p.cost_per_accepted, p.local) for p in pts if p.accepted] == [
+        ("2026-11-02", pytest.approx(1.00), 1),
+        ("2026-11-16", pytest.approx(2.00), 1),
+        ("2026-11-30", pytest.approx(3.00), 1),
+    ]
+    gaps = [p for p in pts if not p.accepted]
+    assert [p.bucket for p in gaps] == ["2026-11-09", "2026-11-23"]
+    for p in gaps:
+        assert (p.spend_usd, p.cost_per_accepted, p.local_share) == (0.0, None, None)
+    months = q.trend(s, bucket="month")
+    assert [(p.bucket, p.accepted, p.cost_per_accepted) for p in months] == [
+        ("2026-11-01", 2, pytest.approx(1.50)),
+        ("2026-12-01", 1, pytest.approx(3.00)),
+    ]
+    s.close()
 
 
 # --- exploration (non-vacuity target) -------------------------------------------------
@@ -484,8 +536,10 @@ def test_page_shows_every_metric_and_escapes_db_text(client: TestClient) -> None
         "Strong writer alone",
         "Cost per accepted ticket",
         "Share of tickets solved locally",
+        "Trends (by week the ticket was accepted)",  # #125: by done_at, not created_at
     ):
         assert heading in body
+    assert "the ticket was created" not in body
     assert "57% <small>(4/7)</small>" in body  # first-try, all models
     assert body.count("<svg") == 2
     assert '<script>alert("x")</script>' not in body
