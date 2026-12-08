@@ -420,3 +420,46 @@ def test_open_columns_match_store() -> None:
     from foreman_inator.db.store import OPEN_COLUMNS as STORE_OPEN
 
     assert set(OPEN_COLUMNS) == set(STORE_OPEN)
+
+
+# --------------------------------------------------------------------------- narrow
+
+
+def test_narrow_keeps_only_the_pr_files_and_frees_the_rest(store: Store, locks: Locks) -> None:
+    """Seen live (2026-12-08): ticket 19's PR changed two files but it still held
+    todo.md from its issue's prediction, so seven tickets waited on it for four days."""
+    a = ticket(store, owned=("todo.md", "docs/releasing.md", "pyproject.toml"))
+    b = ticket(store, owned=("todo.md",))
+    assert locks.may_start(a).ok
+    assert not locks.may_start(b).ok
+    dropped = locks.narrow(a, ["docs/releasing.md", "tests/test_packaging.py"])
+    assert set(dropped) == {"todo.md", "pyproject.toml"}
+    assert set(locks.held(a)) == {"docs/releasing.md"}  # never-held PR files are not taken
+    assert store.get_ticket(a.id).owned_files == ("docs/releasing.md", "tests/test_packaging.py")
+    assert locks.may_start(b).ok
+    assert_no_shared_paths(store)
+
+
+def test_narrow_never_gives_up_a_file_the_pr_changes(store: Store, locks: Locks) -> None:
+    a = ticket(store, owned=("src/", "todo.md"))
+    assert locks.may_start(a).ok
+    locks.narrow(a, ["src/app.py"])
+    b = ticket(store, owned=("src/app.py",))
+    r = locks.may_start(b)
+    assert not r.ok and r.blockers == (a.id,)
+
+
+@pytest.mark.parametrize("files", [[], ["../escape.py"]])
+def test_narrow_with_no_usable_files_changes_nothing(store: Store, locks: Locks, files) -> None:
+    a = ticket(store, owned=("todo.md",))
+    assert locks.may_start(a).ok
+    assert locks.narrow(a, files) == ()
+    assert locks.held(a) == ("todo.md",)
+
+
+def test_a_kickback_after_narrowing_widens_again(store: Store, locks: Locks) -> None:
+    a = ticket(store, owned=("todo.md", "a.py"))
+    assert locks.may_start(a).ok
+    locks.narrow(a, ["a.py"])
+    r = locks.widen(a, ["a.py", "todo.md"])  # the next attempt edits todo.md after all
+    assert r.ok and set(locks.held(a)) == {"a.py", "todo.md"}

@@ -16,7 +16,7 @@ import threading
 from typing import TYPE_CHECKING, Any
 
 from foreman_inator import tracing
-from foreman_inator.db.store import Attempt
+from foreman_inator.db.store import Attempt, Ticket
 from foreman_inator.pr.publisher import PublishError, pr_head_branch
 from foreman_inator.runner.worktree import WorktreeError
 from foreman_inator.tickets import lifecycle
@@ -105,8 +105,32 @@ class PublishSteps:
         # The draft PR is open: now the ticket is in testing (the PR awaits review).
         if self._commit(ticket.id, event) is None:  # type: ignore[attr-defined]
             return
+        self.narrow_locks(ticket, wt.changed_files())
         ctx.ticket = self.store.get_ticket(ticket.id)
         self._run_actions(ctx, plan.actions[1:])  # type: ignore[attr-defined]  # review / skip
+
+    def narrow_locks(self, ticket: Ticket, files: Any) -> None:
+        """While the PR waits for review, hold only the files it changes (``Locks.narrow``)."""
+        dropped = self.locks.narrow(ticket, files)  # type: ignore[attr-defined]
+        if dropped:
+            log.info("ticket %d: PR in review; released %d lock(s) on files it does not "
+                     "change: %s", ticket.id, len(dropped), ", ".join(dropped[:5]))  # fmt: skip
+
+    def narrow_testing_locks(self) -> None:
+        """Startup: tickets already waiting for review before ``narrow`` existed (or whose
+        process died before it ran) hold only their PR's files, from the attempt's
+        worktree; one whose worktree is gone keeps what it holds."""
+        for t in self.store.list_tickets(column=("testing",)):
+            atts = self.store.list_attempts(t.id)
+            if t.pr_number is None or not atts:
+                continue
+            try:
+                wt = self._mirror(t.repo).open(t.issue_number, len(atts))  # type: ignore[attr-defined]
+                files = wt.changed_files()
+            except Exception as exc:  # noqa: BLE001 - a missing worktree only skips this
+                log.debug("ticket %d: no worktree to narrow locks from (%s)", t.id, exc)
+                continue
+            self.narrow_locks(t, files)
 
 
 __all__ = ["PublishSteps"]

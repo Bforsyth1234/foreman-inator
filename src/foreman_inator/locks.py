@@ -54,6 +54,11 @@ Rules
   (highest id) yields: all its locks are released and it waits, holding nothing, for its
   whole wanted set. A ticket holding nothing cannot be waited on, so the cycle is gone,
   and the oldest ticket in any chain never yields, so the repo always makes progress.
+* **Narrowing** (``narrow``): once a ticket's PR is open it waits for review, often
+  for days. Its wanted set and its locks then shrink to exactly the PR's changed files,
+  so a file it only *predicted* (``todo.md`` in a "Tracks todo #88" issue) does not
+  block every other ticket meanwhile. A kickback attempt that edits more files widens
+  again, as any attempt does. Pairs and an empty file list are left as they are.
 * **Release**: ``release`` on merge, drop, or handover-and-close (``RELEASE_LOCKS``);
   safe to call twice. **Sweeping**: lock rows of tickets that are ``done`` or
   ``dropped`` are stale (a crash between the column change and the release); ``sweep``
@@ -599,6 +604,29 @@ class Locks:
         for old, new in renames:
             paths += [old, new]
         return self.acquire(ticket, paths)
+
+    def narrow(self, ticket: Ticket | int, files: Iterable[str]) -> tuple[str, ...]:
+        """Wanted and held become exactly ``files`` (a published PR's changed files),
+        atomically: the old rows go and the new ones are taken in one transaction, so no
+        other ticket can take one of the kept files in between. Returns the keys dropped.
+        A pair side, a closed ticket or an empty ``files`` is left unchanged."""
+        tid = _tid(ticket)
+        keep = clean_paths(files)
+        if not keep:
+            return ()
+        with self.store.transaction():
+            t = self.store.get_ticket(tid)
+            if t.column not in OPEN_COLUMNS or self._pair(tid) is not None:
+                return ()
+            before = self.held(tid)
+            keys = sorted({lock_key(p) for p in keep})
+            dropped = tuple(k for k in before if not covered(k, keys))
+            if not dropped and list(t.owned_files) == keep:
+                return ()
+            self.store.update_ticket(tid, owned_files=keep)
+            self.store.release_locks(tid)
+            self.store.acquire_locks(tid, t.repo, [k for k in keys if covered(k, before)])
+            return dropped
 
     def release(self, ticket: Ticket | int, *, pair_over: bool = False) -> int:
         """Drop every lock the ticket holds (merge, drop, handover-and-close). Idempotent.
