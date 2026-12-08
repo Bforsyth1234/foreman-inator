@@ -87,6 +87,9 @@ Rules as implemented:
   tokens pass the limit by at most one call's input. ``None`` turns a limit off, and is
   the constructor's default (so a bare ``Spend`` keeps the old behaviour); the worker
   passes the config's values, whose defaults are the ``DEFAULT_ATTEMPT_*`` constants.
+  An allowed writer call under such a limit gets a ``BudgetUse`` (the larger share of
+  its limits used, from the same attempt row) back from ``hook`` instead of True; the
+  proxy adds its wrap-up notice from 70% (``proxy.budget_notice``).
 * **Flat-fee plans.** A cloud model with ``plan_usd_month`` set (the GLM Coding Plan)
   costs nothing per call, so its calls skip the daily, monthly and experiments caps,
   approvals and the per-attempt USD budget; they reserve nothing. Each call is still
@@ -149,6 +152,7 @@ from foreman_inator import config as config_defaults
 from foreman_inator.config import Config, ModelEndpoint, SpendCaps
 from foreman_inator.db.store import NotFoundError, SpendApproval, SpendEntry, Store, Ticket
 from foreman_inator.plan_quota import PlanCredits, PlanPause, PlanQuota, account_of
+from foreman_inator.proxy.budget_notice import BudgetUse
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Iterator
@@ -635,11 +639,12 @@ class Spend:
         phase: str = "estimate",
         credits: float | None = None,
         quota: QuotaHit | None = None,
-    ) -> bool | None:
+    ) -> bool | BudgetUse | None:
         """``ModelProxy(spend_hook=spend.hook)``. ``estimate``: allow (and reserve) or refuse
-        before anything is sent. ``actual``: settle the reservation and record the cost
-        (``credits``: a plan call's estimated credits, #85). ``quota``: z.ai refused a plan
-        call for quota; pause the plan."""
+        before anything is sent; an allowed writer call under a per-attempt budget gets that
+        budget's `BudgetUse` instead of True (the proxy's wrap-up notice). ``actual``:
+        settle the reservation and record the cost (``credits``: a plan call's estimated
+        credits, #85). ``quota``: z.ai refused a plan call for quota; pause the plan."""
         if phase == "quota":
             if quota is not None and endpoint.plan_usd_month is not None:
                 self._plan_quota_hit(endpoint, context, quota)
@@ -703,7 +708,7 @@ class Spend:
         ticket_id = self._attempt_ticket[attempt_id]
         return _Who(ticket_id, attempt_id if ticket_id is not None else None, review_id)
 
-    def _estimate(self, ep: ModelEndpoint, estimate: float, ctx, bucket: str) -> bool:
+    def _estimate(self, ep: ModelEndpoint, estimate: float, ctx, bucket: str) -> bool | BudgetUse:
         if bucket not in BUCKETS:
             log.warning("spend: unknown bucket %r; refusing", bucket)
             return False
@@ -713,7 +718,7 @@ class Spend:
             if not self._repo_allows_cloud(who):
                 return self._refuse_local_only(ep, estimate, bucket, who, now)
             reserved = self._reserved(bucket, now)
-            stop = self._attempt_check(ep, estimate, ctx, bucket, who, now)
+            stop, use = self._attempt_check(ep, estimate, ctx, bucket, who, now)
             if stop is not None:
                 return self._stop(stop, who, ep)
             refusal = self._cap_check(estimate, bucket, now, reserved)
@@ -734,7 +739,7 @@ class Spend:
             key = self._key(ep, ctx, bucket)
             res = _Reservation(estimate, now, who.attempt_id if granted else None, thrifty=thrifty)
             self._state.reservations.setdefault(key, deque()).append(res)
-            return True
+            return use or True
 
     def _refuse_local_only(
         self, ep: ModelEndpoint, estimate: float, bucket: str, who: _Who, now: datetime
@@ -751,7 +756,7 @@ class Spend:
         )
         return False
 
-    def _plan_estimate(self, ep: ModelEndpoint, ctx, bucket: str) -> bool:
+    def _plan_estimate(self, ep: ModelEndpoint, ctx, bucket: str) -> bool | BudgetUse:
         """A flat-fee plan call: no caps, no reservation; local-only and the attempt's
         input-token limit still refuse it."""
         if bucket not in BUCKETS:
@@ -766,8 +771,8 @@ class Spend:
             if pause is not None:
                 self._remember_quota_refusal(ep, pause, bucket, who, now)
                 return False
-            stop = self._attempt_check(ep, 0.0, ctx, bucket, who, now)
-            return True if stop is None else self._stop(stop, who, ep)
+            stop, use = self._attempt_check(ep, 0.0, ctx, bucket, who, now)
+            return (use or True) if stop is None else self._stop(stop, who, ep)
 
     def _plan_quota_hit(self, ep: ModelEndpoint, ctx, hit: QuotaHit) -> None:
         """#85: z.ai refused a plan call for quota: pause the account; the call's attempt
@@ -833,7 +838,7 @@ class Spend:
             return True
         return self.store.repo_allows_cloud(repo)
 
-    def _local_estimate(self, ep: ModelEndpoint, ctx) -> bool:
+    def _local_estimate(self, ep: ModelEndpoint, ctx) -> bool | BudgetUse:
         """A local call: only the attempt's input-token limit can refuse it (#58)."""
         if self.attempt_max_input_tokens.get(ep.kind) is None:
             return True
@@ -841,24 +846,27 @@ class Spend:
         with self._lock:
             now = self.now()
             who = self._who(ctx)
-            stop = self._attempt_check(ep, 0.0, ctx, bucket, who, now)
-            return True if stop is None else self._stop(stop, who, ep)
+            stop, use = self._attempt_check(ep, 0.0, ctx, bucket, who, now)
+            return (use or True) if stop is None else self._stop(stop, who, ep)
 
     def _attempt_check(
         self, ep: ModelEndpoint, estimate: float, ctx, bucket: str, who: _Who, now: datetime
-    ) -> Refusal | None:
-        """The per-attempt budget (#58) for a writer call, or None when it fits."""
+    ) -> tuple[Refusal | None, BudgetUse | None]:
+        """The per-attempt budget (#58) for a writer call: the refusal (None when it fits)
+        and how much of the budget the attempt has used (None: no budget applies), the
+        larger share when it has both. The wrap-up notice reads the latter."""
         if bucket != "live" or who.attempt_id is None or getattr(ctx, "review_id", None):
-            return None
+            return None, None
         token_limit = self.attempt_max_input_tokens.get(ep.kind)
         budget = self.attempt_budget_usd if ep.metered else None
         if token_limit is None and budget is None:
-            return None
+            return None, None
         try:
             att = self.store.get_attempt(who.attempt_id)
         except NotFoundError:
-            return None
+            return None, None
         reserved = self._attempt_reserved(who.attempt_id)
+        tokens_in = int(att.tokens_in or 0)
         base = Refusal(
             bucket="live",
             cap="attempt",
@@ -868,13 +876,19 @@ class Spend:
             estimate_usd=estimate,
             resets_at=None,
             at=now,
-            tokens_in=int(att.tokens_in or 0),
+            tokens_in=tokens_in,
         )
-        if token_limit is not None and int(att.tokens_in or 0) >= token_limit:
-            return replace(base, token_limit=int(token_limit))
+        uses = []
+        if token_limit is not None:
+            uses.append(BudgetUse(tokens_in, token_limit, "tokens"))
+        if budget is not None:
+            uses.append(BudgetUse(base.spent_usd + reserved, budget, "usd"))
+        use = max(uses, key=lambda u: u.share)
+        if token_limit is not None and tokens_in >= token_limit:
+            return replace(base, token_limit=int(token_limit)), use
         if budget is not None and not _fits(base.spent_usd + reserved, estimate, budget):
-            return base
-        return None
+            return base, use
+        return None, use
 
     def _attempt_reserved(self, attempt_id: int) -> float:
         """Unsettled live writer-call reservations of one attempt (keys from ``_key``)."""
