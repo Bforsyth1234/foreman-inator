@@ -21,7 +21,13 @@
   ``worker_status.set_verify_command`` (``fman repo set-verify``; unflags tickets waiting
   for one), ``Store.set_install_command`` (``set-install``), ``worker_status.set_profile``
   (``set-profile``), ``Store.set_cloud`` (``set-cloud``), ``Store.set_chat_network``
-  (``set-chat-network``). Only changed values are written.
+  (``set-chat-network``). Only changed values are written;
+* ``POST /settings/plan``: one cloud model's flat-fee plan (``plan_usd_month``,
+  ``plan_tier``) through ``config.set_plan`` (``fman config plan``'s own function), set on
+  every model of the same subscription (same ``base_url`` and ``api_key_ref``), with the
+  same ``config_hash`` guard and ``config.save`` as the config form. ``models`` is read
+  only at worker start, so the page then says a restart is needed (``HELD_TEXT``,
+  ``setup.RESTART_TEXT``).
 
 Every POST goes through ``forms.FormGuard`` (CSRF token, own loopback Origin/Host: 403
 and no change otherwise). Every value from the file or the database is HTML-escaped; no
@@ -54,10 +60,11 @@ from foreman_inator.config import Config, ConfigError
 from foreman_inator.db.store import Store
 from foreman_inator.metrics import forms, web
 from foreman_inator.routing import profile as prof
-from foreman_inator.worker_config_reload import changes
+from foreman_inator.worker_config_reload import HELD_TEXT, changes, hold_restart_fields
 
 SETTINGS_PATH = "/settings"
 REPO_PATH = "/settings/repo"
+PLAN_PATH = "/settings/plan"
 #: The page's nav entry (the wiring step adds it to ``web.full_app``'s nav).
 NAV_ENTRY = (SETTINGS_PATH, "Settings")
 
@@ -233,13 +240,7 @@ def save_form(
     """Validate and write the form; the change lines. Raises ``ConfigError`` (file not
     touched) or ``_Fail`` (stale page). Added repos go through ``check_added_repos``
     (``access`` None: ``setup.installation_access``)."""
-    seen = form.get("config_hash", "")
-    if seen != file_hash(path):
-        raise _Fail(
-            "config.toml changed since this page was loaded; nothing was saved."
-            " Look at the values below and save again.",
-            409,
-        )
+    _check_hash(path, form)
     raw = read_raw(path)
     old = build(path, raw)
     new = check_added_repos(old, build(path, apply_form(raw, form)), access)
@@ -247,6 +248,54 @@ def save_form(
     if lines:
         config_mod.save(new, path)
     return new, lines
+
+
+def _check_hash(path: Path, form: dict[str, str]) -> None:
+    if form.get("config_hash", "") != file_hash(path):
+        raise _Fail(
+            "config.toml changed since this page was loaded; nothing was saved."
+            " Look at the values below and save again.",
+            409,
+        )
+
+
+def plan_groups(cfg: Config) -> list[tuple[config_mod.ModelEndpoint, ...]]:
+    """The cloud models grouped by subscription (``config.plan_group``), in file order.
+    Local models have no plan and are left out."""
+    seen: set[str] = set()
+    out = []
+    for m in cfg.models:
+        if m.is_cloud and m.name not in seen:
+            group = config_mod.plan_group(cfg, m.name)
+            seen.update(x.name for x in group)
+            out.append(group)
+    return out
+
+
+def save_plan(path: Path, form: dict[str, str]) -> tuple[Config, Config, list[str]]:
+    """Validate and write one plan form: the old and new config and the change lines
+    (one per model of the subscription whose plan changed). Raises ``ConfigError`` (file
+    not touched) or ``_Fail`` (stale page)."""
+    from foreman_inator.setup import plan_text
+
+    _check_hash(path, form)
+    old = build(path, read_raw(path))
+    fee_text = form.get("plan_usd_month", "").strip()
+    fee = _number(fee_text) if fee_text else None
+    tier = form.get("plan_tier", "").strip() or None
+    try:
+        new, group = config_mod.set_plan(old, form.get("model", ""), fee, tier)
+    except ConfigError as exc:
+        raise ConfigError(f"{path}: {exc}") from exc
+    after = {m.name: m for m in new.models}
+    lines = [
+        f"{m.name}: {plan_text(m)} -> {plan_text(after[m.name])}"
+        for m in group
+        if plan_text(m) != plan_text(after[m.name])
+    ]
+    if new != old:
+        config_mod.save(new, path)
+    return old, new, lines
 
 
 # =========================================================================== html
@@ -324,6 +373,74 @@ def _repo_form(guard: forms.FormGuard, repo: str, v: dict[str, str]) -> str:
     return f"<h3>{e(repo)}</h3>" + guard.form(REPO_PATH, inner, button=f"Save {repo}")
 
 
+PLAN_NOTE = (
+    "A cloud model on a flat-fee subscription: its calls skip the spend caps and are"
+    " logged at list price. Empty fee and no tier: pay per token. Plans are part of"
+    " `models`, which the worker reads only when it starts."
+)
+
+
+def _plan_form(
+    guard: forms.FormGuard,
+    group: Sequence[config_mod.ModelEndpoint],
+    digest: str,
+    shown: dict[str, str] | None,
+) -> str:
+    """One subscription's form. ``shown``: the values a refused POST sent for it."""
+    from foreman_inator.setup import plan_text, shared_plan_text
+
+    first = group[0]
+    if shown is None:
+        fee = "" if first.plan_usd_month is None else f"{first.plan_usd_month:g}"
+        shown = {"plan_usd_month": fee, "plan_tier": first.plan_tier or ""}
+    rows = "".join(f"<li>{e(m.name)} ({e(m.model)}): {e(plan_text(m))}</li>" for m in group)
+    notes = ""
+    if shared := shared_plan_text(group):
+        notes += f"<p>{e(shared)}</p>"
+    if len({(m.plan_usd_month, m.plan_tier) for m in group}) > 1:
+        notes += "<p>Their plans differ now; saving sets this one plan on all of them.</p>"
+    tiers = "".join(
+        f'<option value="{e(t)}"{" selected" if t == shown["plan_tier"] else ""}>'
+        f"{e(t or '(none)')}</option>"
+        for t in ("", *config_mod.plan_tiers())
+    )
+    inner = (
+        f'<input type="hidden" name="config_hash" value="{e(digest)}">'
+        f'<input type="hidden" name="model" value="{e(first.name)}">'
+        f'<p><label>Monthly fee (USD) <input type="text" name="plan_usd_month"'
+        f' value="{e(shown["plan_usd_month"])}"></label> (empty: pay per token)'
+        f' <label>Tier <select name="plan_tier">{tiers}</select></label></p>'
+    )
+    names = ", ".join(m.name for m in group)
+    return f"<h3>{e(names)}</h3><ul>{rows}</ul>{notes}" + guard.form(
+        PLAN_PATH, inner, button=f"Save plan for {names}"
+    )
+
+
+def _plan_section(
+    guard: forms.FormGuard, cfg: Config, digest: str, shown: dict[str, str] | None
+) -> str:
+    groups = plan_groups(cfg)
+    head = f'<h2>Subscription plans</h2><p class="lede">{e(PLAN_NOTE)}</p>'
+    if not groups:
+        return head + "<p>No cloud models.</p>"
+    want = shown.get("model") if shown else None
+    return head + "".join(
+        _plan_form(guard, g, digest, shown if want in {m.name for m in g} else None) for g in groups
+    )
+
+
+def _restart_notice(old: Config, new: Config) -> str:
+    """The worker's own held-field line per restart field changed, and RESTART_TEXT."""
+    from foreman_inator.setup import RESTART_TEXT
+
+    held = hold_restart_fields(old, new)[1]
+    if not held:
+        return ""
+    lines = [HELD_TEXT.format(f) for f in held] + RESTART_TEXT.split("\n")
+    return "".join(f"<p>{e(x)}</p>" for x in lines)
+
+
 # =========================================================================== routes
 
 
@@ -371,6 +488,7 @@ def routes(
         message: str = "",
         values: dict[str, str] | None = None,
         status: int = 200,
+        plan_shown: dict[str, str] | None = None,
     ) -> HTMLResponse:
         path = cfg_path()
         head = (
@@ -386,7 +504,12 @@ def routes(
             )
             return page(head + message + body, status if status != 200 else 500)
         shown = values if values is not None else form_values(cfg)
-        body = _config_form(guard, shown, file_hash(path)) + repo_section(cfg)
+        digest = file_hash(path)
+        body = (
+            _config_form(guard, shown, digest)
+            + _plan_section(guard, cfg, digest, plan_shown)
+            + repo_section(cfg)
+        )
         return page(head + message + body, status)
 
     def settings(request: Request) -> Response:
@@ -405,6 +528,19 @@ def routes(
                 status=400,
             )
         return render(_changed(lines))
+
+    def save_plan_form(request: Request, form: dict[str, str]) -> Response:
+        try:
+            old, new, lines = save_plan(cfg_path(), form)
+        except _Fail as f:
+            return render(_message(str(f), True), status=f.status)
+        except ConfigError as exc:
+            return render(
+                _message(f"Not saved: {exc}", True) + "<p>config.toml was not changed.</p>",
+                status=400,
+                plan_shown={k: v for k, v in form.items() if k != "config_hash"},
+            )
+        return render("<h2>Subscription plans</h2>" + _changed(lines) + _restart_notice(old, new))
 
     def save_repo(request: Request, form: dict[str, str]) -> Response:
         from foreman_inator.worker_status import set_profile, set_verify_command
@@ -458,6 +594,7 @@ def routes(
         Route(SETTINGS_PATH, settings, methods=["GET"]),
         guard.post_route(SETTINGS_PATH, save),
         guard.post_route(REPO_PATH, save_repo),
+        guard.post_route(PLAN_PATH, save_plan_form),
     ]
 
 
@@ -470,12 +607,15 @@ def _line(label: str, cur: dict[str, str], want: dict[str, str], key: str) -> st
 
 __all__ = [
     "NAV_ENTRY",
+    "PLAN_PATH",
     "REPO_PATH",
     "RELOAD_NOTE",
     "SETTINGS_PATH",
     "apply_form",
     "build",
     "form_values",
+    "plan_groups",
     "routes",
     "save_form",
+    "save_plan",
 ]

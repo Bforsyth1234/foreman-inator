@@ -1,6 +1,6 @@
 """Command-line entry point for `foreman-inator` and its alias `fman`.
 
-Commands: ``setup`` (#8), ``config set-key`` (#2), ``run`` and ``status`` and
+Commands: ``setup`` (#8), ``config set-key`` (#2), ``config plan``, ``run`` and ``status`` and
 ``repo set-verify`` (#14), ``metrics`` and ``approve-spend`` (#21), ``experiment run |
 status | promote`` and ``replay`` (#29), ``repo add | remove | list`` (#56), ``prune``
 (#56), ``repo set-profile`` (#51), ``rules show`` (#42), ``repo set-cloud`` (#49),
@@ -68,6 +68,30 @@ def config_set_key(
     except cfg.ConfigError as exc:
         raise typer.BadParameter(str(exc)) from exc
     typer.echo(f'Stored. In config.toml use: api_key_ref = "{ref}"')
+
+
+@config_app.command("plan")
+def config_plan(
+    model: Annotated[str, typer.Argument(help="Model name from config.toml, e.g. glm.")],
+    usd_month: Annotated[
+        float | None, typer.Option("--usd-month", help="The plan's monthly fee in USD.")
+    ] = None,
+    tier: Annotated[
+        str | None, typer.Option("--tier", help="The GLM Coding Plan tier: lite, pro or max.")
+    ] = None,
+    clear: Annotated[
+        bool, typer.Option("--clear", help="Remove the plan: pay per token again.")
+    ] = False,
+) -> None:
+    """Show, set or clear a cloud model's flat-fee plan (plan_usd_month, plan_tier).
+
+    With no option it prints the plan. A change applies to every model on the same
+    subscription (same base_url and api_key_ref) and needs a worker restart."""
+    from foreman_inator.setup import config_plan_command
+
+    raise typer.Exit(
+        config_plan_command(model, usd_month=usd_month, tier=tier, clear=clear, echo=typer.echo)
+    )
 
 
 @app.command("run")

@@ -182,8 +182,16 @@ every model is one rung of the escalation ladder.
 | `api_key_ref` | for cloud | `"keychain:foreman-inator/<name>"`. |
 | `vision` | no | `true`: this model takes images. Images that allowed users attached to the issue (body, answers, comments) are fetched by the worker from GitHub's attachment hosts and described by a vision model (a local one first; a cloud one only when the repo allows cloud, inside the spend caps); the writer gets the descriptions as text. Default `false`. |
 | `wire` | no | How the writer (OpenCode) talks to the model through the proxy: `"openai"` (default, `chat/completions`) or `"anthropic"` (Anthropic's native Messages route, `/v1/messages`, which keeps prompt caching). The reviewer and router use `chat/completions` either way. |
-| `plan_usd_month` | no | A flat-fee subscription for this cloud model, in USD a month (e.g. `18.0` for the GLM Coding Plan). Its calls skip the daily, monthly and experiments caps, approvals and the per-attempt USD budget (the input-token limit and local-only repos still apply). Each call is still logged at list price, and `fman status` shows the plan's calls this month and what they would have cost metered. Unset: pay per token, counted toward the caps. |
+| `plan_usd_month` | no | A flat-fee subscription for this cloud model, in USD a month (e.g. `12.6` for the GLM Coding Plan Lite): above 0, at most 1000. Its calls skip the daily, monthly and experiments caps, approvals and the per-attempt USD budget (the input-token limit and local-only repos still apply). Each call is still logged at list price, and `fman status` shows the plan's calls this month and what they would have cost metered. Unset: pay per token, counted toward the caps. |
 | `plan_tier` | no | The GLM Coding Plan tier, `"lite"`, `"pro"` or `"max"` (needs `plan_usd_month`). Sets the credit limits per 5 hours and per week (Lite 2,000 / 10,000, Pro 12,000 / 60,000, Max 28,000 / 140,000). `fman status` shows the credits used, estimated locally from token counts (z.ai has no usage API). When z.ai answers a call with a quota error (HTTP 429, codes 1308–1321) the model is paused until the reset time it gives: its tickets wait (not a failed attempt, no escalation to Claude) and resume on their own. |
+
+Several models can share one subscription (for example `glm-small` at tier 1 and
+`glm` at tier 2 on the same z.ai plan). Give each the same `plan_usd_month` and
+`plan_tier`. `fman config plan <model>` ([commands.md](commands.md#fman-config-plan))
+and the "Subscription plans" section of the `/settings` page edit both keys
+without editing the file by hand, and set them on every cloud model with the
+same `base_url` and `api_key_ref` at once. Like the rest of `[[models]]`, a
+change needs a worker restart.
 
 The defaults:
 
