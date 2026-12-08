@@ -751,8 +751,8 @@ def shared_plan_text(group: Sequence[config.ModelEndpoint]) -> str:
     if len(group) < 2:
         return ""
     return (
-        f"{', '.join(m.name for m in group)} share one subscription (same base_url and"
-        " api_key_ref): a plan change applies to all of them."
+        f"{', '.join(m.name for m in group)} share one subscription (same api_key_ref):"
+        " a plan change applies to all of them."
     )
 
 

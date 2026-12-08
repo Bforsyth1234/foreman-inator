@@ -186,12 +186,20 @@ every model is one rung of the escalation ladder.
 | `plan_tier` | no | The GLM Coding Plan tier, `"lite"`, `"pro"` or `"max"` (needs `plan_usd_month`). Sets the credit limits per 5 hours and per week (Lite 2,000 / 10,000, Pro 12,000 / 60,000, Max 28,000 / 140,000). `fman status` shows the credits used, estimated locally from token counts (z.ai has no usage API). When z.ai answers a call with a quota error (HTTP 429, codes 1308–1321) the model is paused until the reset time it gives: its tickets wait (not a failed attempt, no escalation to Claude) and resume on their own. |
 
 Several models can share one subscription (for example `glm-small` at tier 1 and
-`glm` at tier 2 on the same z.ai plan). Give each the same `plan_usd_month` and
-`plan_tier`. `fman config plan <model>` ([commands.md](commands.md#fman-config-plan))
-and the "Subscription plans" section of the `/settings` page edit both keys
-without editing the file by hand, and set them on every cloud model with the
-same `base_url` and `api_key_ref` at once. Like the rest of `[[models]]`, a
-change needs a worker restart.
+`glm` at tier 2 on the same z.ai plan). Models are on one subscription when they
+have the same `api_key_ref`, whatever their `base_url` (z.ai bills and meters by
+account, and one plan covers both its coding and its Anthropic endpoint). Give
+each the same `plan_usd_month` and `plan_tier`. `fman config plan <model>`
+([commands.md](commands.md#fman-config-plan)) and the "Subscription plans"
+section of the `/settings` page edit both keys without editing the file by
+hand, and set them on every cloud model with the same `api_key_ref` at once.
+Like the rest of `[[models]]`, a change needs a worker restart.
+
+`fman status` shows one plan entry per subscription, with its one fee and the
+calls of all its models added up, for example `glm-small, glm plan
+$12.60/month, not capped: 631 calls this month, $15.13 at list price`. If the
+models' fees or tiers in the file differ, the entry says so and shows the
+first model's fee; credits use the tier of the first model that has one.
 
 The defaults:
 

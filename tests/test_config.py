@@ -417,8 +417,9 @@ def test_plan_fee_is_cloud_only_and_a_number(foreman_home: Path) -> None:
 
 
 def _plan_config() -> Config:
-    """Two models on one z.ai subscription (same base_url and key), another cloud model
-    with the same key on a different URL, a local model, and non-default settings that a
+    """Two models with a plan on one z.ai subscription (same base_url and key), a third
+    with the same key on a different URL and no plan yet (the same subscription: the key
+    decides), a local model, and non-default settings that a
     plan edit must keep."""
     inkling, glm, opus, fable = config.default_models()
     small = ModelEndpoint(
@@ -457,11 +458,12 @@ def _without_plans(cfg: Config) -> Config:
     )
 
 
-def test_plan_group_is_same_base_url_and_key_ref() -> None:
+def test_plan_group_is_the_same_key_ref_whatever_the_url() -> None:
     cfg = _plan_config()
-    assert [m.name for m in config.plan_group(cfg, "glm")] == ["glm-small", "glm"]
-    assert [m.name for m in config.plan_group(cfg, "glm-small")] == ["glm-small", "glm"]
-    assert [m.name for m in config.plan_group(cfg, "glm-other-url")] == ["glm-other-url"]
+    glm_three = ["glm-small", "glm", "glm-other-url"]  # one key, two z.ai URLs
+    assert [m.name for m in config.plan_group(cfg, "glm")] == glm_three
+    assert [m.name for m in config.plan_group(cfg, "glm-small")] == glm_three
+    assert [m.name for m in config.plan_group(cfg, "glm-other-url")] == glm_three
     assert [m.name for m in config.plan_group(cfg, "inkling-2-mini")] == ["inkling-2-mini"]
     # claude-opus and claude-fable share a URL and key too
     assert [m.name for m in config.plan_group(cfg, "claude-opus")] == [
@@ -473,9 +475,9 @@ def test_plan_group_is_same_base_url_and_key_ref() -> None:
 def test_set_plan_sets_changes_and_clears_the_whole_subscription() -> None:
     cfg = _plan_config()
     new, group = config.set_plan(cfg, "glm", 12.6, "lite")
-    assert [m.name for m in group] == ["glm-small", "glm"]
+    assert [m.name for m in group] == ["glm-small", "glm", "glm-other-url"]
     assert _plans(new)["glm-small"] == _plans(new)["glm"] == (12.6, "lite")
-    assert _plans(new)["glm-other-url"] == (None, None)
+    assert _plans(new)["glm-other-url"] == (12.6, "lite")  # same key, other URL
     new, _ = config.set_plan(new, "glm-small", 30, "pro")
     assert _plans(new)["glm"] == (30.0, "pro")
     new, _ = config.set_plan(new, "glm", None, None)
@@ -564,7 +566,7 @@ def test_cli_plan_shows_sets_changes_and_clears(foreman_home: Path) -> None:
     code, out = _cli("glm")
     assert code == 0
     assert "glm-small: $18.00/month, tier lite\nglm: $18.00/month, tier lite\n" in out
-    assert "glm-small, glm share one subscription (same base_url and api_key_ref)" in out
+    assert "glm-small, glm, glm-other-url share one subscription (same api_key_ref)" in out
     assert HELD not in out
 
     code, out = _cli("glm", "--usd-month", "12.6", "--tier", "lite")
@@ -584,14 +586,17 @@ def test_cli_plan_shows_sets_changes_and_clears(foreman_home: Path) -> None:
     assert HELD in out
     assert _plans(config.load(path))["glm-small"] == (None, None)
 
-    code, out = _cli("glm-other-url")
-    assert code == 0 and "share one subscription" not in out
+    code, out = _cli("glm-other-url")  # same key on another URL: the same subscription
+    assert code == 0 and "glm-small, glm, glm-other-url share one subscription" in out
+    code, out = _cli("claude-opus")  # another key: another subscription
+    assert code == 0 and "claude-opus, claude-fable share one subscription" in out
+    assert "glm" not in out
     code, out = _cli("inkling-2-mini")
     assert code == 0 and "local model, no plan" in out
 
 
 def test_cli_plan_unchanged_needs_no_restart(foreman_home: Path) -> None:
-    path = config.save(_plan_config())
+    path = config.save(config.set_plan(_plan_config(), "glm", 18.0, "lite")[0])
     before = path.read_bytes()
     code, out = _cli("glm", "--usd-month", "18", "--tier", "lite")
     assert code == 0
@@ -628,3 +633,19 @@ def test_cli_plan_never_prints_a_key(foreman_home: Path, fake_keyring: FakeKeyri
     assert code == 0 and "-> $12.60/month" in out
     assert "fake-secret-value-123" not in out
     assert fake_keyring.gets == []  # the Keychain is never read
+
+
+def test_plan_account_is_the_key_ref_else_the_base_url() -> None:
+    from dataclasses import replace
+
+    from foreman_inator import plan_quota
+
+    cfg = _plan_config()
+    glm, other = cfg.model("glm"), cfg.model("glm-other-url")
+    assert config.plan_account(glm) == config.plan_account(other) == glm.api_key_ref
+    assert config.same_plan(glm, other)
+    keyless = replace(glm, api_key_ref=None)
+    assert config.plan_account(keyless) == glm.base_url
+    assert config.same_plan(keyless, replace(other, api_key_ref=None, base_url=glm.base_url))
+    assert not config.same_plan(keyless, replace(other, api_key_ref=None))
+    assert plan_quota.account_of is config.plan_account  # credits and pauses: the same rule

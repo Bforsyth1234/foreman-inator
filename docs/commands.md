@@ -74,8 +74,9 @@ fman config plan <model> --clear                        # pay per token again
 Shows, sets or clears a cloud model's flat-fee plan: `plan_usd_month` and
 `plan_tier` on its `[[models]]` table ([configuration.md](configuration.md#models)).
 An option left out keeps its current value. The change applies to every model
-on the same subscription, meaning every cloud model with the same `base_url`
-and the same `api_key_ref`, so their plans cannot drift apart; the command
+on the same subscription, meaning every cloud model with the same `api_key_ref`
+(whatever its `base_url`: one z.ai plan covers more than one endpoint), so
+their plans cannot drift apart; the command
 names them. The values are validated as `config.toml` is when it loads, and the
 file is rewritten as `fman repo add` rewrites it (comments are not kept).
 `models` is read only when the worker starts, so after a change the command

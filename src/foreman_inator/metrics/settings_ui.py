@@ -24,7 +24,7 @@
   (``set-chat-network``). Only changed values are written;
 * ``POST /settings/plan``: one cloud model's flat-fee plan (``plan_usd_month``,
   ``plan_tier``) through ``config.set_plan`` (``fman config plan``'s own function), set on
-  every model of the same subscription (same ``base_url`` and ``api_key_ref``), with the
+  every model of the same subscription (same ``api_key_ref``, ``config.plan_account``), with the
   same ``config_hash`` guard and ``config.save`` as the config form. ``models`` is read
   only at worker start, so the page then says a restart is needed (``HELD_TEXT``,
   ``setup.RESTART_TEXT``).

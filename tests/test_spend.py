@@ -451,6 +451,105 @@ def test_plan_calls_skip_the_caps_but_are_logged_at_list_price(store):
     assert spend.blocked() is not None  # metered spend still does
 
 
+def test_a_lone_plan_model_renders_as_before(store):
+    spend = make_plan_spend(store)
+    assert call(spend, 3.0, ctx(), PLAN)
+    assert call(spend, 2.0, ctx(), PLAN)
+    line = spend.summary().status_line()
+    assert (
+        "this month; glm plan $18.00/month, not capped: 2 calls this month, $5.00 at list price;"
+        in line
+    )
+
+
+# One z.ai key: glm-small and glm on the coding URL, glm-claude on the Anthropic URL.
+_GLM = Config().model("glm")
+SUB_SMALL = replace(
+    _GLM, name="glm-small", tier=1, model="glm-4.7", plan_usd_month=12.6, plan_tier="lite"
+)
+SUB_GLM = replace(_GLM, plan_usd_month=12.6, plan_tier="lite")
+SUB_CLAUDE_URL = replace(
+    _GLM,
+    name="glm-claude",
+    base_url="https://api.z.ai/api/anthropic",
+    wire="anthropic",
+    plan_usd_month=12.6,
+    plan_tier="lite",
+)
+OTHER_KEY = replace(
+    _GLM, name="glm-work", api_key_ref="keychain:foreman-inator/glm-work", plan_usd_month=30.0
+)
+
+
+def sub_spend(store: Store, *models: ModelEndpoint) -> Spend:
+    caps = SpendCaps(daily_usd=5.0, monthly_usd=50.0, experiments_monthly_usd=0.0)
+    others = tuple(m for m in Config().models if m.name != "glm")  # tiers 1-3 covered
+    return Spend(store, Config(spend_caps=caps, models=(*others, *models)), tz=NY)
+
+
+def test_two_models_on_one_subscription_are_one_plan_entry(store):
+    spend = sub_spend(store, SUB_SMALL, SUB_GLM)
+    for usd in (4.0, 3.0, 2.0):
+        assert call(spend, usd, ctx(), SUB_SMALL)
+    assert call(spend, 6.0, ctx(), SUB_GLM)
+    s = spend.summary()
+    (p,) = s.plans
+    assert (p.models, p.fee_usd_month, p.calls, p.differs) == (("glm-small", "glm"), 12.6, 4, "")
+    assert p.list_usd == pytest.approx(15.0)
+    assert p.saved_usd == pytest.approx(15.0 - 12.6)  # one fee, not two
+    line = s.status_line()
+    assert (
+        "; glm-small, glm plan $12.60/month, not capped: 4 calls this month,"
+        " $15.00 at list price; GLM credits (glm-small, glm, lite, estimates)"
+    ) in line
+    assert line.count("plan $") == 1 and line.count("GLM credits") == 1
+
+
+def test_same_key_on_another_url_is_the_same_subscription(store):
+    spend = sub_spend(store, SUB_GLM, SUB_CLAUDE_URL)
+    spend.hook(SUB_GLM, 1.0, ctx(), phase="actual", credits=40.0)
+    spend.hook(SUB_CLAUDE_URL, 0.5, ctx(), phase="actual", credits=10.0)
+    s = spend.summary()
+    (p,) = s.plans
+    assert (p.models, p.calls, p.list_usd) == (("glm", "glm-claude"), 2, pytest.approx(1.5))
+    (c,) = s.credits
+    assert (c.models, c.used_5h) == (("glm", "glm-claude"), 50.0)
+    assert "; glm, glm-claude plan $12.60/month, not capped: 2 calls" in s.status_line()
+
+
+def test_two_subscriptions_are_two_plan_entries(store):
+    spend = sub_spend(store, SUB_SMALL, OTHER_KEY, SUB_GLM)
+    assert call(spend, 1.0, ctx(), SUB_SMALL)
+    assert call(spend, 2.0, ctx(), OTHER_KEY)
+    assert call(spend, 4.0, ctx(), SUB_GLM)
+    s = spend.summary()
+    assert [(p.models, p.fee_usd_month, p.calls) for p in s.plans] == [
+        (("glm-small", "glm"), 12.6, 2),
+        (("glm-work",), 30.0, 1),
+    ]
+    assert sum(p.fee_usd_month for p in s.plans) == pytest.approx(42.6)
+    line = s.status_line()
+    assert "; glm-small, glm plan $12.60/month, not capped: 2 calls this month, $5.00" in line
+    assert "; glm-work plan $30.00/month, not capped: 1 calls this month, $2.00" in line
+
+
+def test_a_subscription_whose_models_differ_says_so(store):
+    pro = replace(SUB_GLM, plan_usd_month=30.0, plan_tier="pro")
+    spend = sub_spend(store, SUB_SMALL, pro)
+    assert call(spend, 20.0, ctx(), pro)
+    s = spend.summary()
+    (p,) = s.plans
+    assert p.fee_usd_month == 12.6  # the first model's, as credits take the first tier
+    assert p.saved_usd == pytest.approx(20.0 - 12.6)
+    assert (
+        "; glm-small, glm plan $12.60/month (fees differ: glm-small $12.60, glm $30.00;"
+        " the first is shown; tiers differ: glm-small lite, glm pro; credits use lite),"
+        " not capped: 1 calls this month, $20.00 at list price"
+    ) in s.status_line()
+    (c,) = s.credits
+    assert c.tier == "lite"
+
+
 def test_plan_call_reserves_nothing(store):
     spend = make_plan_spend(store)
     assert spend.hook(PLAN, 100.0, ctx(), phase="estimate")  # never settled
