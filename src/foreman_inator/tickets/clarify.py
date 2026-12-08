@@ -2,8 +2,9 @@
 
 Before a ticket is routed, a small local model reads the issue and says whether it can
 be worked on as written. If it cannot (no way to tell what to change or what "done"
-means), the worker posts at most three questions in one issue comment and adds the
-``needs-info`` label; the ticket stays in ``todo``. Decisions (todo #44): one round per
+means), the worker posts the model's questions in one issue comment (at most
+``MAX_QUESTIONS``, a safety ceiling) and adds the ``needs-info`` label; the ticket stays
+in ``todo``. Decisions (todo #44): one round per
 ticket (invariant 7e), the label and the comment are the state (no schema change), the
 ticket resumes when an allowed user comments or removes ``needs-info`` (invariant 7b),
 and ``clarify = false`` in config turns the check off.
@@ -63,7 +64,7 @@ NEEDS_INFO_LABEL = "needs-info"
 SPAN_NAME = "clarify"
 PROXY_LABEL = "clarify"
 
-MAX_QUESTIONS = 3
+MAX_QUESTIONS = 20  # a safety ceiling, not a target: the prompt asks for the fewest questions
 DEFAULT_TIMEOUT = 30.0  # seconds, the whole call; the runner passes router_timeout_seconds
 # Extra seconds when Ollama has the classifier unloaded (issue #52); see rules "Cold loads".
 DEFAULT_COLD_LOAD_ALLOWANCE = rules.DEFAULT_COLD_LOAD_ALLOWANCE
@@ -72,14 +73,14 @@ DEFAULT_COLD_LOAD_ALLOWANCE = rules.DEFAULT_COLD_LOAD_ALLOWANCE
 TITLE_BUDGET = 300
 ISSUE_BODY_BUDGET = 6_000  # vagueness is judged on the whole ask, so more than the router
 QUESTION_BUDGET = 300  # per question, after cleaning
-MAX_ANSWER_CHARS = 4_000  # a longer model answer is malformed, whatever it says
+MAX_ANSWER_CHARS = 10_000  # a longer model answer is malformed, whatever it says
 ANSWER_BUDGET = 2_000  # per user answer in the Q&A text
-QA_BUDGET = 5_000  # the whole Q&A text
-MAX_TOKENS = 300  # three short questions in JSON fit easily
+QA_BUDGET = 10_000  # the whole Q&A text: the questions, then room for the answers after them
+MAX_TOKENS = 2_000  # the ceiling's worth of short questions in JSON, plus hidden thinking
 
 QUESTION_MARKER = "<!-- foreman-inator:needs-info ticket={ticket_id} -->"
 _HTML_COMMENT = re.compile(r"<!--.*?(?:-->|$)", re.DOTALL)
-_QUESTION_LINE = re.compile(r"^([1-9])\. (.+)$", re.MULTILINE)
+_QUESTION_LINE = re.compile(r"^([1-9]\d?)\. (.+)$", re.MULTILINE)  # 1 to 99
 
 _SECTION = re.compile(r"^<!-- section: ([a-z_]+) -->$", re.MULTILINE)
 _THINK = re.compile(r"^\s*<think>.*?</think>", re.DOTALL | re.IGNORECASE)
@@ -219,7 +220,8 @@ def parse_answer(text: Any) -> tuple[str, ...]:
 
     Questions are cleaned (``clean_question``), and empty or duplicate ones dropped.
     Raises ``ClarifyError`` on anything else, including more than ``MAX_QUESTIONS``
-    questions (the prompt allows three; more is not an answer to it)."""
+    questions (a safety ceiling: the prompt sets no count, but a malformed answer must
+    not post an unbounded comment)."""
     if not isinstance(text, str):
         raise ClarifyError("model returned no text")
     if len(text) > MAX_ANSWER_CHARS * 4:

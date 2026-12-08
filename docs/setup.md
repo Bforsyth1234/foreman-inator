@@ -306,7 +306,7 @@ Pick a small issue (a typo, a one-function fix) in a repo the App is installed
 on, and add `agent`. The worker polls every 45 seconds. Then:
 
 1. A small local model checks whether the issue can be worked on as written.
-   If not, the bot posts up to three numbered questions and adds `needs-info`.
+   If not, the bot posts numbered questions and adds `needs-info`.
    Answer in a comment, or remove `needs-info`. It asks only once per ticket.
 2. The router picks the start tier and the first attempt starts.
 3. When the change passes the repo's checks, the bot opens a draft PR from

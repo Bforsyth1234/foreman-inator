@@ -347,7 +347,7 @@ def test_huge_inputs_are_bounded_with_visible_markers():
         + P.OWNED_FILES_MAX * 20
         + 8_000  # the template itself
     )
-    assert len(text) < budget < 45_000
+    assert len(text) < budget < 50_000  # about 45k (prompt.py's comment) plus margin
     assert "START " in text and "END-OF-BODY" not in text  # body keeps its head
     assert "LAST-LINE-OF-OUTPUT" in text and "EARLY-OUTPUT" not in text  # output keeps tail
     assert text.count("[... truncated:") >= 6  # title, body, conventions, output, notes, files

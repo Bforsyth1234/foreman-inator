@@ -28,7 +28,7 @@ If you are unsure, the answer is clear.
 
 Reply in one of two forms and nothing else:
 - the single word: clear
-- or a JSON object with 1 to 3 short questions, the fewest that would let the developer start: {"questions": ["First question?", "Second question?"]}
+- or a JSON object with the fewest short questions that would let the developer start, however many that is: {"questions": ["First question?", "Second question?"]}
 
 Each question is one sentence under 200 characters, about the issue itself. Do not ask about details the developer can decide. Do not greet, sign, address or mention anyone, and do not include links.
 
