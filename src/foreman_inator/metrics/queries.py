@@ -9,9 +9,10 @@ denominator reads "no data", never 0 %.
 Readings shared by every metric (SPEC leaves these open; also listed in the item):
 
 * **Dropped tickets are excluded** from every metric (SPEC "Ticket lifecycle").
-* **The date range filters on the ticket's ``created_at``** (UTC), for every metric
-  and for the trend buckets, so one filter selects one set of tickets everywhere.
-  ``until`` is inclusive (the whole day).
+* **The date range filters on the ticket's ``created_at``** (UTC), for every metric,
+  so one filter selects one set of tickets everywhere. ``until`` is inclusive (the
+  whole day). The trend lines then bucket those tickets by ``done_at``, the bucket the
+  ticket was accepted in (#125), not the one it was created in.
 * **Closed = accepted:** a ticket counts as accepted when its column is ``done`` and it
   has an ``accepted_attempt_id``. Accept-based metrics (first-try accept rate, cost per
   accepted ticket, time to accept, router hit rate, the trend lines, share solved
@@ -93,11 +94,19 @@ BUCKETS: tuple[str, ...] = ("day", "week", "month")
 LOCAL_TIERS: tuple[int, ...] = (1, 2)
 
 # Bucket start dates, chosen from this fixed table (never from user input).
+# ``{col}`` is the column bucketed: ``done_at`` for the ticket trend, ``created_at``
+# for the spend trend.
 _BUCKET_SQL: dict[str, str] = {
-    "day": "date(substr(created_at, 1, 10))",
-    "week": "date(substr(created_at, 1, 10), '-6 days', 'weekday 1')",  # Monday
-    "month": "date(substr(created_at, 1, 7) || '-01')",
+    "day": "date(substr({col}, 1, 10))",
+    "week": "date(substr({col}, 1, 10), '-6 days', 'weekday 1')",  # Monday
+    "month": "date(substr({col}, 1, 7) || '-01')",
 }
+
+
+def _bucket_sql(bucket: str, column: Literal["created_at", "done_at"]) -> str:
+    """The start date of ``column``'s ``bucket``. ``column`` is one of the two fixed
+    names above, never a value from the request, so filling it into the SQL is safe."""
+    return _BUCKET_SQL[bucket].format(col=column)
 
 
 # --- filter ---------------------------------------------------------------------------
@@ -602,18 +611,21 @@ def trend(
     SPEC: "Cost per accepted ticket over time" and "Share of tickets solved locally".
 
     Implemented: closed tickets started on the model, bucketed by the ticket's
-    ``created_at`` (UTC). Per bucket: ticket spend ÷ accepted tickets (as in cost per
+    ``done_at`` (UTC): a ticket counts in the bucket it was accepted in, however long
+    it stayed open (#125; by ``created_at`` the latest buckets sat still while the
+    work was accepted). Per bucket: ticket spend ÷ accepted tickets (as in cost per
     accepted ticket), and tickets accepted on a local tier (1–2) ÷ accepted tickets.
     Buckets with no accepted ticket between the first and the last are filled with an
-    empty point (value None) so the x axis is evenly spaced in time.
+    empty point (value None) so the x axis is evenly spaced in time. The date range
+    still selects tickets by ``created_at``, like every other metric.
     """
     if bucket not in _BUCKET_SQL:
         raise ValueError(f"bucket must be one of {BUCKETS}")
     sql = _STARTED + (
-        f"SELECT {_BUCKET_SQL[bucket]} AS bucket, COUNT(*) AS accepted,"
+        f"SELECT {_bucket_sql(bucket, 'done_at')} AS bucket, COUNT(*) AS accepted,"
         " COALESCE(SUM(spend_usd + pair_loser_spend_usd), 0) AS spend,"
         " COALESCE(SUM(accepted_tier IN (1, 2)), 0) AS local"
-        " FROM started WHERE closed GROUP BY 1 ORDER BY 1"
+        " FROM started WHERE closed AND done_at IS NOT NULL GROUP BY 1 ORDER BY 1"
     )
     found = {
         r["bucket"]: TrendPoint(r["bucket"], int(r["accepted"]), float(r["spend"]), int(r["local"]))
@@ -930,7 +942,7 @@ def spend_trend(
     sql = (
         "WITH "
         + _LEDGER
-        + f"\nSELECT {_BUCKET_SQL[bucket]} AS bucket,"
+        + f"\nSELECT {_bucket_sql(bucket, 'created_at')} AS bucket,"
         + _SPLIT_SUMS
         + " FROM led WHERE (:repo IS NULL OR repo = :repo) GROUP BY 1 ORDER BY 1"
     )

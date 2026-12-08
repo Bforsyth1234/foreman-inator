@@ -763,7 +763,7 @@ def render_report(
         + _pipeline(rep)
         + "<h2>Head-to-head (ab:pair)</h2>"
         + _pairs(rep)
-        + f"<h2>Trends (by {e(rep.bucket)} the ticket was created)</h2>"
+        + f"<h2>Trends (by {e(rep.bucket)} the ticket was accepted)</h2>"
         + '<div class="charts"><div><h3>Cost per accepted ticket</h3>'
         + line_chart(cost_points, label="Cost per accepted ticket", fmt=format_cost)
         + "</div><div><h3>Share of tickets solved locally</h3>"
