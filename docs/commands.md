@@ -104,6 +104,18 @@ with `no agent label: it may be done by hand` when #N has no ticket. A dependenc
 that can never be met shows as `FLAGGED: dependency: ...` (see
 [how-it-works.md](how-it-works.md#dependencies-between-issues)).
 
+An attempt's cost is in dollars for pay-per-token models (`$0.63 of $1.50`,
+against `attempt_budget_usd`). An attempt on a flat-fee plan (a model with
+`plan_usd_month`, such as GLM on the Coding Plan) costs nothing extra, so it
+shows the plan credits it used and its list price for reference only: `165
+credits (plan) · $0.85 at list price`. An attempt with both kinds of call shows
+`$0.05 paid · 165 credits (plan, $0.85 at list price)`. Plan calls recorded
+before credits were estimated show `credits not recorded (plan)`, and `165+
+credits` when only some have none. The same wording is used on `/activity`, the
+metrics page's latest closed tickets, the trace view, the PR body ("This
+attempt", "Total spend on this ticket", the review cost and the attempt history)
+and the summary comment on the issue.
+
 | Option | Meaning |
 | --- | --- |
 | `--closed <n>` | How many done and dropped tickets to list. Default 5. |
@@ -125,7 +137,10 @@ and providers per tier, reviewer order, a Test button per endpoint; API keys go
 to the Keychain and are never shown) and `/chat` (start, follow and finish chat
 sessions; see [`fman chat`](#fman-chat)). The main page has a "Spend: tickets ·
 chat · experiments" block for the range, with chat's share of this month against
-`chat_monthly_usd`. Every page lists all the others in its nav. Buttons are the
+`chat_monthly_usd`. A cost of a flat-fee plan call is shown as plan credits plus
+its list price, never as money paid (see [`fman status`](#fman-status)), with a
+note under the table that says so; the cost per accepted ticket (headline,
+tables and trend) still counts plan calls at list price. Every page lists all the others in its nav. Buttons are the
 only writes, each behind a form token and a loopback check.
 
 `/chat` is the one page with a script: a small inline one (per-response nonce,

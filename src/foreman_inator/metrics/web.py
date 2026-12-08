@@ -51,7 +51,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 from foreman_inator.db.store import Store
 from foreman_inator.metrics import queries as q
-from foreman_inator.pr.publisher import format_cost
+from foreman_inator.pr.publisher import PLAN_COST_NOTE, format_cost, format_spend
 from foreman_inator.pr.summary import format_duration
 from foreman_inator.resources import snapshot as res
 
@@ -683,14 +683,17 @@ def _recent(rep: q.Report) -> str:
         f"<td>{e(t.start_model)}</td>"
         f"<td>{e(t.accepted_model or '')}"
         f"{f' (tier {t.accepted_tier})' if t.accepted_tier else ''}</td>"
-        f"<td>{t.attempts}</td><td>{e(format_cost(t.spend_usd))}</td>"
+        f"<td>{t.attempts}</td><td>{e(format_spend(t.spend_usd, t.plan))}</td>"
         f"<td>{e((t.done_at or '')[:10])}</td></tr>"
         for t in rep.recent
     )
+    note = ""
+    if any(t.plan is not None for t in rep.recent):
+        note = f'<p class="note"><small>{e(PLAN_COST_NOTE)}</small></p>'
     return (
         '<div class="scroll"><table><tr><th>Issue</th><th>Title</th><th>Started on</th>'
         "<th>Accepted on</th><th>Attempts</th><th>Cost</th><th>Merged</th></tr>"
-        f"{rows}</table></div>"
+        f"{rows}</table></div>{note}"
     )
 
 
@@ -750,7 +753,9 @@ def render_report(
         '<p class="lede">Which model should handle which kind of work, and what each '
         "accepted change costs. Dropped tickets are left out; failed exploration attempts "
         "never count against a model. The last three writer columns count tickets by the "
-        "model that wrote the accepted change and what happened after you merged it.</p>"
+        "model that wrote the accepted change and what happened after you merged it. "
+        "Cost per accepted ticket (here, in the tables and in the trend) counts calls on a "
+        "flat-fee plan at their list price, though they cost nothing extra.</p>"
         + _form(rep.filter, rep.bucket, opts)
         + headline
         + (render_resources_block(resources) if resources is not None else "")

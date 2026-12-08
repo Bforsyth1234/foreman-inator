@@ -43,8 +43,9 @@ from starlette.requests import Request
 from starlette.responses import HTMLResponse, Response
 from starlette.routing import BaseRoute, Route
 
-from foreman_inator.db.store import NotFoundError, Store
+from foreman_inator.db.store import NotFoundError, PlanSpend, Store
 from foreman_inator.metrics.web import fmt_bytes, render_page
+from foreman_inator.pr.publisher import PLAN_COST_NOTE, format_spend, plan_paid_usd
 from foreman_inator.routing.escalation import Rung
 from foreman_inator.tracing import replay
 
@@ -130,7 +131,36 @@ def _when(created: datetime, done: datetime | None) -> str:
     return f"<small>{text}</small>"
 
 
-def _step(s: replay.Step, anchor: str) -> str:
+#: Plan calls per recording: ``("attempt" | "review", attempt id) -> PlanSpend``.
+Plans = Mapping[tuple[str, int], PlanSpend]
+
+
+def _usd4(value: float) -> str:
+    return f"${value:.4f}"
+
+
+def store_plans(store_path: str | Path | None, attempt_ids: Sequence[int]) -> Plans:
+    """The flat-fee plan calls of each attempt's writer and of its non-shadow review
+    (``Store.attempt_plan_spend``), from a read-only store; {} without one."""
+    if store_path is None or not attempt_ids or not Path(store_path).exists():
+        return {}
+    try:
+        store = Store(Path(store_path), read_only=True)
+    except sqlite3.Error:
+        return {}
+    try:
+        out: dict[tuple[str, int], PlanSpend] = {}
+        for role, review in (("attempt", False), ("review", True)):
+            for aid, plan in store.attempt_plan_spend(attempt_ids, review=review).items():
+                out[(role, aid)] = plan
+        return out
+    except sqlite3.Error:
+        return {}
+    finally:
+        store.close()
+
+
+def _step(s: replay.Step, anchor: str, list_price: bool = False) -> str:
     cls = ["step", f"kind-{s.kind}"]
     if s.is_error:
         cls.append("error")
@@ -141,7 +171,7 @@ def _step(s: replay.Step, anchor: str) -> str:
     if s.tokens_in is not None or s.tokens_out is not None:
         bits.append(f"{_num(s.tokens_in)} in / {_num(s.tokens_out)} out")
     if s.cost_usd:
-        bits.append(f"${s.cost_usd:.4f}")
+        bits.append(f"${s.cost_usd:.4f}" + (" at list price (plan)" if list_price else ""))
     label = ""
     if s.failure_step:
         label = f' <span class="failure-label">failure step: {e(s.failure_step)}</span>'
@@ -245,7 +275,12 @@ def _resources_table(attrs: Mapping[str, Any]) -> str:
     )
 
 
-def _recording(r: replay.RecordingTimeline, resources: Resources | None = None) -> str:
+def _recording(
+    r: replay.RecordingTimeline, resources: Resources | None = None, plan: PlanSpend | None = None
+) -> str:
+    """``plan``: the recording's flat-fee plan calls (``store_plans``): its cost then reads
+    as plan credits and list price (``format_spend``), and when every call was on the plan
+    each step's cost says "at list price (plan)"."""
     what = "Attempt" if r.role == "attempt" else f"{r.role.capitalize()} of attempt"
     head = [f"{what} {r.attempt_id}", e(r.model or "?")]
     if r.tier is not None:
@@ -255,14 +290,17 @@ def _recording(r: replay.RecordingTimeline, resources: Resources | None = None) 
     head.append(e(r.outcome or ("running or interrupted" if r.partial else "no outcome")))
     if r.tokens_in or r.tokens_out:
         head.append(f"{_num(r.tokens_in)} + {_num(r.tokens_out)} tokens")
-    if r.cost_usd:
+    if plan is not None:
+        head.append(e(format_spend(r.cost_usd, plan, money=_usd4)))
+    elif r.cost_usd:
         head.append(f"${r.cost_usd:.4f}")
+    plan_only = plan is not None and plan_paid_usd(r.cost_usd, plan) <= 1e-6
     if r.failure_steps:
         head.append('<span class="failure-label">failure step marked</span>')
     # Attempts keep ``a<id>``; any other role gets a separator so ``fork_1`` of attempt 15
     # and ``fork_11`` of attempt 5 never share an anchor (both were ``fork_115``).
     prefix = f"a{r.attempt_id}" if r.role == "attempt" else f"{e(r.role)}-a{r.attempt_id}"
-    steps = "".join(_step(s, f"{prefix}-{i}") for i, s in enumerate(r.steps))
+    steps = "".join(_step(s, f"{prefix}-{i}", plan_only) for i, s in enumerate(r.steps))
     variant = f"<p><small>variant {e(r.variant_id)}</small></p>" if r.variant_id else ""
     res = ""
     attrs = (resources or {}).get(r.attempt_id) if r.role == "attempt" else None
@@ -318,7 +356,10 @@ def render_ticket(
     attempt_id: int | None = None,
     nav: Sequence[tuple[str, str]] = NAV,
     resources: Resources | None = None,
+    plans: Plans | None = None,
 ) -> str:
+    """``plans`` (``store_plans``): flat-fee plan calls per attempt and review recording."""
+    plans = plans or {}
     title = f"Ticket {ticket_id}"
     lede = ""
     if rows is not None:
@@ -339,8 +380,14 @@ def render_ticket(
         f'<p><a href="/traces">All recorded tickets</a></p>'
         f"{_decisions(report.regression)}{_tree(report.tree_diffs, has_trace)}"
         "<h2>Timeline</h2>"
-        + ("".join(_recording(r, resources) for r in recs) or "<p class=empty>No recordings.</p>")
+        + (
+            "".join(_recording(r, resources, plans.get((r.role, r.attempt_id))) for r in recs)
+            or "<p class=empty>No recordings.</p>"
+        )
     )
+    if any((r.role, r.attempt_id) in plans for r in recs):
+        body += f'<p class="note"><small>{e(PLAN_COST_NOTE)}</small></p>'
+
     return render_page(title, body, nav=nav)
 
 
@@ -421,10 +468,11 @@ def trace_routes(
         if aid is not None and not any(r.attempt_id == aid for r in tl.recordings):
             return _not_found(f"No recording of attempt {aid} in ticket {tid}.", nav)
         resources = attempt_resources(traces_dir, tid) if has_trace else {}
+        plans = store_plans(store_path, sorted({r.attempt_id for r in tl.recordings}))
         return HTMLResponse(
             render_ticket(
                 tid, report, rows, has_trace=has_trace, attempt_id=aid, nav=nav,
-                resources=resources,
+                resources=resources, plans=plans,
             )
         )  # fmt: skip
 

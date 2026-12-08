@@ -84,7 +84,7 @@ from datetime import UTC, date, datetime, time, timedelta
 from typing import Any, Literal
 
 from foreman_inator.config import DEFAULT_CHAT_MONTHLY_USD
-from foreman_inator.db.store import Store
+from foreman_inator.db.store import PlanSpend, Store
 from foreman_inator.experiments import pair as pair_mod
 from foreman_inator.experiments.pair import PairRecord
 
@@ -241,6 +241,9 @@ class RecentTicket:
     spend_usd: float
     created_at: str
     done_at: str | None
+    # The flat-fee plan part of spend_usd (at list price) and its credits, from the
+    # ledger (``Store.ticket_plan_spend``); None when the ticket made no plan call.
+    plan: PlanSpend | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -660,7 +663,8 @@ def local_share(store: Store, filt: MetricsFilter | None = None) -> Rate:
 def recent_tickets(
     store: Store, filt: MetricsFilter | None = None, *, limit: int = 20
 ) -> list[RecentTicket]:
-    """The latest closed tickets in the filter (newest merge first)."""
+    """The latest closed tickets in the filter (newest merge first), each with the plan
+    part of its spend (``RecentTicket.plan``)."""
     params = _p(filt)
     params["limit"] = max(0, int(limit))
     sql = _STARTED + (
@@ -668,6 +672,8 @@ def recent_tickets(
         " n_attempts, spend_usd, created_at, done_at FROM started WHERE closed"
         " ORDER BY done_at DESC, id DESC LIMIT :limit"
     )
+    rows = store.query(sql, params)
+    plans = store.ticket_plan_spend(int(r["id"]) for r in rows)
     return [
         RecentTicket(
             id=r["id"],
@@ -681,8 +687,9 @@ def recent_tickets(
             spend_usd=float(r["spend_usd"]),
             created_at=r["created_at"],
             done_at=r["done_at"],
+            plan=plans.get(int(r["id"])),
         )
-        for r in store.query(sql, params)
+        for r in rows
     ]
 
 

@@ -21,13 +21,16 @@ loser's spend is part of what the merged change cost. Unpaired lines are unchang
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 
-from foreman_inator.db.store import Attempt, Kickback, Review, Store, Ticket
+from foreman_inator.db.store import Attempt, Kickback, PlanSpend, Review, Store, Ticket
 from foreman_inator.github.client import Comment, GitHubAPI
-from foreman_inator.pr.publisher import format_cost
+from foreman_inator.pr.publisher import format_cost, format_spend, plan_paid_usd
+
+#: ``format_spend``'s separator inside the summary line, whose parts are joined by " · ".
+_SPEND_SEP = ", "
 
 SUMMARY_PREFIX = "foreman-inator summary:"
 
@@ -73,6 +76,9 @@ def summary_line(
     now: datetime | None = None,
     attempt_budget_usd: float | None = None,
     pair_total_usd: float | None = None,
+    plan: PlanSpend | None = None,
+    attempt_plans: Mapping[int, PlanSpend] | None = None,
+    pair_plan: PlanSpend | None = None,
 ) -> str:
     """One line: who solved it, attempts, kickbacks, cost and time.
 
@@ -87,6 +93,12 @@ def summary_line(
       stopped at their budget (``end_reason`` ``budget``) whenever any did.
     * pair total (``pair_total_usd``, #34): both sides' spend when the ticket is a side
       of an ``ab:pair``.
+    * flat-fee plan calls: ``plan`` (the ticket's, ``Store.ticket_plan_spend``) and
+      ``pair_plan`` (both sides') turn those costs into plan credits plus list price
+      (``format_spend``): ``cost 165 credits (plan), $0.85 at list price`` or ``cost $0.05
+      paid, 165 credits (plan, $0.85 at list price)``. ``attempt_plans`` (attempt id ->
+      its writer's plan calls) makes the per-attempt maximum count money paid only, since
+      plan calls skip the attempt budget; it is left out when every attempt ran on a plan.
     * time: ``created_at`` → ``done_at`` (or ``now`` while ``done_at`` is not set yet).
     """
     ordered = sorted(attempts, key=lambda a: a.id)
@@ -112,10 +124,11 @@ def summary_line(
         kb += f" ({user} yours, {ai} AI reviewer)"
     parts.append(kb)
     cost = sum(a.cost_usd for a in attempts) + sum(r.cost_usd for r in reviews if not r.shadow)
-    parts.append(f"cost {format_cost(cost)}")
+    parts.append(f"cost {format_spend(cost, plan, sep=_SPEND_SEP)}")
     if pair_total_usd is not None:
-        parts.append(f"pair total {format_cost(pair_total_usd)} (both sides)")
-    budget = _attempt_budget_part(tries, attempt_budget_usd)
+        pair = format_spend(pair_total_usd, pair_plan, sep=_SPEND_SEP)
+        parts.append(f"pair total {pair} (both sides)")
+    budget = _attempt_budget_part(tries, attempt_budget_usd, attempt_plans or {})
     if budget:
         parts.append(budget)
     end = ticket.done_at or now
@@ -125,11 +138,20 @@ def summary_line(
     return f"{SUMMARY_PREFIX} " + " · ".join(parts)
 
 
-def _attempt_budget_part(tries: Sequence[Attempt], limit: float | None) -> str:
-    """``max $0.42 per attempt of $1.50 limit``, ``1 stopped at its budget`` (#58)."""
+def _attempt_budget_part(
+    tries: Sequence[Attempt], limit: float | None, plans: Mapping[int, PlanSpend]
+) -> str:
+    """``max $0.42 per attempt of $1.50 limit``, ``1 stopped at its budget`` (#58). The
+    maximum is money paid: attempts that ran only on a flat-fee plan are left out (their
+    calls skip the USD budget), and with none left so is the maximum."""
     bits: list[str] = []
-    if limit is not None and tries:
-        top = max(a.cost_usd for a in tries)
+    metered = [
+        plan_paid_usd(a.cost_usd, plans.get(a.id))
+        for a in tries
+        if a.id not in plans or plan_paid_usd(a.cost_usd, plans[a.id]) > 1e-6
+    ]
+    if limit is not None and metered:
+        top = max(metered)
         bits.append(f"max {format_cost(top)} per attempt of {format_cost(limit)} limit")
     stopped = sum(1 for a in tries if getattr(a, "end_reason", None) == "budget")
     if stopped:
@@ -146,6 +168,9 @@ def summary_comment(
     now: datetime | None = None,
     attempt_budget_usd: float | None = None,
     pair_total_usd: float | None = None,
+    plan: PlanSpend | None = None,
+    attempt_plans: Mapping[int, PlanSpend] | None = None,
+    pair_plan: PlanSpend | None = None,
 ) -> str:
     """The comment body: the hidden marker, then the one visible line."""
     line = summary_line(
@@ -156,6 +181,9 @@ def summary_comment(
         now=now,
         attempt_budget_usd=attempt_budget_usd,
         pair_total_usd=pair_total_usd,
+        plan=plan,
+        attempt_plans=attempt_plans,
+        pair_plan=pair_plan,
     )
     return f"{summary_marker(ticket.id)}\n{line}"
 
@@ -191,6 +219,22 @@ def pair_total(store: Store, ticket_id: int) -> float | None:
     return ticket_cost(store, pair.ticket_a) + ticket_cost(store, pair.ticket_b)
 
 
+def pair_plan(store: Store, ticket_id: int) -> PlanSpend | None:
+    """Both sides' flat-fee plan calls when the ticket is a side of a pair (the plan part
+    of ``pair_total``), else None."""
+    try:
+        pair = store.pair_for_ticket(ticket_id)
+    except Exception:
+        return None
+    if pair is None:
+        return None
+    plans = store.ticket_plan_spend([pair.ticket_a, pair.ticket_b])
+    a, b = plans.get(pair.ticket_a), plans.get(pair.ticket_b)
+    if a is None or b is None:
+        return a or b
+    return a + b
+
+
 def post_summary(
     api: GitHubAPI, store: Store, ticket_id: int, *, attempt_budget_usd: float | None = None
 ) -> SummaryResult:
@@ -200,14 +244,18 @@ def post_summary(
     deferred GitHub write runs after the event's transaction commits).
     """
     ticket = store.get_ticket(ticket_id)
+    attempts = store.list_attempts(ticket.id)
     body = summary_comment(
         ticket,
-        store.list_attempts(ticket.id),
+        attempts,
         store.list_reviews(ticket_id=ticket.id, shadow=False),
         store.list_kickbacks(ticket_id=ticket.id),
         now=store.now(),
         attempt_budget_usd=attempt_budget_usd,
         pair_total_usd=pair_total(store, ticket.id),
+        plan=store.ticket_plan_spend([ticket.id]).get(ticket.id),
+        attempt_plans=store.attempt_plan_spend(a.id for a in attempts),
+        pair_plan=pair_plan(store, ticket.id),
     )
     existing = find_summary(api, ticket)
     if existing is not None:
@@ -221,6 +269,7 @@ __all__ = [
     "SummaryResult",
     "find_summary",
     "format_duration",
+    "pair_plan",
     "pair_total",
     "post_summary",
     "summary_comment",
