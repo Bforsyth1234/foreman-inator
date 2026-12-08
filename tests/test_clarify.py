@@ -152,9 +152,7 @@ def test_more_questions_than_the_ceiling_gives_clear(fake, proxy):
 
 
 def test_prompt_asks_for_the_fewest_questions_and_sets_no_count():
-    system, _ = build_messages(
-        repo="me/toy", title="t", body="b", template=load_clarify_template()
-    )
+    system, _ = build_messages(repo="me/toy", title="t", body="b", template=load_clarify_template())
     assert not re.search(r"\b\d+ to \d+ questions", system["content"])
     assert "fewest short questions" in system["content"]
 
