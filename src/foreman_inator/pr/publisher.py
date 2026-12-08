@@ -165,6 +165,24 @@ def _this_attempt(current: Attempt, ordinal: int, attempts: Sequence[Attempt]) -
         "",
         f"Total spend on this ticket: {format_cost(total)} over {len(attempts)} "
         f"attempt{'s' if len(attempts) != 1 else ''}.",
+        *_cut_off(current),
+    ]
+
+
+_STOPS = {"timeout": "the writer timeout", "budget": "the per-attempt budget"}
+
+
+def _cut_off(current: Attempt) -> list[str]:
+    """The attempt's writer was stopped before it said it was done (``end_reason``); its
+    change passed the checks anyway, so it is published, with this said plainly."""
+    stop = _STOPS.get(getattr(current, "end_reason", None) or "")
+    if stop is None:
+        return []
+    detail = f" ({_text(current.end_detail)})" if current.end_detail else ""
+    return [
+        "",
+        f"**The coding agent was stopped by {stop}{detail} before it reported being "
+        "done, so the change may be incomplete.**",
     ]
 
 

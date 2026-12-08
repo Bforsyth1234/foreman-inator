@@ -32,13 +32,18 @@ Attempt (``attempt_job``), in order:
    dependency install; a no-op here), ``_launch_writer`` (OpenCode, sandboxed), the
    worker's own commit, the diff, ``_launch_verify`` (sandboxed) inside ``verify_span``;
    a rebase attempt whose conflicted files still hold markers fails its checks without
-   running verify;
+   running verify. A writer that did not finish fails its checks without them, unless
+   it was stopped by the per-attempt budget or the writer timeout and left a change:
+   that change gets the same checks (``end_reason`` says which stop; a failure's saved
+   output starts with the "did not finish" reason), and if they pass it goes on as any
+   passing attempt, its PR body saying the change may be incomplete;
 8. a writer call refused at the attempt's own budget (#58, ``Spend.budget_stop``) on an
-   attempt that failed → the attempt records ``end_reason = 'budget'`` and goes on as
-   failed checks, so escalation hands the ticket over; a spend-cap refusal during the
-   run → the attempt is set aside (uncounted) and the ticket pauses; otherwise the
-   attempt's diff widens its file locks (#19), and if another ticket holds one of those
-   files the attempt waits before publishing;
+   attempt that failed (its change, if it left one, failed the checks) → the attempt
+   records ``end_reason = 'budget'`` and goes on as failed checks, so escalation hands
+   the ticket over; a spend-cap refusal during the run → the attempt is set aside
+   (uncounted) and the ticket pauses; otherwise the attempt's diff widens its file
+   locks (#19), and if another ticket holds one of those files the attempt waits
+   before publishing;
 9. ``ChecksFailed`` → escalation on the next pass (a rebase attempt: another rebase or
    the flag), or publish → CI gate → AI review.
 
@@ -395,8 +400,7 @@ class AttemptSteps:
             # #58: the attempt reached its own budget. Not a pause (nobody is asked) and
             # not a plain check failure: it keeps ``failed_checks`` (the outcome set has
             # no "budget") and records why; escalation then hands the ticket over.
-            row = self.store.get_attempt(att.id)  # the final totals, not the refused call's
-            detail = replace(stop, spent_usd=row.cost_usd, tokens_in=row.tokens_in).detail
+            detail = _budget_detail(stop, self.store.get_attempt(att.id))
             self.store.set_attempt_end_reason(att.id, "budget", detail)
             log.info("ticket %d: attempt %d stopped at its budget (%s)", ticket.id, att.id, detail)
         refusal = None if stop is not None else self.spend_refusal(att.id)  # type: ignore[attr-defined]
@@ -535,9 +539,12 @@ class AttemptSteps:
                 f"Model {endpoint.name} (tier {att.tier}). Refs #{ticket.issue_number}."
             )
             diff = wt.diff_stats()
+            unfinished = None
             if not result.finished:
-                why = result.error or result.status
-                _write(out_path, f"The coding agent did not finish: {why}")
+                unfinished = f"The coding agent did not finish: {result.error or result.status}"
+            cut = self._cut_off(ticket, att, result) if unfinished and diff.diff_files else None
+            if unfinished and cut is None:
+                _write(out_path, unfinished)
                 passed = False
             elif diff.diff_files == 0:
                 _write(out_path, "The attempt changed no files.")
@@ -545,9 +552,12 @@ class AttemptSteps:
             elif left := leftover_markers(wt.path, conflicted):
                 _write(
                     out_path,
-                    "Git conflict markers (<<<<<<< or >>>>>>>) are still in: "
-                    + ", ".join(left)
-                    + ". Resolve every conflict and remove all markers.",
+                    _after(
+                        unfinished,
+                        "Git conflict markers (<<<<<<< or >>>>>>>) are still in: "
+                        + ", ".join(left)
+                        + ". Resolve every conflict and remove all markers.",
+                    ),
                 )
                 passed = False
             else:
@@ -574,6 +584,8 @@ class AttemptSteps:
                 if cancel.is_set():
                     self._supersede(att, rec)
                 passed = vr.passed
+                if unfinished and not passed:  # the reason first, then the test output
+                    _write(out_path, _after(unfinished, _read(out_path)))
             outcome = None if passed else "failed_checks"
             att = self.store.finish_attempt(
                 att.id,
@@ -638,6 +650,29 @@ class AttemptSteps:
                 exc,
             )
             return None
+
+    def _cut_off(self, ticket: Ticket, att: Attempt, result: Any) -> str | None:
+        """An unfinished writer that left a change was cut off by the per-attempt budget
+        (``Spend.budget_stop``, cap ``attempt``) or the writer timeout (status
+        ``timed_out``): record that as the attempt's ``end_reason`` and return it, so the
+        change still goes through the checks. None for any other unfinished run (an API
+        or model error, a cancel): that attempt fails as before."""
+        stop = _budget_stop(self.spend, att.id)
+        if stop is not None:
+            reason, detail = "budget", _budget_detail(stop, self.store.get_attempt(att.id))
+        elif result.status == "timed_out":
+            reason, detail = "timeout", result.error or "timed out"
+        else:
+            return None
+        self.store.set_attempt_end_reason(att.id, reason, detail)  # type: ignore[arg-type]
+        log.info(
+            "ticket %d: attempt %d was stopped by its %s (%s); checking the change it left",
+            ticket.id,
+            att.id,
+            reason,
+            detail,
+        )
+        return reason
 
     def _launch_writer_once_more(self, **kw: Any) -> Any:
         """``_launch_writer``, with exactly one immediate re-run when the run could not
@@ -717,6 +752,23 @@ def _budget_stop(spend: Any, attempt_id: int) -> Any:
     """``Spend.budget_stop`` (#58); None for a spend stand-in without it."""
     fn = getattr(spend, "budget_stop", None)
     return fn(attempt_id) if fn is not None else None
+
+
+def _budget_detail(stop: Any, row: Attempt) -> str:
+    """What a budget-stopped attempt used: the row's final totals, not the refused call's."""
+    return replace(stop, spent_usd=row.cost_usd, tokens_in=row.tokens_in).detail
+
+
+def _after(first: str | None, text: str) -> str:
+    """``text``, after ``first`` (the "did not finish" reason) when there is one."""
+    return f"{first}\n\n{text}" if first else text
+
+
+def _read(path: Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8", errors="replace").rstrip("\n")
+    except OSError:
+        return ""
 
 
 def _write(path: Path, text: str) -> None:

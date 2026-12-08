@@ -8,6 +8,11 @@ End to end (``fakes.worker_env``: real proxy, real spend hook, fake OpenCode who
 steps call the attempt's proxy URL): a cloud model that keeps answering is stopped at
 the dollar budget, a local one at the token limit; each ends with ``end_reason`` budget,
 exactly one hand-over, and no further attempt on any tier.
+
+Cut off: a writer stopped by the budget or the writer timeout that left a change gets
+the usual checks; a passing change goes on to review (no hand-over), its PR body says
+so, and a failing one's saved output starts with the "did not finish" reason. Any other
+unfinished writer, or one that left no change, fails as before.
 """
 
 from __future__ import annotations
@@ -19,8 +24,8 @@ from pathlib import Path
 
 import pytest
 
-from fakes.opencode import Script, bash, edit, say
-from fakes.worker_env import Env
+from fakes.opencode import Script, bash, edit, fail, hang, say
+from fakes.worker_env import REPO, Env
 from foreman_inator.config import Config, ModelEndpoint, SpendCaps
 from foreman_inator.db.store import Store
 from foreman_inator.pr.summary import summary_line
@@ -247,6 +252,116 @@ def test_local_writer_stops_at_the_input_token_limit(tmp_path: Path):
         assert len(e.attempts(n)) == 1
         assert e.ticket(n).flag_reason.startswith("attempt_budget: sent 300,000 input tokens")
         assert len(handover_comments(e, n)) == 1
+    finally:
+        e.close()
+
+
+# --------------------------------------------------------------------------- cut off
+
+
+CUT_OFF_LINE = "before it reported being done, so the change may be incomplete."
+
+
+def did_the_work() -> list[dict]:
+    """A change that passes the checks (``fakes.worker_env``'s verify reads status.txt)."""
+    return [edit("status.txt", "pass\n"), edit("feature.py", "def feature():\n    return 1\n")]
+
+
+def verify_log(e: Env, a) -> str:
+    return Path(a.verify_output_path).read_text(encoding="utf-8")
+
+
+def pr_body(e: Env, n: int) -> str:
+    return e.gh._pr(REPO, e.ticket(n).pr_number).body
+
+
+def timeout_env(tmp: Path) -> Env:
+    e = Env(tmp)
+    e.worker.attempt_timeout = 2.0
+    return e
+
+
+def test_a_timed_out_writer_whose_change_passes_goes_on_to_review(tmp_path: Path):
+    e = timeout_env(tmp_path)
+    try:
+        n = e.label()
+        e.once(Script([*did_the_work(), hang()]))
+        (a,) = e.attempts(n)
+        assert a.tests_passed and a.outcome != "failed_checks" and a.verify_output_path is None
+        assert (a.end_reason, a.end_detail) == ("timeout", "timed out after 2s")
+        t = e.ticket(n)
+        assert t.flag_reason is None and t.pr_number is not None and e.review_calls == 1
+        body = pr_body(e, n)
+        assert f"stopped by the writer timeout (timed out after 2s) {CUT_OFF_LINE}" in body
+    finally:
+        e.close()
+
+
+def test_a_timed_out_writer_whose_change_fails_saves_the_reason_then_the_tests(tmp_path: Path):
+    e = timeout_env(tmp_path)
+    try:
+        n = e.label()
+        e.once(Script([edit("feature.py", "def feature():\n    return 0\n"), hang()]))
+        (a,) = e.attempts(n)
+        assert (a.outcome, a.tests_passed, a.end_reason) == ("failed_checks", False, "timeout")
+        log = verify_log(e, a)
+        assert log.startswith("The coding agent did not finish: timed out after 2s\n\n")
+        assert "fail" in log.split("\n\n", 1)[1]  # verify ran: `cat status.txt` printed it
+        assert e.ticket(n).flag_reason is None  # a plain check failure: escalation retries
+    finally:
+        e.close()
+
+
+def test_a_timed_out_writer_with_no_change_fails_as_before(tmp_path: Path):
+    e = timeout_env(tmp_path)
+    try:
+        n = e.label()
+        e.once(Script([hang()]))
+        (a,) = e.attempts(n)
+        assert (a.outcome, a.end_reason, a.diff_files) == ("failed_checks", None, 0)
+        assert verify_log(e, a) == "The coding agent did not finish: timed out after 2s\n"
+    finally:
+        e.close()
+
+
+def test_a_budget_stopped_writer_whose_change_passes_is_not_handed_over(tmp_path: Path):
+    e = budget_env(tmp_path, attempt_max_input_tokens_local=250_000)
+    try:
+        n = e.label()  # tier 1: a local model
+        refused = Script([*(big_call() for _ in range(4)), *did_the_work(), fail("refused")])
+        e.once(refused)
+        (a,) = e.attempts(n)
+        assert a.tests_passed and a.outcome != "failed_checks"
+        assert (a.end_reason, a.end_detail) == ("budget", "sent 300,000 input tokens of 250,000")
+        t = e.ticket(n)
+        assert t.flag_reason is None and handover_comments(e, n) == []
+        assert t.pr_number is not None and e.review_calls == 1
+        body = pr_body(e, n)
+        assert (
+            "stopped by the per-attempt budget (sent 300,000 input tokens of 250,000) "
+            + CUT_OFF_LINE
+        ) in body
+    finally:
+        e.close()
+
+
+def test_a_model_error_with_an_earlier_attempts_change_fails_as_before(tmp_path: Path):
+    """Not a timeout or budget stop: the change in the worktree (left by attempt 1, and
+    one that would pass the checks) is not checked; the attempt fails as before."""
+    e = Env(tmp_path)
+    try:
+        n = e.label()
+        e.once(Script([*did_the_work(), fail("upstream model error")]))
+        e.once(Script([fail("upstream model error")]))  # a2 starts from a1's work
+        a1, a2 = e.attempts(n)
+        for a in (a1, a2):
+            assert a.diff_files == 2 and a.end_reason is None
+            assert (a.outcome, a.tests_passed) == ("failed_checks", False)
+            assert (
+                verify_log(e, a)
+                == "The coding agent did not finish: UnknownError: upstream model error\n"
+            )
+        assert e.ticket(n).pr_number is None and e.review_calls == 0
     finally:
         e.close()
 
