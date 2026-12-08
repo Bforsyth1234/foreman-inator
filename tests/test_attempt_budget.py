@@ -13,18 +13,24 @@ Cut off: a writer stopped by the budget or the writer timeout that left a change
 the usual checks; a passing change goes on to review (no hand-over), its PR body says
 so, and a failing one's saved output starts with the "did not finish" reason. Any other
 unfinished writer, or one that left no change, fails as before.
+
+Ended at the budget: real OpenCode answers a refused call (HTTP 429) by retrying it, so
+the driver ends the writer as soon as the attempt's budget stops it (``budget_stop``)
+instead of waiting for the writer timeout; the attempt then goes on as above.
 """
 
 from __future__ import annotations
 
 import sqlite3
 import sys
+import threading
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
 
-from fakes.opencode import Script, bash, edit, fail, hang, say
+from fakes.opencode import Script, bash, edit, fail, hang, say, sleep
 from fakes.worker_env import REPO, Env
 from foreman_inator.config import Config, ModelEndpoint, SpendCaps
 from foreman_inator.db.store import Store
@@ -32,6 +38,7 @@ from foreman_inator.pr.summary import summary_line
 from foreman_inator.proxy.server import CallContext
 from foreman_inator.routing import escalation as esc
 from foreman_inator.spend import FLAG_ATTEMPT_BUDGET, Spend
+from foreman_inator.tracing.recorder import load_recording, recording_path
 
 LOCAL = ModelEndpoint("qwen", 1, "local", "qwen3.6:35b-a3b", "http://127.0.0.1:11434/v1", "qwen")
 CLOUD = ModelEndpoint("claude", 3, "cloud", "claude-x", "https://api.anthropic.com/v1", "claude")
@@ -205,8 +212,8 @@ def keeps_answering(calls: int = 12) -> Script:
     return Script([*(big_call() for _ in range(calls)), failing, say("Tried.")])
 
 
-def budget_env(tmp: Path, **limits) -> Env:
-    e = Env(tmp)
+def budget_env(tmp: Path, *, parallel: int = 1, **limits) -> Env:
+    e = Env(tmp, parallel=parallel)
     e.worker.shutdown(timeout=5)
     e.spend = Spend(e.store, e.config, **limits)
     e.proxy.spend_hook = e.spend.hook
@@ -328,7 +335,8 @@ def test_a_budget_stopped_writer_whose_change_passes_is_not_handed_over(tmp_path
     e = budget_env(tmp_path, attempt_max_input_tokens_local=250_000)
     try:
         n = e.label()  # tier 1: a local model
-        refused = Script([*(big_call() for _ in range(4)), *did_the_work(), fail("refused")])
+        # The work first: the driver now ends the writer as soon as a call is refused.
+        refused = Script([*did_the_work(), *(big_call() for _ in range(4)), fail("refused")])
         e.once(refused)
         (a,) = e.attempts(n)
         assert a.tests_passed and a.outcome != "failed_checks"
@@ -362,6 +370,195 @@ def test_a_model_error_with_an_earlier_attempts_change_fails_as_before(tmp_path:
                 == "The coding agent did not finish: UnknownError: upstream model error\n"
             )
         assert e.ticket(n).pr_number is None and e.review_calls == 0
+    finally:
+        e.close()
+
+
+# --------------------------------------------------------------------------- ended at the budget
+
+#: Far longer than any of these tests takes; under pytest-timeout (60 s), so a writer
+#: that is not ended at its budget fails on the elapsed-time assertion.
+LONG_TIMEOUT = 45.0
+PROMPT = 20.0  # generous: these attempts take a few seconds
+
+
+class TimedDriver:
+    """Wraps the env's OpenCode driver: keeps each run's result by attempt id."""
+
+    def __init__(self, inner) -> None:
+        self.inner = inner
+        self.results: dict[int, object] = {}
+
+    def run(self, **kw):
+        result = self.inner.run(**kw)
+        self.results[kw["attempt_id"]] = result
+        return result
+
+
+def ended_env(tmp: Path, **kw) -> tuple[Env, TimedDriver]:
+    e = budget_env(tmp, attempt_max_input_tokens_local=250_000, **kw)
+    e.worker.attempt_timeout = LONG_TIMEOUT
+    timed = TimedDriver(e.driver.inner)
+    e.driver.inner = timed
+    return e, timed
+
+
+def over_budget_then_hangs() -> list[dict]:
+    """Three ~100,000-token calls, then one refused (300,000 >= 250,000), then the writer
+    waits, as OpenCode does between retries of a refused call."""
+    return [*(big_call() for _ in range(4)), hang()]
+
+
+def keeps_retrying(times: int = 30) -> list[dict]:
+    """Three calls, then the refused call again and again, a second apart."""
+    retries = [step for _ in range(times) for step in (big_call(), sleep(1.0))]
+    return [*(big_call() for _ in range(3)), *retries]
+
+
+def stopped_reason(e: Env, n: int, a) -> str:
+    rec = load_recording(recording_path(e.tmp / "recordings", e.ticket(n).id, a.id))
+    return rec.result["stopped_reason"]
+
+
+def aborts(e: Env) -> list[str]:
+    return [c["path"] for c in e.oc.calls() if c["path"].endswith("/abort")]
+
+
+DETAIL = "sent 300,000 input tokens of 250,000"
+
+
+def test_a_writer_ended_at_its_budget_with_a_passing_change_goes_on_to_review(tmp_path):
+    e, timed = ended_env(tmp_path)
+    try:
+        n = e.label()  # tier 1: a local model
+        t0 = time.monotonic()
+        e.once(Script([*did_the_work(), *over_budget_then_hangs()]))
+        assert time.monotonic() - t0 < PROMPT  # not the 45 s writer timeout
+        (a,) = e.attempts(n)
+        assert timed.results[a.id].status == "budget_stopped"
+        assert len(aborts(e)) == 1
+        assert a.outcome != "superseded" and a.tests_passed and a.outcome != "failed_checks"
+        assert (a.end_reason, a.end_detail) == ("budget", DETAIL)
+        t = e.ticket(n)
+        assert t.flag_reason is None and handover_comments(e, n) == []
+        assert t.pr_number is not None and e.review_calls == 1
+        assert f"stopped by the per-attempt budget ({DETAIL}) {CUT_OFF_LINE}" in pr_body(e, n)
+        assert stopped_reason(e, n, a) == "budget"
+    finally:
+        e.close()
+
+
+def test_a_writer_that_keeps_retrying_the_refused_call_with_no_change_is_handed_over(tmp_path):
+    e, timed = ended_env(tmp_path)
+    try:
+        n = e.label()
+        t0 = time.monotonic()
+        e.once(Script(keeps_retrying()))
+        assert time.monotonic() - t0 < PROMPT  # the retries would run 30 s, the timeout 45
+        (a,) = e.attempts(n)
+        assert timed.results[a.id].status == "budget_stopped"
+        assert (a.outcome, a.tests_passed, a.diff_files) == ("failed_checks", False, 0)
+        assert (a.end_reason, a.end_detail) == ("budget", DETAIL)
+        assert verify_log(e, a) == (
+            f"The coding agent did not finish: stopped at the per-attempt budget ({DETAIL})\n"
+        )
+        assert stopped_reason(e, n, a) == "budget"
+        e.once()
+        assert len(e.attempts(n)) == 1  # counted, and not retried on any tier
+        assert e.ticket(n).flag_reason.startswith(f"{FLAG_ATTEMPT_BUDGET}: {DETAIL}")
+        assert len(handover_comments(e, n)) == 1
+    finally:
+        e.close()
+
+
+def test_a_writer_whose_failing_change_was_ended_at_its_budget_names_the_budget(tmp_path):
+    e, _ = ended_env(tmp_path)
+    try:
+        n = e.label()
+        broken = edit("feature.py", "def feature():\n    return 0\n")
+        t0 = time.monotonic()
+        e.once(Script([broken, *over_budget_then_hangs()]))
+        assert time.monotonic() - t0 < PROMPT
+        (a,) = e.attempts(n)
+        assert (a.outcome, a.end_reason, a.end_detail) == ("failed_checks", "budget", DETAIL)
+        log = verify_log(e, a)
+        assert log.startswith(
+            f"The coding agent did not finish: stopped at the per-attempt budget ({DETAIL})\n\n"
+        )
+        assert "timed out" not in log
+        e.once()
+        assert e.ticket(n).flag_reason.startswith(f"{FLAG_ATTEMPT_BUDGET}: {DETAIL}")
+    finally:
+        e.close()
+
+
+def test_a_first_call_refused_at_the_budget_is_not_relaunched(tmp_path):
+    """No tokens reached the attempt row, but a budget stop is never "could not start"."""
+    e = budget_env(tmp_path, attempt_budget_usd=0.05)
+    e.worker.attempt_timeout = LONG_TIMEOUT
+    try:
+        n = e.label("Big", "Rework it.", "tier:3")  # GLM: one call is ~$0.14
+        t0 = time.monotonic()
+        e.once(Script([big_call(), hang()]))
+        assert time.monotonic() - t0 < PROMPT
+        assert len(e.oc.launches()) == 1
+        (a,) = e.attempts(n)
+        assert (a.outcome, a.end_reason, a.tokens_in) == ("failed_checks", "budget", 0)
+        e.once()
+        assert len(e.attempts(n)) == 1 and len(e.oc.launches()) == 1
+        assert e.ticket(n).flag_reason.startswith(f"{FLAG_ATTEMPT_BUDGET}: spent $0.00 of $0.05")
+    finally:
+        e.close()
+
+
+def test_ending_one_attempt_at_its_budget_leaves_a_concurrent_one_alone(tmp_path):
+    """Two attempts at once: A (local, capped) is ended at its budget; B (cloud, no cap)
+    goes on to finish after A has ended, its session never aborted."""
+    e, timed = ended_env(tmp_path, parallel=2)
+    try:
+        e.store.set_verify_command(REPO, "ls mod_*.py")
+        e.oc.set_script(
+            Script(
+                [
+                    bash('n=$(basename "$PWD" | cut -d- -f2); echo "x = $n" > "mod_$n.py"'),
+                    *(big_call() for _ in range(4)),
+                    sleep(6.0),
+                    say("Done."),
+                ]
+            )
+        )
+        e.driver.barrier = threading.Barrier(2)  # both attempts must be running together
+        a = e.label("First", "Touch `a.py`.")  # tier 1: local, 250,000-token cap
+        b = e.label("Second", "Touch `b.py`.", "tier:3")  # GLM: no cap set
+        e.worker.poll_and_handle()
+        e.worker.dispatch(inline=False)
+        deadline = time.monotonic() + 45
+        while time.monotonic() < deadline:
+            with e.worker._lock:
+                if not e.worker._running:
+                    break
+            time.sleep(0.05)
+        assert e.driver.max_in_flight == 2
+        (aa,), (ab,) = e.attempts(a), e.attempts(b)
+        ra, rb = timed.results[aa.id], timed.results[ab.id]
+        assert ra.status == "budget_stopped" and aa.end_reason == "budget"
+        assert rb.status == "finished" and ab.end_reason is None and ab.tests_passed
+        assert rb.seconds > ra.seconds and rb.seconds >= 6.0
+        assert aborts(e) == [f"/session/{ra.session_id}/abort"]
+    finally:
+        e.close()
+
+
+def test_a_writer_under_its_budget_runs_as_before(tmp_path):
+    e, timed = ended_env(tmp_path)
+    try:
+        n = e.label()
+        e.once(Script([big_call(), big_call(), *did_the_work(), say("Done.")]))
+        (a,) = e.attempts(n)
+        assert timed.results[a.id].status == "finished" and aborts(e) == []
+        assert a.tests_passed and a.end_reason is None and a.end_detail is None
+        assert e.ticket(n).pr_number is not None and e.review_calls == 1
+        assert stopped_reason(e, n, a) == "end_turn"
     finally:
         e.close()
 

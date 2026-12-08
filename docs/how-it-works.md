@@ -75,7 +75,10 @@ Step by step:
    builds the writer prompt (the issue, the repo's `AGENTS.md` or `CLAUDE.md`,
    earlier notes and check output), and starts one `opencode serve` for the
    attempt. OpenCode runs under the sandbox and reaches models only through
-   the worker's proxy. The worker commits what it wrote.
+   the worker's proxy. When one of its model calls is refused at the
+   per-attempt budget, the worker ends the writer then, as it does at the
+   writer timeout, instead of letting OpenCode retry the refused call. The
+   worker commits what it wrote.
 5. **Verify.** The worker runs the repo's check command (detected, or saved
    with `fman repo set-verify`) under the sandbox. A ticket with no command is
    flagged once on the issue. A writer that did not finish fails without it,

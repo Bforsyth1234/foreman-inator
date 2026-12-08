@@ -8,7 +8,7 @@ One attempt = one OpenCode server process, cwd = the worktree, driven over HTTP:
                         defines lives here and nowhere else (rule 12)
     OpenCodeDriver.run  the attempt loop: create session, send the prompt, map tool events
                         to `tool.call` spans + recorder `tool` rows, stop on idle / error /
-                        timeout, always clean up the process
+                        timeout / the attempt's budget, always clean up the process
 
 `llm.call` spans are not made here: OpenCode's provider base URL points at the model proxy
 (#9, `http://127.0.0.1:<port>/a/<attempt_id>/v1`), which traces every model call. The
@@ -99,7 +99,7 @@ AGENT = "build"
 OUTCOME_FAILED = "failed_checks"
 SERVER_USER = "opencode"
 
-Status = Literal["finished", "timed_out", "errored"]
+Status = Literal["finished", "timed_out", "budget_stopped", "errored"]
 
 
 # --------------------------------------------------------------------------- results
@@ -109,8 +109,11 @@ Status = Literal["finished", "timed_out", "errored"]
 class AttemptResult:
     """What one OpenCode run did. The worker computes the diff from the worktree.
 
-    `outcome` is "failed_checks" when the run timed out or errored (nothing to verify);
-    None when it finished, because the outcome then depends on the verify step.
+    `outcome` is "failed_checks" when the run timed out, was stopped at the attempt's
+    budget or errored; None when it finished, because the outcome then depends on the
+    verify step. Status "budget_stopped": the caller's `budget_stop` said a model call
+    was refused at the attempt's own budget, so the session was aborted; `error` says
+    what was used of which limit.
     """
 
     status: Status
@@ -148,6 +151,7 @@ class Driver(Protocol):
         proxy_base_url: str,
         timeout: float | None = None,
         cancel: threading.Event | None = None,
+        budget_stop: Callable[[], str | None] | None = None,
     ) -> AttemptResult: ...
 
 
@@ -1047,6 +1051,7 @@ class _Run:
     error: str | None = None
     aborted_error: bool = False
     cancelled: bool = False
+    budget: str | None = None  # what the attempt used when its budget stopped the run
     queued_s: float = 0.0  # #34: time queued for a local slot, added to the deadline
 
 
@@ -1098,6 +1103,7 @@ class OpenCodeDriver:
         proxy_base_url: str,
         timeout: float | None = None,
         cancel: threading.Event | None = None,
+        budget_stop: Callable[[], str | None] | None = None,
         sandbox: Policy | None = None,
     ) -> AttemptResult:
         """Run one attempt to the end. `worktree` is a `Worktree` or a path. Never leaves
@@ -1105,6 +1111,11 @@ class OpenCodeDriver:
 
         `cancel` (worker shutdown, ticket dropped): once set, the session is aborted as on
         a timeout, and the result has `cancelled=True` and status "errored".
+
+        `budget_stop` (#58): asked each loop turn (at most 1 s apart); once it returns a
+        detail (a model call of this attempt was refused at its own budget, and OpenCode
+        would only keep retrying it), this run's session is aborted as on a timeout and
+        the result has status "budget_stopped". Not a cancel: the attempt still counts.
 
         `sandbox` (#40): run the server under this policy; its `proxy_port` defaults to
         the port of `proxy_base_url`. `sandbox.SandboxUnavailable` is raised (not turned
@@ -1132,8 +1143,9 @@ class OpenCodeDriver:
                 url = server.start()
                 api = OpenCodeSession(url, directory=wt_path, auth=server.auth)
                 return self._drive(
-                    api, server, attempt_id, prompt, endpoint, limit, t0, cancel=cancel
-                )
+                    api, server, attempt_id, prompt, endpoint, limit, t0,
+                    cancel=cancel, budget_stop=budget_stop,
+                )  # fmt: skip
             except (OpenCodeError, httpx.HTTPError) as exc:
                 # httpx.HTTPError: the server died mid-request (a crash races the reply), so
                 # the transport error reaches us before the adapter can wrap it.
@@ -1165,6 +1177,7 @@ class OpenCodeDriver:
         t0: float,
         *,
         cancel: threading.Event | None = None,
+        budget_stop: Callable[[], str | None] | None = None,
     ) -> AttemptResult:
         sid = api.create(f"foreman-inator attempt {attempt_id}")
         pump = EventPump(api, server.alive, name=f"opencode-events-{attempt_id}")
@@ -1189,6 +1202,13 @@ class OpenCodeDriver:
                     with contextlib.suppress(httpx.HTTPError):
                         api.abort()
                     deadline = now + min(self.abort_grace, 5.0)
+                    continue
+                if not aborted and (spent := self._budget(budget_stop, attempt_id)):
+                    aborted, run.budget = True, spent
+                    log.info("opencode attempt %s stopped at its budget (%s)", attempt_id, spent)
+                    with contextlib.suppress(httpx.HTTPError):
+                        api.abort()
+                    deadline = now + self.abort_grace
                     continue
                 if not aborted and now >= deadline:
                     aborted = True
@@ -1224,6 +1244,17 @@ class OpenCodeDriver:
             log.warning("opencode extra_time for attempt %s failed: %s", attempt_id, exc)
             return 0.0
 
+    def _budget(self, budget_stop: Callable[[], str | None] | None, attempt_id: int) -> str | None:
+        """What the attempt used when ``budget_stop`` says its budget stopped it, else None;
+        a failing callable stops nothing."""
+        if budget_stop is None:
+            return None
+        try:
+            return budget_stop() or None
+        except Exception as exc:
+            log.warning("opencode budget_stop for attempt %s failed: %s", attempt_id, exc)
+            return None
+
     def _await_connected(
         self, q: queue.Queue[DriverEvent], run: _Run, api: OpenCodeSession, attempt_id: int
     ) -> bool:
@@ -1252,6 +1283,9 @@ class OpenCodeDriver:
         if run.cancelled:
             status: Status = "errored"
             error = "cancelled by the worker"
+        elif run.budget is not None:
+            status = "budget_stopped"
+            error = f"stopped at the per-attempt budget ({run.budget})"
         elif aborted:
             status = "timed_out"
             error = f"timed out after {limit:.0f}s"
