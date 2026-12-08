@@ -29,11 +29,12 @@ from collections.abc import Sequence
 import httpx
 
 from foreman_inator.config import Config
-from foreman_inator.db.store import COLUMNS, Attempt, Pair, Store, Ticket
+from foreman_inator.db.store import COLUMNS, Attempt, Pair, PlanSpend, Store, Ticket
 from foreman_inator.experiments import variants
 from foreman_inator.locks import Locks
 from foreman_inator.plugins import PluginSet
 from foreman_inator.plugins import status_lines as plugin_status_lines
+from foreman_inator.pr.publisher import format_spend
 from foreman_inator.resources.ollama import STATUS_TIMEOUT_SECONDS, Unreachable, loaded_models
 from foreman_inator.routing import profile as prof
 from foreman_inator.runner import sandbox
@@ -53,11 +54,19 @@ _TITLES = {
 TITLE_WIDTH = 40
 
 
+def _usd(value: float) -> str:
+    return f"${value:.2f}"
+
+
 def _attempt_text(
     attempts: Sequence[Attempt],
     budget_usd: float | None = None,
     plan_models: frozenset[str] = frozenset(),
+    plan: PlanSpend | None = None,
 ) -> str:
+    """``plan``: the latest attempt's flat-fee plan calls (``Store.attempt_plan_spend``);
+    with them its cost reads ``165 credits (plan) · $0.85 at list price`` (or ``$0.05 paid
+    · ...`` when it also made metered calls) instead of dollars (``format_spend``)."""
     if not attempts:
         return "not started"
     a = attempts[-1]
@@ -67,12 +76,24 @@ def _attempt_text(
         state = "checks passed" if a.tests_passed else "finished"
     else:
         state = a.outcome.replace("_", " ")
-    cost = f", ${a.cost_usd:.2f}" if a.cost_usd else ""
-    # #58: the attempt's spend against its budget. A flat-fee plan model's calls skip the
-    # USD budget (their cost is list price only), so no "of $budget" for them.
-    if cost and budget_usd is not None and a.model not in plan_models:
-        cost += f" of ${budget_usd:.2f}"
+    cost = ""
+    if plan is not None and plan.calls:
+        cost = f", {format_spend(a.cost_usd, plan, money=_usd)}"
+    elif a.cost_usd:
+        cost = f", {_usd(a.cost_usd)}"
+        # #58: the attempt's spend against its budget. A flat-fee plan model's calls skip
+        # the USD budget (their cost is list price only), so no "of $budget" for them.
+        if budget_usd is not None and a.model not in plan_models:
+            cost += f" of {_usd(budget_usd)}"
     return f"attempt {len(attempts)} ({a.trigger}, {a.model}, tier {a.tier}{cost}): {state}"
+
+
+def latest_plan(store: Store | None, attempts: Sequence[Attempt]) -> PlanSpend | None:
+    """The latest attempt's flat-fee plan calls, for ``_attempt_text``; None without a
+    store, an attempt or any plan call."""
+    if store is None or not attempts:
+        return None
+    return store.attempt_plan_spend([attempts[-1].id]).get(attempts[-1].id)
 
 
 def _line(
@@ -94,7 +115,7 @@ def _line(
     pair = (pairs or {}).get(t.id)
     if pair is not None:
         parts.append(pair_tag(pair, t, attempts))
-    parts.append(_attempt_text(attempts, budget_usd, plan_models))
+    parts.append(_attempt_text(attempts, budget_usd, plan_models, latest_plan(store, attempts)))
     if t.pr_number is not None:
         parts.append(f"PR #{t.pr_number}")
     line = "  ".join(parts)

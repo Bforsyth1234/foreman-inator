@@ -334,6 +334,28 @@ class SpendEntry:
 
 
 @dataclass(frozen=True, slots=True)
+class PlanSpend:
+    """The flat-fee plan part of some calls (``spend_ledger`` rows with ``plan = 1``):
+    their list price (not money paid), their estimated plan credits, how many calls,
+    and how many of those have no credits recorded (rows from before migration 014, or a
+    plan model with no credit multipliers). Read by ``Store.attempt_plan_spend`` and
+    ``Store.ticket_plan_spend`` for the cost displays (``pr.publisher.format_spend``)."""
+
+    list_usd: float = 0.0
+    credits: float = 0.0
+    calls: int = 0
+    calls_without_credits: int = 0
+
+    def __add__(self, other: PlanSpend) -> PlanSpend:
+        return PlanSpend(
+            self.list_usd + other.list_usd,
+            self.credits + other.credits,
+            self.calls + other.calls,
+            self.calls_without_credits + other.calls_without_credits,
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class SpendApproval:
     id: int
     ticket_id: int
@@ -1905,6 +1927,58 @@ class Store:
             params.append(_ts(until))
         row = self._one(sql, params)
         return float(row["total"]) if row else 0.0
+
+    # Read-only: the plan part of an attempt's or a ticket's spend, for the cost displays.
+    _PLAN_COLS = (
+        "COALESCE(SUM(l.cost_usd), 0.0) AS list_usd, COALESCE(SUM(l.credits), 0.0) AS credits,"
+        " COUNT(*) AS calls, SUM(CASE WHEN l.credits IS NULL THEN 1 ELSE 0 END) AS no_credits"
+    )
+
+    def _plan_rows(self, sql: str, ids: Sequence[int]) -> dict[int, PlanSpend]:
+        if not ids:
+            return {}
+        marks = ", ".join("?" for _ in ids)
+        try:
+            rows = self.query(sql.format(marks=marks), [int(i) for i in ids])
+        except sqlite3.OperationalError:  # a store from before migration 013/014
+            return {}
+        return {
+            int(r["id"]): PlanSpend(
+                float(r["list_usd"]), float(r["credits"]), int(r["calls"]), int(r["no_credits"])
+            )
+            for r in rows
+        }
+
+    def attempt_plan_spend(
+        self, attempt_ids: Iterable[int], *, review: bool = False
+    ) -> dict[int, PlanSpend]:
+        """Per attempt id, its flat-fee plan calls (``plan = 1`` ledger rows); attempts
+        with none are left out. A review's calls carry the reviewed attempt's id, so the
+        writer's calls are the rows written before the attempt ended (all of them while it
+        runs; the review starts after ``finish_attempt``) and, with ``review``, the
+        non-shadow review's are the live rows written after it ended."""
+        when = (
+            "a.ended_at IS NOT NULL AND l.created_at > a.ended_at AND l.bucket = 'live'"
+            if review
+            else "(a.ended_at IS NULL OR l.created_at <= a.ended_at)"
+        )
+        sql = (
+            f"SELECT a.id AS id, {self._PLAN_COLS} FROM spend_ledger l"
+            " JOIN attempts a ON a.id = l.attempt_id"
+            f" WHERE l.plan = 1 AND a.id IN ({{marks}}) AND {when} GROUP BY a.id"
+        )
+        return self._plan_rows(sql, list(attempt_ids))
+
+    def ticket_plan_spend(self, ticket_ids: Iterable[int]) -> dict[int, PlanSpend]:
+        """Per ticket id, the flat-fee plan calls of its attempts and non-shadow reviews
+        (``plan = 1`` live ledger rows; shadow reviews are experiments spend). Tickets with
+        none are left out."""
+        sql = (
+            f"SELECT l.ticket_id AS id, {self._PLAN_COLS} FROM spend_ledger l"
+            " WHERE l.plan = 1 AND l.bucket = 'live' AND l.ticket_id IN ({marks})"
+            " GROUP BY l.ticket_id"
+        )
+        return self._plan_rows(sql, list(ticket_ids))
 
     def approve_spend(self, ticket_id: int) -> SpendApproval:
         approval_id = self._insert(

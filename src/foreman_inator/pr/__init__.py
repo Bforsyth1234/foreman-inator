@@ -13,6 +13,7 @@ from foreman_inator.pr.publisher import (
     ReadyReason,
     body_ticket_id,
     format_cost,
+    format_spend,
     pr_head_branch,
     render_body,
 )
@@ -30,6 +31,7 @@ __all__ = [
     "ReadyReason",
     "body_ticket_id",
     "format_cost",
+    "format_spend",
     "pr_head_branch",
     "render_body",
 ]

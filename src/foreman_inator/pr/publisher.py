@@ -32,11 +32,12 @@ PRs changed by a person are not fought over:
 from __future__ import annotations
 
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Literal, get_args
 
 from foreman_inator.db import Attempt, Review, Store, Ticket
+from foreman_inator.db.store import PlanSpend
 from foreman_inator.github import BRANCH_PREFIX, GitHubAPI, PullRequest
 from foreman_inator.github.client import Review as GitHubReview
 from foreman_inator.runner.verify import VerifyResult
@@ -122,6 +123,69 @@ def format_cost(cost_usd: float) -> str:
     return f"${cost_usd:.2f}"
 
 
+#: What the two kinds of cost figure mean; said once wherever costs are listed.
+PLAN_COST_NOTE = (
+    "Dollar figures are money paid for pay-per-token calls. Calls on a flat-fee plan "
+    "(e.g. the GLM Coding Plan) cost nothing extra: they show the plan credits used, and "
+    "their list price only for reference."
+)
+_PAID_EPSILON = 1e-6  # below this the metered part of a total is float noise
+
+
+def format_credits(plan: PlanSpend) -> str:
+    """``165 credits``; ``165+ credits`` when some plan calls have no credits recorded
+    (before migration 014, or a model with no multipliers); ``credits not recorded``
+    when none do."""
+    if plan.calls and plan.calls_without_credits >= plan.calls:
+        return "credits not recorded"
+    n = round(plan.credits)
+    more = "+" if plan.calls_without_credits else ""
+    if plan.credits > 0 and n == 0:
+        return f"<1{more} credit"
+    return f"{n:,}{more} credit{'' if n == 1 and not more else 's'}"
+
+
+def plan_paid_usd(total_usd: float, plan: PlanSpend | None) -> float:
+    """The money-paid part of ``total_usd``: what is left after the plan calls' list
+    price (never below 0)."""
+    if plan is None or not plan.calls:
+        return float(total_usd)
+    return max(0.0, float(total_usd) - plan.list_usd)
+
+
+def format_spend(
+    total_usd: float,
+    plan: PlanSpend | None = None,
+    *,
+    money: Callable[[float], str] = format_cost,
+    sep: str = " · ",
+) -> str:
+    """One cost figure. ``total_usd`` is the figure as stored (an attempt's or review's
+    ``cost_usd``, or their sum), which counts flat-fee plan calls at list price; ``plan``
+    is those calls' part (``Store.attempt_plan_spend`` / ``ticket_plan_spend``).
+
+    * no plan calls: ``money(total_usd)``, as before;
+    * plan calls only: ``165 credits (plan) · $0.85 at list price``;
+    * both: ``$0.05 paid · 165 credits (plan, $0.85 at list price)``.
+    """
+    if plan is None or not plan.calls:
+        return money(total_usd)
+    paid = plan_paid_usd(total_usd, plan)
+    credits = format_credits(plan)
+    listed = money(plan.list_usd)
+    if paid <= _PAID_EPSILON:
+        return f"{credits} (plan){sep}{listed} at list price"
+    return f"{money(paid)} paid{sep}{credits} (plan, {listed} at list price)"
+
+
+def _sum_plans(plans: Iterable[PlanSpend | None]) -> PlanSpend | None:
+    out: PlanSpend | None = None
+    for p in plans:
+        if p is not None:
+            out = p if out is None else out + p
+    return out
+
+
 def _text(value: object) -> str:
     """Free text made safe for the body: cannot open or close an HTML comment marker."""
     return str(value).replace("<!--", "&lt;!--").replace("-->", "--&gt;")
@@ -152,8 +216,14 @@ def _what_changed(current: Attempt, diff: DiffStats | None) -> list[str]:
     return out
 
 
-def _this_attempt(current: Attempt, ordinal: int, attempts: Sequence[Attempt]) -> list[str]:
+def _this_attempt(
+    current: Attempt,
+    ordinal: int,
+    attempts: Sequence[Attempt],
+    plans: Mapping[int, PlanSpend],
+) -> list[str]:
     total = sum(a.cost_usd for a in attempts)
+    plan_total = _sum_plans(plans.get(a.id) for a in attempts)
     return [
         "## This attempt",
         "",
@@ -161,10 +231,11 @@ def _this_attempt(current: Attempt, ordinal: int, attempts: Sequence[Attempt]) -
         "| --- | --- | --- | --- | --- |",
         f"| {ordinal} of {len(attempts)} | {_code(current.model)} | {current.tier} "
         f"| {_TRIGGERS.get(current.trigger, _cell(current.trigger))} "
-        f"| {format_cost(current.cost_usd)} |",
+        f"| {format_spend(current.cost_usd, plans.get(current.id))} |",
         "",
-        f"Total spend on this ticket: {format_cost(total)} over {len(attempts)} "
+        f"Total spend on this ticket: {format_spend(total, plan_total)} over {len(attempts)} "
         f"attempt{'s' if len(attempts) != 1 else ''}.",
+        *([f"_{PLAN_COST_NOTE}_"] if plan_total is not None else []),
         *_cut_off(current),
     ]
 
@@ -219,7 +290,7 @@ def _ci_and_sandbox(current: Attempt, sandbox: str | None) -> list[str]:
     return out
 
 
-def _review(review: Review | None) -> list[str]:
+def _review(review: Review | None, plan: PlanSpend | None = None) -> list[str]:
     out = [REVIEW_START, "## AI review", ""]
     if review is None:
         out.append("_No AI review yet._")
@@ -235,7 +306,7 @@ def _review(review: Review | None) -> list[str]:
         out.append(f"- Ran the change: {_cell(review.ran_app or 'unknown')}")
         if review.tag:
             out.append(f"- Tag: {_cell(review.tag)}")
-        out.append(f"- Review cost: {format_cost(review.cost_usd)}")
+        out.append(f"- Review cost: {format_spend(review.cost_usd, plan)}")
         if review.note:
             note = review.note.strip()
             if len(note) > MAX_NOTE_CHARS:
@@ -259,7 +330,9 @@ def _handover(handover: Handover | None) -> list[str]:
     ]
 
 
-def _history(attempts: Sequence[Attempt], current: Attempt) -> list[str]:
+def _history(
+    attempts: Sequence[Attempt], current: Attempt, plans: Mapping[int, PlanSpend]
+) -> list[str]:
     out = [
         "## Attempt history",
         "",
@@ -273,7 +346,7 @@ def _history(attempts: Sequence[Attempt], current: Attempt) -> list[str]:
             outcome = "this attempt" if a.id == current.id else "pending"
         out.append(
             f"| {i} | {_code(a.model)} | {a.tier} | {_TRIGGERS.get(a.trigger, _cell(a.trigger))} "
-            f"| {outcome} | {format_cost(a.cost_usd)} |"
+            f"| {outcome} | {_cell(format_spend(a.cost_usd, plans.get(a.id)))} |"
         )
     return out
 
@@ -290,6 +363,8 @@ def render_body(
     sandbox: str | None = None,
     profile: str | None = None,
     sibling_pr: int | None = None,
+    plans: Mapping[int, PlanSpend] | None = None,
+    review_plan: PlanSpend | None = None,
 ) -> str:
     """The full PR body. Pure: same inputs, same text.
 
@@ -300,6 +375,9 @@ def render_body(
     gives the CI line (#41). Both go at the end of the Verify section, then ``profile``
     (#51: ``routing.profile.pr_line``, given only for a repo whose profile is not default).
     ``sibling_pr`` (#16): the other side's PR of a running ``ab:pair`` (``pair_line``).
+    ``plans`` (attempt id -> its writer's flat-fee plan calls, ``Store.attempt_plan_spend``)
+    and ``review_plan`` (the review's) make those figures plan credits plus list price
+    (``format_spend``) instead of dollars; without them every figure is dollars, as before.
     """
     ids = [a.id for a in attempts]
     if current.id not in ids:
@@ -316,15 +394,15 @@ def render_body(
         "",
         *_what_changed(current, diff),
         "",
-        *_this_attempt(current, ordinal, attempts),
+        *_this_attempt(current, ordinal, attempts, plans or {}),
         "",
         *_verify(current, verify),
         *_ci_and_sandbox(current, sandbox),
         *([_text(profile)] if profile else []),
         "",
-        *_review(review),
+        *_review(review, review_plan),
         "",
-        *_history(attempts, current),
+        *_history(attempts, current, plans or {}),
         "",
         "---",
         "_Opened by foreman-inator. Model reasoning and traces stay on the worker's machine._",
@@ -386,6 +464,14 @@ class Publisher:
             sandbox=self.sandbox_line,
             profile=self._profile_line(ticket.repo),
             sibling_pr=self._sibling_pr(ticket),
+            plans=self.store.attempt_plan_spend(a.id for a in attempts),
+            review_plan=(
+                self.store.attempt_plan_spend([review.attempt_id], review=True).get(
+                    review.attempt_id
+                )
+                if review is not None and not review.shadow
+                else None
+            ),
         )
 
         pr = self._existing_pr(ticket, head)

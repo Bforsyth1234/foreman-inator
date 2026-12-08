@@ -9,7 +9,9 @@ a Retry button on each flagged ticket (todo #79, GH #73).
   for each running attempt, the repo and issue link, model and tier, current step
   (``step_of``: writing, verify, publish, CI, review), elapsed time against
   ``writer_timeout_seconds``, tokens and cost so far (the attempt row's running totals,
-  which the proxy adds to per call) and a link to its trace (``/traces/<ticket>/<attempt>``);
+  which the proxy adds to per call; an attempt on a flat-fee plan shows its plan credits
+  and, labelled as such, its list price, from ``spend_ledger``: ``format_spend``, with
+  ``PLAN_COST_NOTE`` under the table) and a link to its trace (``/traces/<ticket>/<attempt>``);
   and the loaded local models and memory from the resource snapshot
   (``resources.snapshot``). A ``<meta http-equiv="refresh">`` reloads it every
   ``refresh_seconds``; there is no JavaScript. Everything from the store or the snapshot
@@ -49,10 +51,18 @@ from starlette.responses import HTMLResponse, Response
 from starlette.routing import BaseRoute, Route
 
 from foreman_inator.config import Config, ConfigError
-from foreman_inator.db.store import COLUMNS, OPEN_COLUMNS, Attempt, Pair, Store, Ticket
+from foreman_inator.db.store import (
+    COLUMNS,
+    OPEN_COLUMNS,
+    Attempt,
+    Pair,
+    PlanSpend,
+    Store,
+    Ticket,
+)
 from foreman_inator.locks import Locks
 from foreman_inator.metrics import forms, web
-from foreman_inator.pr.publisher import format_cost
+from foreman_inator.pr.publisher import PLAN_COST_NOTE, format_spend
 from foreman_inator.pr.summary import format_duration
 from foreman_inator.resources import snapshot as res
 from foreman_inator.spend import FLAG_SPEND_CAP
@@ -216,13 +226,25 @@ def _elapsed(r: Running, timeout: float) -> str:
     return out
 
 
+def plan_note() -> str:
+    """The one line under a table that shows a flat-fee plan figure (``PLAN_COST_NOTE``)."""
+    return f'<p class="note"><small>{e(PLAN_COST_NOTE)}</small></p>'
+
+
 def _running_table(
-    rows: Sequence[Running], timeout: float, pairs: dict[int, Pair] | None = None
+    rows: Sequence[Running],
+    timeout: float,
+    pairs: dict[int, Pair] | None = None,
+    plans: dict[int, PlanSpend] | None = None,
 ) -> str:
+    """``plans``: attempt id -> its writer's flat-fee plan calls (``attempt_plan_spend``);
+    such an attempt's Cost is its plan credits and list price (``format_spend``), with
+    ``PLAN_COST_NOTE`` once under the table."""
     head = "<h2>Running now</h2>"
     if not rows:
         return head + '<p class="empty">No attempt is running.</p>'
     pairs = pairs or {}
+    plans = plans or {}
     rows = _regroup(rows, pairs)
     body = "".join(
         f"<tr><td>#{r.ticket.id}{pair_badge(pairs.get(r.ticket.id), r.ticket)}</td>"
@@ -231,16 +253,17 @@ def _running_table(
         f"<td>{e(r.step)} <small>(attempt {r.number}, {e(r.attempt.trigger)})</small></td>"
         f"<td>{_elapsed(r, timeout)}</td>"
         f"<td>{int(r.attempt.tokens_in or 0) + int(r.attempt.tokens_out or 0):,}</td>"
-        f"<td>{e(format_cost(float(r.attempt.cost_usd or 0.0)))}</td>"
+        f"<td>{e(format_spend(float(r.attempt.cost_usd or 0.0), plans.get(r.attempt.id)))}</td>"
         f"<td>{r.files_held}</td>"
         f'<td><a href="/traces/{r.ticket.id}/{r.attempt.id}">trace</a></td></tr>'
         for r in rows
     )
+    note = plan_note() if any(r.attempt.id in plans for r in rows) else ""
     return head + (
         '<div class="scroll"><table class="running"><thead><tr><th>Ticket</th><th>Issue</th>'
         "<th>Model</th><th>Tier</th><th>Step</th><th>Elapsed</th><th>Tokens</th>"
         f"<th>Cost</th><th>Files locked</th><th></th></tr></thead><tbody>{body}</tbody>"
-        "</table></div>"
+        f"</table></div>{note}"
     )
 
 
@@ -313,8 +336,12 @@ def _ticket_notes(
     return notes
 
 
-def _columns(store: Store, config: Config | None, closed_limit: int) -> tuple[str, str]:
-    """The tickets-by-state section and the summary line, as ``render_status`` counts."""
+def _columns(
+    store: Store, config: Config | None, closed_limit: int, *, plan_note_shown: bool = False
+) -> tuple[str, str]:
+    """The tickets-by-state section and the summary line, as ``render_status`` counts.
+    ``PLAN_COST_NOTE`` closes the section when a row shows a plan figure, unless the
+    page has said it already (``plan_note_shown``)."""
     ws = _ws()
     tickets = store.list_tickets()
     locks = Locks(store)
@@ -322,9 +349,12 @@ def _columns(store: Store, config: Config | None, closed_limit: int) -> tuple[st
     waits = {w.ticket_id: w.blockers for w in waiters}  # () when only a chat holds the files
     chat_waits = {w.ticket_id: w.chats for w in waiters if w.chats}
     budget = config.attempt_budget_usd if config is not None else None
+    models = config.models if config is not None else ()
+    plan_models = frozenset(m.name for m in models if m.plan_usd_month is not None)
     cap = int(config.max_open_prs_per_repo) if config is not None else None
     pairs = ws.pair_map(store)
     out = ["<h2>Tickets by state</h2>"]
+    any_plan = False
     flagged = waiting = 0
     for col in COLUMNS:
         items = [t for t in tickets if t.column == col]
@@ -355,11 +385,14 @@ def _columns(store: Store, config: Config | None, closed_limit: int) -> tuple[st
             extra = "".join(f'<br><small class="note">{e(n)}</small>' for n in notes)
             pair = pairs.get(t.id)
             attr = f' data-pair="{int(pair.id)}"' if pair is not None else ""
+            plan = ws.latest_plan(store, attempts)
+            any_plan = any_plan or plan is not None
+            text = ws._attempt_text(attempts, budget, plan_models, plan)
             rows.append(
                 f'<tr data-ticket="{t.id}"{attr}><td>#{t.id}{pair_badge(pair, t)}</td>'
                 f"<td>{issue_link(t)}</td>"
                 f"<td>{_title(t)}{extra}</td>"
-                f"<td>{e(ws._attempt_text(attempts, budget))}</td><td>{e(pr)}</td></tr>"
+                f"<td>{e(text)}</td><td>{e(pr)}</td></tr>"
             )
         if rows:
             out.append(
@@ -369,6 +402,8 @@ def _columns(store: Store, config: Config | None, closed_limit: int) -> tuple[st
             )
         else:
             out.append('<p class="empty">(none)</p>')
+    if any_plan and not plan_note_shown:
+        out.append(plan_note())
     summary = f"{len(tickets)} ticket(s), {flagged} flagged for you, {waiting} waiting."
     return "".join(out), summary
 
@@ -428,16 +463,17 @@ def render_activity(
     if timeout is None:
         timeout = config.writer_timeout_seconds if config is not None else WRITER_TIMEOUT_SECONDS
     rows = running(store, now=now, traces_dir=traces_dir)
+    plans = store.attempt_plan_spend(r.attempt.id for r in rows)
     pairs = _ws().pair_map(store)
     flagged = [t for t in store.list_tickets(column=OPEN_COLUMNS) if t.flag_reason]
-    columns, summary = _columns(store, config, closed_limit)
+    columns, summary = _columns(store, config, closed_limit, plan_note_shown=bool(plans))
     body = (PAIR_CSS if pairs else "") + "<h1>Activity</h1>"
     if message:
         body += f'<p class="{"error" if error else "message"}">{e(message)}</p>'
     body += (
         f'<p class="lede">What the worker is doing now, as of {e(f"{now:%H:%M:%S}")} UTC; '
         f"this page reloads every {int(refresh_seconds)} seconds.</p>"
-        + _running_table(rows, float(timeout), pairs)
+        + _running_table(rows, float(timeout), pairs, plans)
         + _flagged_table(guard, flagged)
         + columns
         + _summary_lines(store, config, summary)
