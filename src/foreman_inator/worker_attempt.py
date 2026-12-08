@@ -32,7 +32,10 @@ Attempt (``attempt_job``), in order:
    dependency install; a no-op here), ``_launch_writer`` (OpenCode, sandboxed), the
    worker's own commit, the diff, ``_launch_verify`` (sandboxed) inside ``verify_span``;
    a rebase attempt whose conflicted files still hold markers fails its checks without
-   running verify. A writer that did not finish fails its checks without them, unless
+   running verify. The writer is ended as soon as one of its calls is refused at the
+   per-attempt budget (the driver's ``budget_stop``, status ``budget_stopped``; OpenCode
+   would only keep retrying the call), as it is at the writer timeout; neither is a
+   cancel. A writer that did not finish fails its checks without them, unless
    it was stopped by the per-attempt budget or the writer timeout and left a change:
    that change gets the same checks (``end_reason`` says which stop; a failure's saved
    output starts with the "did not finish" reason), and if they pass it goes on as any
@@ -527,6 +530,7 @@ class AttemptSteps:
                     proxy_base_url=self.proxy.base_url(att.id),
                     timeout=self.attempt_timeout,
                     cancel=cancel,
+                    budget_stop=lambda: self._budget_spent(att.id),
                 )
             except SetupFailed as exc:
                 span.set_attribute("attempt.outcome", "setup_failed")
@@ -597,8 +601,13 @@ class AttemptSteps:
             )
             span.set_attribute("attempt.outcome", outcome or "checks_passed")
             span.set_attribute("attempt.diff_lines", diff.diff_lines)
+            # The driver ended the writer at the attempt's budget (#58): say so.
+            stopped = "budget" if result.status == "budget_stopped" else "end_turn"
+            if stopped != "end_turn":
+                span.set_attribute("attempt.stopped_reason", stopped)
             rec.close(
                 outcome or "checks_passed",
+                stopped_reason=stopped,
                 tests_passed=passed,
                 diff_lines=diff.diff_lines,
                 head_commit=head,
@@ -673,6 +682,15 @@ class AttemptSteps:
             detail,
         )
         return reason
+
+    def _budget_spent(self, attempt_id: int) -> str | None:
+        """The driver's ``budget_stop`` (#58): once a writer call of the attempt was
+        refused at its own budget, what it used (as ``end_detail`` says it); else None.
+        OpenCode retries the refused call, so the driver ends the run on this."""
+        stop = _budget_stop(self.spend, attempt_id)
+        if stop is None:
+            return None
+        return _budget_detail(stop, self.store.get_attempt(attempt_id))
 
     def _launch_writer_once_more(self, **kw: Any) -> Any:
         """``_launch_writer``, with exactly one immediate re-run when the run could not

@@ -32,7 +32,8 @@ All of these must hold:
    * or the error is the prompt request itself (``POST /session/<id>/prompt_async: ...``)
      → ``prompt_send``.
 
-Anything else stays as it is today: a timeout, a finished session with no changes, a
+Anything else stays as it is today: a timeout, a run the driver ended at the attempt's
+budget (``budget_stopped``), a finished session with no changes, a
 model-server error after the session opened (an assistant message carries it), a server
 that died after the prompt was accepted, or a run with any tool call or token. Elapsed
 time is not used: a server that "did not start" fails only after the startup timeout,

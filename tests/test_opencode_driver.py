@@ -51,6 +51,7 @@ from foreman_inator.tracing import (
     capture_spans,
     ticket_span,
 )
+from foreman_inator.worker_setup import could_not_run
 
 ENDPOINT = ModelEndpoint(
     "qwen3.6-35b-a3b", 1, "local", "qwen3.6:35b-a3b", "http://127.0.0.1:11434/v1", "qwen"
@@ -219,6 +220,54 @@ def test_server_that_ignores_abort_is_killed_after_the_grace(tmp_path: Path, wor
     assert time.monotonic() - t0 < 20
     (launch,) = fake.launches()
     assert wait_dead(launch["pid"])
+
+
+def run_with_budget(fake: FakeOpenCode, worktree, budget_stop, timeout: float = 120.0):
+    return fake.driver(abort_grace=120.0).run(
+        attempt_id=7,
+        worktree=worktree,
+        prompt="Change hello() to return 'hello'.",
+        endpoint=ENDPOINT,
+        proxy_base_url=PROXY,
+        timeout=timeout,
+        budget_stop=budget_stop,
+    )
+
+
+def test_a_budget_stop_aborts_the_session_promptly(tmp_path: Path, worktree):
+    """#58: once ``budget_stop`` returns a detail the session is aborted (not killed, not
+    cancelled) and the result says the budget stopped it, long before the timeout."""
+    fake = FakeOpenCode(tmp_path / "oc", Script([edit("app.py", "x = 1\n"), hang()]))
+    t0 = time.monotonic()
+    asked: list[float] = []
+
+    def budget_stop() -> str | None:
+        now = time.monotonic()
+        asked.append(now)
+        # A second after the first poll, not after t0: on a loaded machine the server can
+        # take over a second to start, and the stop must not fire on the only poll.
+        return "sent 9 input tokens of 5" if now - asked[0] > 1.0 else None
+
+    result = run_with_budget(fake, worktree, budget_stop)
+    elapsed = time.monotonic() - t0
+    assert result.status == "budget_stopped" and not result.finished
+    assert result.outcome == OUTCOME_FAILED and not result.cancelled
+    assert result.error == "stopped at the per-attempt budget (sent 9 input tokens of 5)"
+    assert elapsed < 30  # the timeout is 120 s and the abort grace 120 s
+    assert any(c["path"].endswith("/abort") for c in fake.calls())
+    assert result.tool_calls == 1  # the work before the stop is still reported
+    # Polled often: the loop asks at most 1 s apart (the margin is for a loaded machine).
+    assert max(b - a for a, b in zip(asked, asked[1:], strict=False)) < 5.0
+    assert could_not_run(result) is None  # never re-launched as "could not start"
+    (launch,) = fake.launches()
+    assert wait_dead(launch["pid"])
+
+
+def test_a_budget_stop_that_never_fires_changes_nothing(tmp_path: Path, worktree):
+    fake = FakeOpenCode(tmp_path / "oc", Script([edit("app.py", "x = 1\n"), say("Done.")]))
+    result = run_with_budget(fake, worktree, lambda: None)
+    assert result.status == "finished" and result.error is None and result.outcome is None
+    assert not any(c["path"].endswith("/abort") for c in fake.calls())
 
 
 def test_default_timeout_is_twenty_minutes():
