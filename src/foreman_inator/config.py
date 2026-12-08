@@ -804,14 +804,18 @@ def plan_tiers() -> tuple[str, ...]:
     return tuple(PLAN_LIMITS)
 
 
+def plan_account(m: ModelEndpoint) -> str:
+    """The subscription (account) a model's plan belongs to: its ``api_key_ref``, or its
+    ``base_url`` when it has no key reference. z.ai bills and meters a plan by account,
+    and one plan covers more than one endpoint URL, so the URL alone does not split it.
+    The one rule for "same subscription": ``same_plan``, ``plan_quota`` (credits and
+    pauses) and ``Spend.summary().plans`` all use it."""
+    return m.api_key_ref or m.base_url
+
+
 def same_plan(a: ModelEndpoint, b: ModelEndpoint) -> bool:
-    """One subscription: two cloud models with the same ``base_url`` and the same
-    ``api_key_ref`` (the key is what z.ai bills; the URL is the plan's endpoint)."""
-    return (
-        a.kind == b.kind == "cloud"
-        and a.api_key_ref is not None
-        and (a.base_url, a.api_key_ref) == (b.base_url, b.api_key_ref)
-    )
+    """One subscription: two cloud models with the same ``plan_account``."""
+    return a.kind == b.kind == "cloud" and plan_account(a) == plan_account(b)
 
 
 def plan_group(cfg: Config, name: str) -> tuple[ModelEndpoint, ...]:
@@ -1174,6 +1178,7 @@ __all__ = [
     "local_tier2_models",
     "load",
     "parse_key_ref",
+    "plan_account",
     "plan_group",
     "plan_tiers",
     "resolve_key",

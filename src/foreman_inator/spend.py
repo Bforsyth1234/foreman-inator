@@ -94,7 +94,9 @@ Rules as implemented:
   costs nothing per call, so its calls skip the daily, monthly and experiments caps,
   approvals and the per-attempt USD budget; they reserve nothing. Each call is still
   written to the ledger at its list price with ``plan = 1``, which ``spend_total``
-  leaves out, so ``summary().plans`` can show what the plan would have cost metered.
+  leaves out, so ``summary().plans`` can show what the plan would have cost metered:
+  one entry per subscription (``config.plan_account``: the same ``api_key_ref``), with
+  one fee and the calls of all its models summed.
   The local-only rule and the per-attempt input-token limit still apply. Chat calls
   to a plan model skip the chat turn budget and the chat sub-cap too
   (``chat_spend_total`` leaves plan rows out).
@@ -155,7 +157,7 @@ from foreman_inator.plan_quota import PlanCredits, PlanPause, PlanQuota, account
 from foreman_inator.proxy.budget_notice import BudgetUse
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Iterator
+    from collections.abc import Iterable, Iterator, Sequence
 
     from foreman_inator.chat import ChatSession, Rung
     from foreman_inator.metrics.queries import ChatStatus
@@ -296,16 +298,41 @@ class Refusal:
 
 @dataclass(frozen=True)
 class PlanUse:
-    """One flat-fee plan model this month: its fee and what its calls would have cost."""
+    """One flat-fee subscription (``config.plan_account``) this month: its one fee and
+    what all its models' calls would have cost.
 
-    model: str
+    ``fee_usd_month`` is the first model's fee (``plan_quota`` takes the tier from the
+    first model that has one); ``differs`` says how the models' fees or tiers differ when
+    they do (only by hand-editing config.toml), else is empty."""
+
+    models: tuple[str, ...]
     fee_usd_month: float
     calls: int
     list_usd: float  # the same calls at pay-per-token list price
+    differs: str = ""
+
+    @property
+    def model(self) -> str:
+        """The models' names, comma-separated."""
+        return ", ".join(self.models)
 
     @property
     def saved_usd(self) -> float:
         return self.list_usd - self.fee_usd_month
+
+
+def _plan_differs(models: Sequence[ModelEndpoint]) -> str:
+    """How one subscription's models disagree on fee or tier, in words; empty when not."""
+    out = []
+    if len({m.plan_usd_month for m in models}) > 1:
+        fees = ", ".join(f"{m.name} ${m.plan_usd_month or 0:.2f}" for m in models)
+        out.append(f"fees differ: {fees}; the first is shown")
+    if len({m.plan_tier for m in models}) > 1:
+        tier = next((m.plan_tier for m in models if m.plan_tier), None)
+        tiers = ", ".join(f"{m.name} {m.plan_tier or 'none'}" for m in models)
+        used = f"credits use {tier}" if tier else "no credits shown"
+        out.append(f"tiers differ: {tiers}; {used}")
+    return "; ".join(out)
 
 
 @dataclass(frozen=True)
@@ -355,9 +382,10 @@ class SpendSummary:
         if self.live_blocked:
             line += " (live cap reached: tier 3 waits for `fman approve-spend`)"
         for p in self.plans:
+            differs = f" ({p.differs})" if p.differs else ""
             line += (
-                f"; {p.model} plan ${p.fee_usd_month:.2f}/month, not capped: {p.calls} calls"
-                f" this month, ${p.list_usd:.2f} at list price"
+                f"; {p.model} plan ${p.fee_usd_month:.2f}/month{differs}, not capped:"
+                f" {p.calls} calls this month, ${p.list_usd:.2f} at list price"
             )
         for c in self.credits:
             line += (
@@ -470,7 +498,6 @@ class Spend:
         self.store = store
         self.caps = config.spend_caps if isinstance(config, Config) else config
         models = config.models if isinstance(config, Config) else ()
-        self.plan_fees = {m.name: m.plan_usd_month for m in models if m.plan_usd_month is not None}
         self.quota = PlanQuota(store, models)
         self._clock = clock or store.now
         self.tz: tzinfo | None = ZoneInfo(tz) if isinstance(tz, str) else tz
@@ -1592,6 +1619,26 @@ class Spend:
 
     # ------------------------------------------------------------------ summaries
 
+    def _plan_uses(self, month: tuple[datetime, datetime]) -> tuple[PlanUse, ...]:
+        """One ``PlanUse`` per subscription (``plan_quota``'s accounts, in file order):
+        one fee, its models' calls and list price summed."""
+        if not self.quota.accounts:
+            return ()
+        use = self.store.plan_use(since=month[0], until=month[1])
+        out = []
+        for models in self.quota.accounts.values():
+            got = [use.get(m.name, (0, 0.0)) for m in models]
+            out.append(
+                PlanUse(
+                    tuple(m.name for m in models),
+                    float(models[0].plan_usd_month or 0.0),
+                    sum(calls for calls, _ in got),
+                    sum(usd for _, usd in got),
+                    _plan_differs(models),
+                )
+            )
+        return tuple(out)
+
     def summary(self) -> SpendSummary:
         with self._lock:
             now = self.now()
@@ -1601,10 +1648,7 @@ class Spend:
             exp_month = self._total("experiments", month)
             r_live = self._reserved("live", now)
             r_exp = self._reserved("experiments", now)
-        use = self.store.plan_use(since=month[0], until=month[1]) if self.plan_fees else {}
-        plans = tuple(
-            PlanUse(name, fee, *use.get(name, (0, 0.0))) for name, fee in self.plan_fees.items()
-        )
+        plans = self._plan_uses(month)
         credits = self.quota.usage(now) if self.quota.accounts else ()
         caps = self.caps
         rem_month = max(0.0, caps.monthly_usd - live_month - r_live)

@@ -15,8 +15,8 @@ works from what the worker itself sees:
   ``poll_cursors`` table (repo ``""``, name ``plan_pause:<account>``) so a restart keeps
   it.
 
-One account is one API key (``api_key_ref``, else the base URL): every model on it
-shares the plan's quota, so credits are summed and a pause covers them all.
+One account is one API key (``api_key_ref``, else the base URL; ``config.plan_account``):
+every model on it shares the plan's quota, so credits are summed and a pause covers them all.
 """
 
 from __future__ import annotations
@@ -26,6 +26,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
+from foreman_inator.config import plan_account
 from foreman_inator.proxy.pricing import PLAN_LIMITS
 from foreman_inator.proxy.zai_quota import FALLBACK_RETRY, QuotaHit, plausible_reset
 
@@ -40,9 +41,8 @@ WEEK = timedelta(days=7)
 _CURSOR_REPO = ""  # poll_cursors rows not tied to a repo
 
 
-def account_of(ep: ModelEndpoint) -> str:
-    """The plan account a model's calls count against."""
-    return ep.api_key_ref or ep.base_url
+#: The plan account a model's calls count against: the one "same subscription" rule.
+account_of = plan_account
 
 
 @dataclass(frozen=True)

@@ -414,7 +414,7 @@ def test_the_plan_section_lists_cloud_models_by_subscription(plan_client: TestCl
     text = plan_client.get("/settings").text
     assert "<h2>Subscription plans</h2>" in text
     assert "<h3>glm-small, glm</h3>" in text
-    assert "glm-small, glm share one subscription (same base_url and api_key_ref)" in text
+    assert "glm-small, glm share one subscription (same api_key_ref)" in text
     assert "glm-small (glm-4.7): $18.00/month, tier lite" in text
     assert "<h3>claude-opus, claude-fable</h3>" in text
     assert "no plan (pay per token" in text
@@ -492,6 +492,23 @@ def test_drifted_plans_on_one_subscription_are_shown_and_made_equal(
     r = post(plan_client, "/settings/plan", plan_form(plan_client, "glm-small"))
     assert r.status_code == 200, r.text
     assert _plans(cfg_path)["glm"] == _plans(cfg_path)["glm-small"] == (18.0, "lite")
+
+
+def test_the_same_key_on_another_url_is_on_the_same_subscription(
+    cfg_path: Path, client: TestClient
+) -> None:
+    base = _plan_config()
+    claude_url = replace(
+        base.model("glm"), name="glm-claude", base_url="https://api.z.ai/api/anthropic"
+    )
+    config_mod.save(replace(base, models=(*base.models, claude_url)), cfg_path)
+    text = client.get("/settings").text
+    assert "<h3>glm-small, glm, glm-claude</h3>" in text
+    assert "glm-small, glm, glm-claude share one subscription (same api_key_ref)" in text
+    assert 'name="model" value="glm-claude"' not in text  # no form of its own
+    r = post(client, "/settings/plan", {**plan_form(client, "glm-small"), "plan_tier": "pro"})
+    assert r.status_code == 200, r.text
+    assert _plans(cfg_path)["glm-claude"] == _plans(cfg_path)["glm"] == (18.0, "pro")
 
 
 @pytest.mark.parametrize(

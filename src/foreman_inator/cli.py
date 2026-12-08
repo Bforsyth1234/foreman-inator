@@ -86,7 +86,7 @@ def config_plan(
     """Show, set or clear a cloud model's flat-fee plan (plan_usd_month, plan_tier).
 
     With no option it prints the plan. A change applies to every model on the same
-    subscription (same base_url and api_key_ref) and needs a worker restart."""
+    subscription (same api_key_ref, whatever the base_url) and needs a worker restart."""
     from foreman_inator.setup import config_plan_command
 
     raise typer.Exit(
