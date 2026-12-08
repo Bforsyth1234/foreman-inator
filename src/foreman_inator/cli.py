@@ -720,6 +720,25 @@ def rules_show_command(
     raise typer.Exit(code)
 
 
+@rules_app.command("check")
+def rules_check_command(
+    ticket: Annotated[int, typer.Argument(help="Ticket id.")],
+    attempt: Annotated[
+        int | None,
+        typer.Option("--attempt", help="Check this attempt (default: the latest).", show_default=False),
+    ] = None,
+) -> None:
+    """Check a recorded attempt's first model call for the repo's rules: they must be there
+    once, from our prompt, and not again from OpenCode (#64). Exit 1 otherwise."""
+    from foreman_inator import paths, rules_show
+
+    recordings = paths.recordings_dir()
+    code = rules_show.run_check(
+        ticket, recordings_dir=recordings, echo=typer.echo, attempt=attempt
+    )
+    raise typer.Exit(code)
+
+
 @app.command("sweep")
 def sweep_command(
     repo: Annotated[str, typer.Argument(help="owner/name")],
