@@ -66,7 +66,7 @@ log = logging.getLogger(__name__)
 
 WRITER_PROMPT_NAME = "writer-v1"
 
-# Character budgets. Worst case all together is about 40k characters (~10k tokens),
+# Character budgets. Worst case all together is about 45k characters (~11k tokens),
 # which leaves room in a 32k-token local model for the files the agent reads.
 TITLE_BUDGET = 300
 ISSUE_BODY_BUDGET = 12_000
@@ -74,7 +74,7 @@ CONVENTIONS_BUDGET = 6_000  # shared by every rules source (tickets/conventions.
 FAILURE_OUTPUT_BUDGET = 4_000  # the tail is kept: the end of a test run says what failed
 NOTE_BUDGET = 2_000  # per note
 NOTES_TOTAL_BUDGET = 6_000  # all notes; the newest are kept
-CLARIFICATION_BUDGET = 5_100  # the Q&A text (#44; ``clarify.QA_BUDGET`` plus room)
+CLARIFICATION_BUDGET = 10_100  # the Q&A text (#44; ``clarify.QA_BUDGET`` plus room)
 LINE_COMMENTS_BUDGET = 6_000  # a review's line comments (#42), the first ones kept
 ISSUE_COMMENT_BUDGET = 2_000  # per issue comment (#25 / todo #48)
 ISSUE_COMMENTS_BUDGET = 6_000  # all issue comments; the newest are kept

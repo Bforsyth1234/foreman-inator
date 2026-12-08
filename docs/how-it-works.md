@@ -28,7 +28,7 @@ Terms:
 ```mermaid
 flowchart TD
     L["agent label<br/>by an allowed user"] --> Q{"Clear enough to work on?<br/>small local model"}
-    Q -- "no: up to 3 questions,<br/>needs-info label" --> N["Waits for your answer<br/>or for needs-info removed"]
+    Q -- "no: asks questions,<br/>needs-info label" --> N["Waits for your answer<br/>or for needs-info removed"]
     N --> R
     Q -- "yes" --> R["Route<br/>tier:N label, rules,<br/>or nearest neighbors"]
     R --> A["Write<br/>OpenCode in a sandboxed worktree"]
@@ -57,7 +57,8 @@ Step by step:
    the bot's own actions never count.
 2. **Clarify.** Before routing, a small local model (the first local model of
    the lowest tier) reads the issue. If it cannot be worked on as written, the
-   bot posts up to three questions, adds `needs-info`, and parks the ticket
+   bot posts its questions (the fewest that let a developer start), adds `needs-info`,
+   and parks the ticket
    until an allowed user answers in a comment or removes the label. It asks at
    most once per ticket. Any failure of this check means "go ahead as
    written". Turn it off with `clarify = false`.

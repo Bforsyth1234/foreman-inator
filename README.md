@@ -53,7 +53,7 @@ review, is [docs/setup.md](docs/setup.md).
 ## What happens when you label an issue
 
 1. You add the `agent` label. If the issue is too vague to work on, the worker
-   first asks up to three questions on it and waits for your answer.
+   first asks clarifying questions on it and waits for your answer.
 2. The worker picks the cheapest model likely to solve it, usually a local
    one, and writes the change in its own git worktree, inside a sandbox.
 3. It runs the repo's tests. If they fail, it retries once, then moves up to a
