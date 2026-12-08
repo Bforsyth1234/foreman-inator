@@ -325,6 +325,7 @@ class Worker(
         swept = self.locks.sweep()
         if swept:
             log.info("swept %d stale file lock(s)", swept)
+        self.narrow_testing_locks()  # PRs in review hold only the files they change
         self._finalized.clear()
         self._sweep.update(self.repos)
         self._ensure_variants()

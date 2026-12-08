@@ -555,6 +555,42 @@ def test_ticket_waits_on_another_tickets_file_lock(tmp_path: Path) -> None:
         e.close()
 
 
+def test_a_pr_in_review_frees_files_it_only_predicted(tmp_path: Path) -> None:
+    """Both issues name `todo.md`; the first one's change does not touch it. Once its PR
+    is open (waiting for review) the second starts instead of waiting for the merge."""
+    e = Env(tmp_path, parallel=2)
+    try:
+        a = e.label("First", "Change `feature.py`. Tracks `todo.md` #88.")
+        b = e.label("Second", "Tracks `todo.md` #89.")
+        e.once(passing(model_call=False))
+        ta = e.ticket(a)
+        assert ta.column == "testing" and "todo.md" not in {k for k in ta.owned_files}
+        assert "todo.md" not in {lk.path for lk in e.store.list_locks(ticket_id=ta.id)}
+        e.once(passing(model_call=False))
+        assert len(e.attempts(b)) == 1  # started while the first PR is still in review
+        assert e.ticket(a).column == "testing"
+    finally:
+        e.close()
+
+
+def test_startup_narrows_a_pr_already_in_review(tmp_path: Path) -> None:
+    """A ticket that reached review before narrowing existed (or before a crash) still
+    holds its predicted files; the next worker start narrows it from its worktree."""
+    e = Env(tmp_path, parallel=2)
+    try:
+        a = e.label("First", "Change `feature.py`. Tracks `todo.md` #88.")
+        e.once(passing(model_call=False))
+        ta = e.ticket(a)
+        assert ta.column == "testing"
+        e.store.acquire_locks(ta.id, REPO, ["todo.md"])  # as an old worker left it
+        e.store.update_ticket(ta.id, owned_files=(*ta.owned_files, "todo.md"))
+        e.worker.recover()
+        assert "todo.md" not in {lk.path for lk in e.store.list_locks(ticket_id=ta.id)}
+        assert "feature.py" in {lk.path for lk in e.store.list_locks(ticket_id=ta.id)}
+    finally:
+        e.close()
+
+
 def test_lock_conflict_after_an_attempt_pauses_its_publish(tmp_path: Path) -> None:
     """Two issues that name no files both edit ``feature.py``: the second is paused
     before it publishes; when the first merges, it starts again from the new base."""
