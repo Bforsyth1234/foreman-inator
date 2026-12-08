@@ -46,8 +46,10 @@ from foreman_inator.metrics.web import (
     MetricsServer,
     create_app,
     line_chart,
+    nice_max,
     serve,
 )
+from foreman_inator.pr.publisher import format_cost
 from foreman_inator.pr.summary import (
     format_duration,
     post_summary,
@@ -619,14 +621,129 @@ def test_page_reads_while_worker_writes(fx: Fixture, client: TestClient) -> None
     assert after["denominator"] == before["denominator"] + 1  # fresh store per request
 
 
+def _dots(svg: str) -> list[tuple[str, str, str]]:
+    """Every dot of a chart: (cx, cy, title)."""
+    return re.findall(
+        r'<circle class="dot" cx="([\d.]+)" cy="([\d.]+)" r="[\d.]+"><title>([^<]*)</title>',
+        svg,
+    )
+
+
+def _lines(svg: str) -> list[tuple[str, str]]:
+    """Every line of a chart: (class, points)."""
+    return re.findall(r'<polyline class="([^"]*)" points="([^"]*)"/>', svg)
+
+
+def _y_labels(svg: str) -> list[str]:
+    """A chart's y axis labels, bottom to top (the bucket labels come after the dots)."""
+    return re.findall(r'<text class="axis"[^>]*>([^<]*)</text>', svg.split("<circle", 1)[0])
+
+
 def test_line_chart_gaps_and_escaping() -> None:
     svg = line_chart(
         [("<a>", 1.0), ("b", None), ("c", 2.0), ("d", 3.0)], label="L&<", fmt=lambda v: f"{v}"
     )
-    assert svg.count("<polyline") == 1  # c–d; the gap splits a from c
-    assert svg.count("<circle") == 3
+    (ax, ay, _), (cx, cy, _), (dx, dy, _) = _dots(svg)
+    assert _lines(svg) == [
+        ("line gap", f"{ax},{ay} {cx},{cy}"),  # dashed, across the empty bucket b
+        ("line", f"{cx},{cy} {dx},{dy}"),  # solid, c–d
+    ]
+    assert len(_dots(svg)) == 3
     assert "&lt;a&gt;" in svg and "L&amp;&lt;" in svg
     assert "no accepted tickets" in line_chart([("a", None)], label="x", fmt=str)
+
+
+def test_line_chart_joins_the_points_around_an_empty_bucket() -> None:
+    """#126: an empty bucket no longer cuts the line into loose runs: the points on
+    either side are joined, by one segment however many buckets are empty in a row."""
+    svg = line_chart([("a", 1.0), ("b", None), ("c", None), ("d", 4.0)], label="L", fmt=str)
+    (ax, ay, _), (dx, dy, _) = _dots(svg)
+    assert _lines(svg) == [("line gap", f"{ax},{ay} {dx},{dy}")]
+    svg = line_chart([("a", 1.0), ("b", None), ("c", 2.0), ("d", None)], label="L", fmt=str)
+    (ax, ay, _), (cx, cy, _) = _dots(svg)
+    assert _lines(svg) == [("line gap", f"{ax},{ay} {cx},{cy}")]
+
+
+def test_line_chart_single_point_is_a_dot() -> None:
+    """#126: a lone point (a one-point series, or one with no neighbour to draw to)
+    is still a dot."""
+    svg = line_chart([("2026-11-02", 0.5)], label="L", fmt=format_cost)
+    assert [t for _, _, t in _dots(svg)] == ["2026-11-02: $0.50"]
+    assert _lines(svg) == []
+    svg = line_chart([("a", 1.0), ("b", None), ("c", 2.0)], label="L", fmt=str)
+    assert len(_dots(svg)) == 2
+    assert [cls for cls, _ in _lines(svg)] == ["line gap"]  # no run long enough for a solid line
+
+
+def test_line_chart_dots_say_their_value_and_the_tickets_behind_them() -> None:
+    """#126: each dot's <title> carries its value and the accepted tickets behind it."""
+    svg = line_chart(
+        [("a", 0.5), ("b", None), ("c", 1.0)], label="L", fmt=format_cost, counts=[3, 0, 1]
+    )
+    assert [t for _, _, t in _dots(svg)] == ["a: $0.50 (3 accepted)", "c: $1.00 (1 accepted)"]
+    assert [t for _, _, t in _dots(line_chart([("a", 0.5)], label="L", fmt=str))] == ["a: 0.5"]
+
+
+@pytest.mark.parametrize(
+    "value,top",
+    [
+        (0.0, 1.0),
+        (0.03, 0.05),
+        (0.1575, 0.2),
+        (0.88, 1.0),
+        (1.2, 2.0),
+        (1.77, 2.0),
+        (2.0, 5.0),
+        (7.3, 10.0),
+        (12.0, 20.0),
+        (420.0, 500.0),
+    ],
+)
+def test_nice_max_is_round_and_above_the_value(value: float, top: float) -> None:
+    assert nice_max(value) == top
+    assert top >= value
+
+
+def test_line_chart_axis_ends_on_a_round_number_above_the_data() -> None:
+    """#126: the cost chart's y axis ends on a round 1/2/5 × 10^n above its largest
+    point, so its labels read $0.00 / $1.00 / $2.00 rather than $0.00 / $0.88 / $1.77.
+    The share chart keeps 0 to 100%."""
+    svg = line_chart([("a", 0.4), ("b", 1.77)], label="L", fmt=format_cost)
+    assert _y_labels(svg) == ["$0.00", "$1.00", "$2.00"]
+    assert _y_labels(line_chart([("a", 0.88)], label="L", fmt=format_cost)) == [
+        "$0.00",
+        "$0.50",
+        "$1.00",
+    ]
+    assert _y_labels(line_chart([("a", 0.0)], label="L", fmt=format_cost)) == [
+        "$0.00",
+        "$0.50",
+        "$1.00",
+    ]
+    share = line_chart(
+        [("a", 0.2), ("b", 1.0)], label="L", fmt=lambda v: f"{v * 100:.0f}%", y_max=1.0
+    )
+    assert _y_labels(share) == ["0%", "50%", "100%"]
+
+
+def test_page_trend_charts_are_readable(client: TestClient) -> None:
+    """#126 on the page: each dot names the accepted tickets behind it, the cost axis
+    ends on $2.00 above the $1.20 of the week of 11-09, the share axis stays at 100%,
+    and by day (the 11-05 bucket holds only dropped T8) the gaps are drawn dashed."""
+    body = client.get("/").text
+    for title in (
+        "<title>2026-11-02: $0.16 (4 accepted)</title>",
+        "<title>2026-11-09: $1.20 (3 accepted)</title>",
+        "<title>2026-11-02: 100% (4 accepted)</title>",
+        "<title>2026-11-09: 33% (3 accepted)</title>",
+    ):
+        assert title in body
+    cost, share = re.findall(r"<svg.*?</svg>", body)
+    assert _y_labels(cost) == ["$0.00", "$1.00", "$2.00"]
+    assert _y_labels(share) == ["0%", "50%", "100%"]
+    assert "svg .line.gap { stroke-dasharray" in body
+    cost, _ = re.findall(r"<svg.*?</svg>", client.get("/", params={"bucket": "day"}).text)
+    assert [cls for cls, _ in _lines(cost)] == ["line gap"] * 3 + ["line"] * 2
 
 
 # --- serving on loopback only ---------------------------------------------------------
