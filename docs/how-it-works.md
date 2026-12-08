@@ -76,7 +76,10 @@ Step by step:
    the worker's proxy. The worker commits what it wrote.
 5. **Verify.** The worker runs the repo's check command (detected, or saved
    with `fman repo set-verify`) under the sandbox. A ticket with no command is
-   flagged once on the issue.
+   flagged once on the issue. A writer that did not finish fails without it,
+   unless it was stopped by the writer timeout or the per-attempt budget and
+   left a change: that change is checked the same way, and if it passes it goes
+   on, its PR saying the change may be incomplete.
 6. **Draft PR.** The change is force-pushed to the ticket's PR branch
    (`fman/issue-<n>/a1`; one PR per ticket) and a draft PR is opened or
    updated. Its description says "Closes #n" and gives the model, tier, cost,
