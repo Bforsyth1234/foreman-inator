@@ -288,6 +288,7 @@ class AttemptSteps:
                 worktree=str(wt.path),
                 branch=wt.branch,
                 base_commit=wt.base_sha,
+                kind=endpoint.kind,
             )
         ticket = self.store.get_ticket(ticket.id)
         log.info(

@@ -13,6 +13,7 @@
    "end_reason": null,
    "ended_at": "2026-01-05T09:23:00+00:00",
    "id": 5,
+   "kind": "local",
    "model": "qwen3.8-27b",
    "outcome": "accepted",
    "review_mode": "normal",

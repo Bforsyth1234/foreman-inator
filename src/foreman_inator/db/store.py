@@ -70,6 +70,9 @@ PAIR_STATUSES: tuple[str, ...] = ("running", "decided", "dropped")
 LoserOutcome = Literal["merged_other", "rejected"]
 LOSER_OUTCOMES: tuple[str, ...] = ("merged_other", "rejected")
 CiStatus = Literal["passed", "failed", "base_red", "no_ci", "timed_out", "no_permission"]
+#: attempts.kind (#124, migration 018): whether the attempt's model is local or cloud.
+ModelKind = Literal["local", "cloud"]
+MODEL_KINDS: tuple[str, ...] = ("local", "cloud")
 
 COLUMNS: tuple[str, ...] = ("todo", "in_progress", "testing", "done", "dropped")
 OPEN_COLUMNS: tuple[str, ...] = ("todo", "in_progress", "testing")
@@ -205,6 +208,10 @@ class Attempt:
     # migration 008 (#51): the repo profile the attempt ran under (None: before 008).
     writer_mode: WriterMode | None = None
     review_mode: ReviewMode | None = None
+    # migration 018 (#124): the model's kind when the attempt was created. The row keeps it
+    # because the model may leave the config later. 'cloud' when nothing says (before 018
+    # and a caller that gives none): an attempt is never counted as local on a guess.
+    kind: ModelKind = "cloud"
 
 
 @dataclass(frozen=True, slots=True)
@@ -1117,10 +1124,13 @@ class Store:
         base_commit: str | None = None,
         writer_mode: WriterMode | None = None,
         review_mode: ReviewMode | None = None,
+        kind: ModelKind = "cloud",
     ) -> Attempt:
         """A new attempt row. ``writer_mode`` / ``review_mode`` (#51) default to the
         ticket's repo profile at this moment (``normal`` when the repo has none), so every
-        attempt records the modes it ran under."""
+        attempt records the modes it ran under. ``kind`` (#124) is the model's kind from
+        its config entry (``ModelEndpoint.kind``), stored now because ``[[models]]`` may
+        later drop the model; ``cloud`` when the caller gives none."""
         values: dict[str, Any] = {
             "ticket_id": ticket_id,
             "model": model,
@@ -1144,6 +1154,8 @@ class Store:
                     review_mode = review_mode or (row and row["review_mode"]) or "normal"
                 values["writer_mode"] = writer_mode
                 values["review_mode"] = review_mode
+            if self._has_column("attempts", "kind"):  # a store migrated past 018
+                values["kind"] = kind
             attempt_id = self._insert("attempts", values)
         return self.get_attempt(attempt_id)
 
