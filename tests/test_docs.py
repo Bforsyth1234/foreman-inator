@@ -2,8 +2,9 @@
 
 README.md, docs/setup.md and docs/how-it-works.md are checked the way the #32 build
 checked them by hand: every relative link and anchor resolves, every ``fman`` command
-they show is registered, and the README's tier table and install block match the default
-model ladder in ``config.py``.
+they show is registered, the README's opening embeds ``docs/demo.gif``, and the
+README's tier table and install block match the default model ladder in
+``config.py``.
 """
 
 from __future__ import annotations
@@ -109,9 +110,15 @@ def test_readme_installs_the_default_local_models() -> None:
 
 
 def test_readme_opens_with_pitch_status_and_no_promised_support() -> None:
-    opening = "\n".join(DOCS[0].read_text(encoding="utf-8").splitlines()[:20]).lower()
+    readme = DOCS[0].read_text(encoding="utf-8")
+    opening, _, first_section = readme.partition("\n## ")
+    opening = opening.lower()
     assert "label a github issue" in opening
     assert "no promised support" in opening
+    assert re.search(r"!\[[^\]]*\]\(docs/demo\.gif\)", opening)
+    demo = REPO / "docs" / "demo.gif"
+    assert demo.is_file() and demo.read_bytes()[:4] == b"GIF8"
+    assert first_section.startswith("Install and first run")
 
 
 def test_setup_guide_sends_a_stranger_to_the_install_that_works() -> None:
