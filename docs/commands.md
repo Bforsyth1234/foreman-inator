@@ -98,6 +98,12 @@ or cancel mid-attempt) shows `SPEND: approval #N: $left of $limit left (carried
 to the next attempt)` under its line: the worker's startup recovery carries an
 approval with room left to the ticket's next attempt instead of asking again.
 
+A `todo` ticket whose issue declares `Depends on #N` (or `Blocked by #N`) shows
+`WAITING: on issue #N (not merged yet)` until #N is merged or closed as completed,
+with `no agent label: it may be done by hand` when #N has no ticket. A dependency
+that can never be met shows as `FLAGGED: dependency: ...` (see
+[how-it-works.md](how-it-works.md#dependencies-between-issues)).
+
 | Option | Meaning |
 | --- | --- |
 | `--closed <n>` | How many done and dropped tickets to list. Default 5. |

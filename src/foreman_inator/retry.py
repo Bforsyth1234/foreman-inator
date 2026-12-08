@@ -121,6 +121,8 @@ RETRYABLE_FLAGS: frozenset[str] = frozenset(
 _INSTEAD = {
     FLAG_NO_VERIFY: "set the verify command with `fman repo set-verify <repo> <command>`",
     "split_proposed": "add a `tier:N` label to run it as one ticket, or open the sub-issues",
+    "dependency": "fix the `Depends on` line in the issue; the flag clears on its own once "
+    "the dependency problem is gone",
 }
 
 TierChoice = int | Literal["same", "up"] | None
