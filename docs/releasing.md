@@ -14,10 +14,10 @@ message. See [The fde-kit problem](#the-fde-kit-problem).
 uv tool install git+https://github.com/Bforsyth1234/foreman-inator
 ```
 
-This works once the package is on `main` (on 2026-11-23 `main` has no `pyproject.toml`
-yet, so until the wave branches merge, add `@<branch-or-tag>`, for example `@v0.1.0`).
-uv reads `[tool.uv.sources]` when it builds from a git checkout, so it fetches fde-kit
-from GitHub as well.
+`main` has held the package since the wave branches merged (`pyproject.toml` is there;
+checked 2026-11-27). To install another branch or a tag, add `@<branch-or-tag>`, for
+example `@v0.1.0`. uv reads `[tool.uv.sources]` when it builds from a git checkout, so it
+fetches fde-kit from GitHub as well.
 
 pipx works too when it uses its uv backend, which recent pipx (1.19) picks when uv is
 installed. With pipx's pip backend, fde-kit has to be installed first:
@@ -138,14 +138,17 @@ or stored anywhere.
 ## Release checklist
 
 1. Make sure `main` is green in CI and the fde-kit decision above is done (or accept a
-   GitHub-only release).
+   GitHub-only release). Re-run the name check above and note the date (the table records
+   2026-11-23): a free name is not reserved.
 2. Bump the version: `uv version --bump patch` (or `minor`, or an exact version such as
    `uv version 0.2.0rc1`). This edits `pyproject.toml` and `uv.lock`. Commit.
 3. Changelog: the GitHub release notes are generated from merged PRs, and the release
    page is the changelog (`Changelog` URL in `pyproject.toml`). Edit the release text
    afterwards if something needs saying.
-4. Optional dry run on TestPyPI: Actions, Release, "Run workflow" on the release commit.
-   It builds, tests and publishes to TestPyPI only (no GitHub release). Then:
+4. Dry run on TestPyPI. Do it for the first release: no `v*` tag existed on 2026-11-27,
+   so the workflow has not yet run on GitHub for a tag. Later it is optional. Actions,
+   Release, "Run workflow" on the release commit. It builds, tests and publishes to
+   TestPyPI only (no GitHub release). Then:
    `uv tool install --index-url https://test.pypi.org/simple/ --extra-index-url https://pypi.org/simple/ foreman-inator`.
    TestPyPI never accepts the same version twice; use a pre-release (`0.2.0rc1`) for
    repeat tries.
