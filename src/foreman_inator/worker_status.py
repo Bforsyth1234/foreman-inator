@@ -17,7 +17,9 @@ approval shows what it still allows (#82, ``Spend.approval_note``).
 Wave 23 (#34 ``ab:pair``, GH #16): each side of a pair is its own ticket line, tagged
 ``pair #k A · <model>`` / ``pair #k B · <model>`` (``pair_tag``); once both sides' PRs
 are ready for you, both lines say ``WAITING: on your pick: merge #x or #y``
-(``pair_pick_wait``). Unpaired lines are unchanged.
+(``pair_pick_wait``). Unpaired lines are unchanged. A ``todo`` ticket whose issue says
+``Depends on #N`` shows ``WAITING: on issue #N (not merged yet)`` until it is merged
+(``tickets.depends``).
 """
 
 from __future__ import annotations
@@ -36,6 +38,7 @@ from foreman_inator.resources.ollama import STATUS_TIMEOUT_SECONDS, Unreachable,
 from foreman_inator.routing import profile as prof
 from foreman_inator.runner import sandbox
 from foreman_inator.spend import FLAG_SPEND_CAP, Spend
+from foreman_inator.tickets import depends
 from foreman_inator.tickets.lifecycle import clarify_cursor
 from foreman_inator.worker_policy import FLAG_NO_VERIFY
 from foreman_inator.worker_queue import open_pr_wait_text
@@ -220,9 +223,14 @@ def _waits(
     t: Ticket, attempts: Sequence[Attempt], store: Store | None, open_pr_cap: int | None = None
 ) -> list[str]:
     """#44's needs-info wait, #41's CI wait and (with ``open_pr_cap``, the config's
-    ``max_open_prs_per_repo``) #77's open-PR cap wait, from the store alone."""
+    ``max_open_prs_per_repo``) #77's open-PR cap wait, from the store alone. A ``todo``
+    ticket held on its dependencies (``tickets.depends``) shows one wait per dependency."""
     if store is None or t.flag_reason:
         return []
+    if t.column == "todo" and t.depends_on:
+        held = depends.check(store, t).waits
+        if held:
+            return list(held)
     if t.column == "todo" and store.get_cursor(t.repo, clarify_cursor(t.id)) == "asked":
         return ["needs-info: answer the question on the issue, or remove the label"]
     last = attempts[-1] if attempts else None

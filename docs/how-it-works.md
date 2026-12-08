@@ -197,6 +197,42 @@ default `max_parallel_per_repo = 1`, one ticket per repo runs at a time, so
 locks matter only when you raise it. An issue that names no files holds
 nothing until its first diff.
 
+## Dependencies between issues
+
+An issue can say that it needs another issue of the same repo merged first:
+`Depends on #124` or `Blocked by #124`, any case, anywhere in the body, with or
+without markdown emphasis (`**Depends on #124**`) or a colon, and with several
+numbers (`Depends on #124, #125` or `#124 and #125`). A reference to another
+repo (`owner/repo#5`) is ignored and never waited on; one naming the issue's own
+repo counts. Plain mentions (`Part 2 of 4 of #122`, `see #50`, `Refs #12`),
+`not blocked by #N`, and text inside code (backticks or fenced blocks) are not
+dependencies. The list is read when the ticket is created and again whenever
+the issue is edited, and stored on the ticket (`tickets.depends_on`), so it
+survives a restart.
+
+While any dependency is not satisfied, the ticket stays in `todo`: it is not
+routed, no attempt runs, it takes no file locks, and the wait counts against
+nothing. `fman status` shows `WAITING: on issue #124 (not merged yet)`. A
+dependency is satisfied when its ticket is done (its PR merged), or, with no
+such ticket, when the issue was closed as completed. An open dependency with no
+ticket is not an error: the ticket waits, and the status line adds that #N has
+no `agent` label, so it may be done by hand. Once every dependency is satisfied
+the ticket starts as usual; its first attempt's worktree is cut from the base
+branch's current tip, so it sees the merged code.
+
+The poller reads a dependency issue's state at most once (`get_issue`, only when
+it has no done or open ticket), caches it in the store, and refreshes it from
+the issue listing it already makes every poll, so a waiting ticket costs no
+GitHub request per poll.
+
+A dependency that can never be met is flagged on the waiting issue, with one
+comment saying why, instead of waiting forever: `dependency: #124 was closed as
+not planned` (or as duplicate), `#124's ticket was dropped without a merge`,
+`#124 does not exist`, `#124 is a pull request` (name the issue instead), or a
+cycle (`dependency cycle #2 → #1 → #2`, flagged on the cycle's highest-numbered
+issue; the others wait on it). Fix the `Depends on` line, reopen the
+dependency, or label it again: the flag clears on its own on the next poll.
+
 ## Chat sessions
 
 `fman chat <owner/name>` (a terminal REPL) and the `/chat` page of `fman

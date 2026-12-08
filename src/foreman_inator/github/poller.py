@@ -48,8 +48,11 @@ and for request-changes on the head ``+1`` ``get_issue`` on the PR (kickback lab
 ``+1`` ``list_issue_events`` on the PR if a kickback label is present, and (#42) ``+1``
 ``list_review_comments`` for the review's line comments. Plus one ``bot_login``
 per ``Poller``. An idle repo with one ticket in testing costs 3 requests per poll; with
-none open, 1. First poll of a repo (no cursor): the listing is ``label=agent,
-state=open`` and every open ticket not in it gets one ``get_issue``.
+none open, 1. Dependencies (``tickets.depends``): ``+1`` ``get_issue`` once per issue a
+``todo`` ticket depends on that has no done or open ticket and no cached state yet; after
+that its state is refreshed from the listing above for free (``DependencyState``).
+First poll of a repo (no cursor): the listing is ``label=agent, state=open`` and every
+open ticket not in it gets one ``get_issue``.
 
 GitHub CI (#41, opt-in: ``Poller(..., ci=True)``)
 ------------------------------------------------
@@ -152,7 +155,7 @@ from typing import Any
 
 from foreman_inator.config import Config
 from foreman_inator.db.store import OPEN_COLUMNS, Attempt, Pair, Store, Ticket
-from foreman_inator.github.app_auth import GitHubError
+from foreman_inator.github.app_auth import GitHubError, GitHubNotFound
 from foreman_inator.github.client import (
     GitHubAPI,
     Issue,
@@ -160,7 +163,7 @@ from foreman_inator.github.client import (
     MissingPermission,
     PullRequest,
 )
-from foreman_inator.tickets import clarify
+from foreman_inator.tickets import clarify, depends
 from foreman_inator.tickets.lifecycle import (
     KICKBACK_TAGS,
     AgentLabelRemoved,
@@ -235,6 +238,14 @@ class PairReapplied(GitHubEvent):
     pair_id: int
     labeled_by: str
     label_event_id: int
+
+
+@dataclass(frozen=True)
+class DependencyState(GitHubEvent):
+    """Issue ``issue_number`` is a dependency of a ``todo`` ticket and its GitHub state
+    changed (or was read for the first time). Its only effect is its cursor write
+    (``dep:<n>``, ``depends.issue_state``), which ``tickets.depends.check`` reads. Not a
+    lifecycle event: the worker acks it without ``lifecycle.apply``."""
 
 
 @dataclass
@@ -379,6 +390,7 @@ class Poller:
                 self._maybe_request(api, repo, changed[number], out)
         for number in sorted(open_tickets):
             self._issue_events(api, repo, open_tickets[number], changed.get(number), out)
+        self._dependency_events(api, repo, changed, out)
         if newest is None:
             return None
         window = {
@@ -387,6 +399,38 @@ class Poller:
             if i.updated_at >= newest - self.overlap
         }
         return json.dumps({"since": newest.isoformat(), "seen": window}, sort_keys=True)
+
+    def _dependency_events(
+        self, api: Any, repo: str, changed: dict[int, Issue], out: list[GitHubEvent]
+    ) -> None:
+        """Keep the cached GitHub state (``dep:<n>``) of every issue a ``todo`` ticket
+        depends on current: from this poll's listing when the issue changed (free), else
+        one ``get_issue`` the first time it is needed (no cache yet, no done or open
+        ticket for it). A cached issue that shows up in the listing later is refreshed
+        from it, so the cache never needs another read."""
+        todo = self.store.list_tickets(column="todo", repo=repo)
+        wanted = depends.referenced(todo)
+        rows = self.store.query(
+            "SELECT name FROM poll_cursors WHERE repo = ? AND name LIKE 'dep:%'", (repo,)
+        )
+        cached = {int(r["name"][4:]) for r in rows if r["name"][4:].isdigit()}
+        for n in sorted(wanted | cached):
+            old = self.store.get_cursor(repo, depends.dep_cursor(n))
+            if n in changed:
+                value = depends.issue_state(changed[n], self.agent_label)
+            elif n in wanted and old is None and depends.needs_github(self.store, repo, n):
+                try:
+                    value = depends.issue_state(api.get_issue(repo, n), self.agent_label)
+                except GitHubNotFound:
+                    value = depends.MISSING
+                except GitHubError as exc:
+                    if exc.status != 410:  # 410: the issue was deleted
+                        raise
+                    value = depends.MISSING
+            else:
+                continue
+            if value != old:
+                out.append(DependencyState(repo, n, cursors=((depends.dep_cursor(n), value),)))
 
     def _maybe_request(self, api: Any, repo: str, issue: Issue, out: list[GitHubEvent]) -> None:
         if issue.state != "open" or not _has(issue.labels, self.agent_label):

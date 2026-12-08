@@ -195,7 +195,7 @@ def test_migration_keeps_existing_open_tickets(tmp_path: Path) -> None:
     with Store(db, migrations=folder, clock=lambda: NOW) as old:
         t = _ticket(old)
     with Store(db, clock=lambda: NOW) as new:
-        assert new.schema_version() == 16
+        assert new.schema_version() >= 16  # 016 and every later migration
         assert new.get_ticket(t.id).pair_side is None
         with pytest.raises(sqlite3.IntegrityError):
             _ticket(new)

@@ -169,6 +169,8 @@ class Ticket:
     flagged_at: datetime | None
     # migration 016 (#34): 'a'/'b' on a paired ticket; None on an unpaired one (= side a).
     pair_side: PairSide | None = None
+    # migration 017: same-repo issue numbers that must be merged before the ticket starts.
+    depends_on: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -472,7 +474,7 @@ _BOOL_FIELDS = frozenset(
         "plan",
     }
 )
-_JSON_TUPLE_FIELDS = frozenset({"owned_files"})
+_JSON_TUPLE_FIELDS = frozenset({"owned_files", "depends_on"})
 
 
 def _ts(value: datetime) -> str:
@@ -756,6 +758,7 @@ class Store:
             "route_reason",
             "trace_id",
             "routed_tier",
+            "depends_on",
         }
     )
 

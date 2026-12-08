@@ -64,6 +64,9 @@ review, is [docs/setup.md](docs/setup.md).
 5. You approve and merge it, or request changes to send it back with your
    comment. The outcome is recorded per model, so the routing improves over time.
 
+An issue whose body says `Depends on #N` (or `Blocked by #N`) waits until #N is
+merged before work on it starts.
+
 Add `ab:pair` as well for a head-to-head: two models write the issue, you get
 two PRs, merge the one you prefer, and the worker closes the other and records
 the win.

@@ -600,7 +600,9 @@ def proposal_comment(ticket_id: int, proposal: Proposal) -> str:
             "",
             "Nothing has been created. To use the split, create the issues you want "
             "yourself and add the `agent` label to each: each one then runs as its own "
-            "ticket. Labels the bot applies never start work.",
+            "ticket. Labels the bot applies never start work. A sub-issue can say "
+            "`Depends on #N` (another sub-issue's number) and the worker waits until #N is "
+            "merged before starting it.",
             "",
             "To have this issue done as one change instead, remove the `agent` label and "
             "add it again (or add a `tier:N` label first to choose the tier). I propose a "

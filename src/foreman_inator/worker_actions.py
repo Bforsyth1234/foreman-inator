@@ -45,7 +45,7 @@ from foreman_inator.db.store import Attempt, Pair, Review, Ticket
 from foreman_inator.experiments import pair as pair_mod
 from foreman_inator.experiments import split
 from foreman_inator.github.app_auth import GitHubNotFound
-from foreman_inator.locks import DORMANT_FLAGS, flag_kind, predict_files
+from foreman_inator.locks import DORMANT_FLAGS, clean_paths, flag_kind, predict_files
 from foreman_inator.pr.publisher import pr_head_branch
 from foreman_inator.pr.summary import post_summary
 from foreman_inator.retry import FLAG_RETRY_ROUND, RETRYABLE_FLAGS
@@ -53,6 +53,7 @@ from foreman_inator.routing import Override
 from foreman_inator.routing import escalation as esc
 from foreman_inator.tickets import lifecycle
 from foreman_inator.tickets.decompose import FLAG_SPLIT_PROPOSED
+from foreman_inator.tickets.depends import FLAG_DEPENDENCY, ticket_dependencies
 from foreman_inator.tickets.lifecycle import AIReviewed, ChecksPassed, HandedToUser
 from foreman_inator.worker_policy import (
     FLAG_CHECKS_FAILED,
@@ -136,7 +137,13 @@ class ActionHandlers:
             base_branch=base,
         )  # fmt: skip
         owned = predict_files(ev.title, ev.body)
-        ctx.ticket = self.store.update_ticket(t.id, owned_files=list(owned)) if owned else t
+        deps = ticket_dependencies(ev.repo, ev.issue_number, ev.body)
+        values: dict[str, Any] = {"owned_files": list(owned)} if owned else {}
+        if deps:
+            values["depends_on"] = deps
+        ctx.ticket = self.store.update_ticket(t.id, **values) if values else t
+        if deps:
+            log.info("ticket %d: depends on %s", t.id, ", ".join(f"#{n}" for n in deps))
         log.info(
             "ticket %d (%s#%d): created in todo (labeled by %s)",
             t.id,
@@ -179,9 +186,17 @@ class ActionHandlers:
     def _a_update_request(self, ctx: Ctx) -> None:
         assert ctx.ticket is not None
         ev = ctx.event
-        ctx.ticket = self.store.update_ticket(ctx.ticket.id, title=ev.title, request=ev.body)
+        deps = ticket_dependencies(ctx.ticket.repo, ctx.ticket.issue_number, ev.body)
+        ctx.ticket = self.store.update_ticket(
+            ctx.ticket.id, title=ev.title, request=ev.body, depends_on=deps
+        )
         files = predict_files(ev.title, ev.body)
-        if files:
+        if files and ctx.ticket.column == "todo" and ctx.ticket.depends_on:
+            # Held on its dependencies: widen what it wants, lock nothing yet, so a
+            # waiting ticket never blocks others (it locks when it starts).
+            wanted = clean_paths([*ctx.ticket.owned_files, *files])
+            ctx.ticket = self.store.update_ticket(ctx.ticket.id, owned_files=wanted)
+        elif files:
             r = self.locks.acquire(ctx.ticket, files)  # wanted only grows (#19)
             ctx.ticket = self.store.get_ticket(ctx.ticket.id)
             if not r.ok and not r.closed:
@@ -461,6 +476,8 @@ class ActionHandlers:
                 routed_tier=a.routed_tier if routed else None, route_reason=reason,
                 pair_side="b",
             )  # fmt: skip
+            if a.depends_on:  # side B waits on the same issues
+                self.store.update_ticket(b.id, depends_on=list(a.depends_on))
             args = {**pair_mod.create_args(opp), "experiment_id": exp_id}
             pair = self.store.create_pair(ticket_a=a.id, ticket_b=b.id, **args)
             if start_tier is not None:  # #51: the same profile-shifted start as side A
@@ -765,6 +782,15 @@ def flag_comment(ticket: Ticket, reason: str, *, pr_number: int | None = None) -
             "Tell it the command on the worker's Mac, for example:\n\n"
             f'    fman repo set-verify {ticket.repo} "make test"\n\n'
             "Work starts on the next poll after that."
+        )
+    if kind == FLAG_DEPENDENCY:
+        return (
+            f"{marker}\nforeman-inator has not started this issue: it declares a dependency "
+            f"(`Depends on #N` / `Blocked by #N`) that can never be met as written.\n\n"
+            f"Why: {_safe_text(' '.join(detail.split()))[:600]}\n\n"
+            "Fix the `Depends on` line in this issue (or the issue it names). The worker "
+            "checks again on every poll and starts this issue on its own once the problem "
+            "is gone; to drop it instead, remove the `agent` label."
         )
     text = _FLAG_TEXT.get(kind, "foreman-inator stopped working on this issue.")
     if kind == FLAG_REVIEW_SKIPPED and "profile" in detail:  # #51: review = off

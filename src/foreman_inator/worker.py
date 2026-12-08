@@ -149,7 +149,7 @@ from foreman_inator.config import RELAY_MIN_POLL_GAP, Config, key_ref
 from foreman_inator.db.store import OPEN_COLUMNS, Store, Ticket
 from foreman_inator.github import relay as relay_mod
 from foreman_inator.github.client import GitHubAPI
-from foreman_inator.github.poller import PairReapplied, Poller
+from foreman_inator.github.poller import DependencyState, PairReapplied, Poller
 from foreman_inator.locks import Locks
 from foreman_inator.pr.publisher import Publisher
 from foreman_inator.resources.ollama import OllamaWatch
@@ -498,6 +498,8 @@ class Worker(
         # The previous event's transaction committed: its GitHub writes may now run.
         self._local.ready.extend(self._local.pending)
         self._local.pending = []
+        if isinstance(event, DependencyState):
+            return  # its cursor write (the ack) is the whole effect (tickets.depends)
         tid = getattr(event, "ticket_id", None)
         ticket = self.store.get_ticket(tid) if tid is not None else None
         column = ticket.column if ticket else None

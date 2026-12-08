@@ -91,7 +91,13 @@ ITEM_COLUMNS: dict[str, list[str]] = {
 
 # Beyond SPEC and the item: every addition is listed here so a change is deliberate.
 EXTRA_COLUMNS: dict[str, list[str]] = {
-    "tickets": ["routed_tier", "flag_reason", "flagged_at", "pair_side"],  # 016: pair_side
+    "tickets": [
+        "routed_tier",
+        "flag_reason",
+        "flagged_at",
+        "pair_side",  # 016
+        "depends_on",  # 017
+    ],
     "attempts": [
         "started_at",
         "ended_at",

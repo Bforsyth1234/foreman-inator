@@ -12,6 +12,7 @@ Per ticket (``job_for``), first match wins:
 State                                              Job         Lock gate (#19)
 =================================================  ==========  =========================
 latest review not finalized in this process        finalize    no
+``todo`` with an unmet dependency (``depends``)    (none)      — (holds no locks)
 flagged (handed over, spend pause, no verify...)   (none)      —
 ``todo`` waiting on ``needs-info`` (#44)           (none)      —
 ``todo``, no ``routed_tier`` or clarify not done   route       no
@@ -33,6 +34,14 @@ starts as soon as the holder releases. Per repo at most ``config.max_parallel_pe
 jobs run at once (one per ticket); mirror operations stay serialised per repo
 (``SerialMirror``), whatever the cap.
 
+Dependencies (``tickets.depends``): a ``todo`` ticket whose issue says ``Depends on #N``
+waits, before routing, until each dependency is merged (``dependency_gate``). Like the
+lock gate it is logged once per change, not every poll, takes no locks and counts
+nothing; ``fman status`` shows ``WAITING: on issue #N (not merged yet)``. A dependency
+that can never be met (closed as not planned, dropped, missing, a cycle) is flagged
+``dependency: ...`` with one issue comment; the flag clears itself once the problem is
+gone (an edited issue, a reopened dependency).
+
 Open-PR cap (#77): a ticket with no PR yet publishes (opens its draft PR) only while
 its repo has fewer than ``config.max_open_prs_per_repo`` open ``fman/`` PRs (0 = no
 cap). Open PRs are counted from the store: open tickets with a ``pr_number`` (the poller
@@ -47,13 +56,15 @@ from __future__ import annotations
 
 import logging
 import threading
+import zlib
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from foreman_inator.db.store import Store, Ticket
-from foreman_inator.locks import holders_text
+from foreman_inator.locks import flag_kind, holders_text
 from foreman_inator.routing import escalation
 from foreman_inator.runner.worktree import RepoMirror, parse_attempt_dir
+from foreman_inator.tickets import depends
 
 log = logging.getLogger("foreman_inator.worker")
 
@@ -190,6 +201,8 @@ class QueueSteps:
         # ticket -> lock holders (logging): ticket ids, chat session ids negated
         self._waiting: dict[int, tuple[int, ...]] = {}
         self._pr_capped: set[int] = set()  # tickets waiting at the open-PR cap (logging)
+        # ticket -> the dependency waits last logged (logging)
+        self._dep_waiting: dict[int, tuple[str, ...]] = {}
         # #77: repo -> lock held across the open-PR gate and the PR's creation, so two
         # publishes at cap - 1 (max_parallel_per_repo > 1) cannot both open one.
         self._pr_open_locks: dict[str, threading.Lock] = {}
@@ -226,6 +239,11 @@ class QueueSteps:
         reviews = self.store.list_reviews(ticket_id=t.id, shadow=False)
         if reviews and reviews[-1].id not in self._finalized:
             return "finalize"
+        if t.column == "todo":
+            held = self.dependency_gate(t)
+            if held is None:
+                return None
+            t = held
         if t.flag_reason:
             return None
         if t.column == "todo":
@@ -255,6 +273,48 @@ class QueueSteps:
         if isinstance(step, escalation.HandToUser) or self._lock_gate(t):
             return "attempt"
         return None
+
+    def dependency_gate(self, t: Ticket) -> Ticket | None:
+        """May ``t`` (in ``todo``) go on, as far as its declared dependencies go? None
+        holds it. Flags a dependency that can never be met, and clears that flag once the
+        problem is gone (``tickets.depends``). A ticket with another flag is left to the
+        flag check."""
+        kind = flag_kind(t.flag_reason)
+        if not t.depends_on and kind != depends.FLAG_DEPENDENCY:
+            return t
+        if t.flag_reason and kind != depends.FLAG_DEPENDENCY:
+            return t
+        chk = depends.check(self.store, t)
+        if chk.problem is not None:
+            self._dep_waiting.pop(t.id, None)
+            if t.flag_reason != chk.problem:
+                self.flag_dependency(t, chk.problem)
+            return None
+        if kind == depends.FLAG_DEPENDENCY:
+            t = self.store.clear_flag(t.id)
+            log.info("ticket %d: the dependency problem is gone; flag cleared", t.id)
+        if chk.waits:
+            if self._dep_waiting.get(t.id) != chk.waits:
+                self._dep_waiting[t.id] = chk.waits
+                log.info("ticket %d: waiting %s", t.id, "; ".join(chk.waits))
+            return None
+        if self._dep_waiting.pop(t.id, None) is not None:
+            log.info("ticket %d: dependencies merged; starting", t.id)
+        return t
+
+    def flag_dependency(self, t: Ticket, reason: str) -> None:
+        """Hand ``t`` to the user for a dependency that can never be met: one issue
+        comment per distinct reason, then the flag (stored last, as ``hand_over`` does)."""
+        from foreman_inator.worker_actions import flag_comment
+
+        key = f"dependency-{zlib.crc32(reason.encode())}"
+        try:
+            self.post_once(t, key, flag_comment(t, reason), name="issue_flagged")  # type: ignore[attr-defined]
+        except Exception as exc:  # the flag still stops the ticket; the log says why
+            log.warning("ticket %d: dependency comment not posted (%s)", t.id, exc)
+        self.store.flag_ticket(t.id, reason)
+        self.status_update(t, "handed_over", reason=reason)  # type: ignore[attr-defined]
+        log.info("ticket %d: flagged (%s)", t.id, reason)
 
     def open_pr_gate(self, t: Ticket) -> bool:
         """May ``t`` open its PR now (#77)? False while its repo is at the open-PR cap."""
