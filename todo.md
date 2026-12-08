@@ -251,6 +251,7 @@ Deviations:
 ### Unscheduled (SPEC milestone 5)
 
 #33 — Webhook relay for instant reactions [~] live · done 2026-11-25, wave 17, see DONE.md
+Results (2026-12-08, GH #15): `tests/test_relay_e2e.py` joins the chain without a network: a signed GitHub delivery goes through a relay that speaks smee.io's wire format, `RelayClient`, `Worker.nudge` and `serve_forever` on real threads, and the worker polls at once and logs the line the live check reads (`relay nudge for <repo>: polling now`); a repeated delivery id is dropped, and unsigned, wrong-key and foreign-repo deliveries never poll. Non-vacuous: with `Worker.nudge` no longer setting `_wake`, both tests fail. The item stays `[~] live`: the live check needs a relay the user hosts.
 #34 — Traffic split and head-to-head (`ab:pair`) writer experiments [~] live · split done 2026-11-25, wave 16; `ab:pair` done 2026-11-26, waves 22–23 (wave 24 folded in), see DONE.md · GH #16
 #35 — Seeded-bug reviewer test cases [x] · done 2026-11-25, wave 16, see DONE.md
 #36 — Fork from failure: restart a recorded attempt at its failure step with a new prompt or model [x] · done 2026-11-25, wave 17, see DONE.md
