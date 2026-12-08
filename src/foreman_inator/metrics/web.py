@@ -30,6 +30,7 @@ import contextvars
 import html
 import ipaddress
 import logging
+import math
 import socket
 import sqlite3
 import threading
@@ -330,20 +331,37 @@ def resources_routes(
 # --- SVG charts -----------------------------------------------------------------------
 
 
+def nice_max(value: float) -> float:
+    """The smallest 1/2/5 × 10^n above ``value``, for a y axis that ends on a round
+    number (``1.77 → 2``, ``0.88 → 1``, ``0.03 → 0.05``); ``1`` for zero or less."""
+    if value <= 0:
+        return 1.0
+    exp = math.floor(math.log10(value))
+    for mantissa in (1, 2, 5):
+        top = mantissa * 10.0**exp
+        if top > value:
+            return top
+    return 10.0 ** (exp + 1)
+
+
 def line_chart(
     points: Sequence[tuple[str, float | None]],
     *,
     label: str,
     fmt: Callable[[float], str],
     y_max: float | None = None,
+    counts: Sequence[int] | None = None,
 ) -> str:
-    """An inline SVG line chart; None values leave a gap. Escapes every label."""
+    """An inline SVG line chart; None values leave a gap, whose ends a dashed segment
+    joins. Without ``y_max`` the axis ends on a round number above the data
+    (``nice_max``). ``counts`` (the accepted tickets behind each point) go into each
+    dot's ``<title>``. Escapes every label."""
     if not any(v is not None for _, v in points):
         return f'<p class="empty">{e(label)}: no accepted tickets in this range.</p>'
     w, h, left, right, top, bottom = 640, 220, 64, 16, 16, 40
     pw, ph = w - left - right, h - top - bottom
-    top_v = y_max if y_max is not None else max(v for _, v in points if v is not None)
-    top_v = top_v or 1.0
+    data_max = max(v for _, v in points if v is not None)
+    top_v = y_max if y_max is not None else nice_max(data_max)
     n = len(points)
 
     def x(i: int) -> float:
@@ -369,17 +387,22 @@ def line_chart(
     runs: list[list[str]] = [[]]
     for i, (_, v) in enumerate(points):
         if v is None:
-            runs.append([])
+            if runs[-1]:
+                runs.append([])
         else:
             runs[-1].append(f"{x(i):.1f},{y(v):.1f}")
+    runs = [run for run in runs if run]
+    for before, after in zip(runs, runs[1:], strict=False):
+        parts.append(f'<polyline class="line gap" points="{before[-1]} {after[0]}"/>')
     for run in runs:
         if len(run) > 1:
             parts.append(f'<polyline class="line" points="{" ".join(run)}"/>')
     for i, (k, v) in enumerate(points):
         if v is not None:
+            behind = f" ({counts[i]} accepted)" if counts is not None else ""
             parts.append(
                 f'<circle class="dot" cx="{x(i):.1f}" cy="{y(v):.1f}" r="3.5">'
-                f"<title>{e(k)}: {e(fmt(v))}</title></circle>"
+                f"<title>{e(k)}: {e(fmt(v))}{behind}</title></circle>"
             )
     shown = sorted({0, n - 1, (n - 1) // 2}) if n > 2 else list(range(n))
     for i in shown:
@@ -514,6 +537,7 @@ svg.chart { width: 100%; height: auto; }
 svg .grid { stroke: var(--line); stroke-width: 1; }
 svg .axis { fill: var(--faint); font-size: 11px; }
 svg .line { fill: none; stroke: var(--accent); stroke-width: 2.25; stroke-linejoin: round; }
+svg .line.gap { stroke-dasharray: 5 4; stroke-width: 1.75; }
 svg .dot { fill: var(--accent); }
 .error { color: var(--danger); }
 details > summary { cursor: pointer; color: var(--accent); font-size: 0.88rem; }
@@ -743,6 +767,7 @@ def render_report(
 ) -> str:
     cost_points = [(p.bucket, p.cost_per_accepted) for p in rep.trend]
     local_points = [(p.bucket, p.local_share) for p in rep.trend]
+    counts = [p.accepted for p in rep.trend]
     ls = rep.local_share
     headline = (
         f'<p class="headline">Solved locally: {fmt_rate(ls)} · Cost per accepted ticket: '
@@ -770,13 +795,14 @@ def render_report(
         + _pairs(rep)
         + f"<h2>Trends (by {e(rep.bucket)} the ticket was accepted)</h2>"
         + '<div class="charts"><div><h3>Cost per accepted ticket</h3>'
-        + line_chart(cost_points, label="Cost per accepted ticket", fmt=format_cost)
+        + line_chart(cost_points, label="Cost per accepted ticket", fmt=format_cost, counts=counts)
         + "</div><div><h3>Share of tickets solved locally</h3>"
         + line_chart(
             local_points,
             label="Share of tickets solved locally",
             fmt=lambda v: f"{v * 100:.0f}%",
             y_max=1.0,
+            counts=counts,
         )
         + "</div></div><h2>Latest closed tickets</h2>"
         + _recent(rep)
