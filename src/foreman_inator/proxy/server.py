@@ -33,12 +33,13 @@ before forwarding.
 Anthropic Messages route (#52, prompt caching): ``POST <prefix>/v1/messages`` is a
 passthrough, not a translation. The request body goes to ``<base_url>/messages``
 byte-for-byte (re-serialized only when ``model`` names the config entry rather than the
-upstream id), and the response bytes (SSE or JSON) come back unchanged. Upstream headers:
-``x-api-key`` (the Keychain key; never ``Authorization``), the client's
-``anthropic-version`` (default ``2023-06-01``) and ``anthropic-beta``; every other client
-header, its own ``x-api-key`` included, is dropped. The fail-closed checks, the spend
+upstream id, or when the wrap-up notice below is added after the conversation), and
+the response bytes (SSE or JSON) come back unchanged. Upstream headers: ``x-api-key``
+(the Keychain key; never ``Authorization``), the client's ``anthropic-version``
+(default ``2023-06-01``) and ``anthropic-beta``; every other client header, its own
+``x-api-key`` included, is dropped. The fail-closed checks, the spend
 preflight and actual, the local slot and the recording all run exactly as for
-``chat/completions``; the refused-parameter resend does not (the body is not touched).
+``chat/completions``; the refused-parameter resend does not (no parameter is dropped).
 Errors the proxy itself returns on this route are Anthropic-shaped
 (``{"type": "error", "error": {"type", "message", "code"}}``). Usage is read from
 ``message_start`` and the cumulative ``message_delta`` events (or the body's ``usage``):
@@ -76,6 +77,15 @@ model has multipliers, and a 429 quota error from z.ai calls the hook once more 
 ``phase="quota", quota=<zai_quota.QuotaHit>`` (cost 0) so the plan can be paused.
 The hook runs for local models too (cost 0) so it sees every call; it runs on the
 proxy's event loop thread, so keep it quick and thread-safe.
+
+Wrap-up notice: the ``estimate`` phase may return a `budget_notice.BudgetUse` instead of
+True (an allowed writer call under a per-attempt budget: how much of it the attempt has
+used). From ``NOTICE_AT`` (70%) of it, the proxy adds a short notice after the last
+message of the request it forwards (``chat/completions`` and ``messages``; shapes in
+`budget_notice`), never to the system prompt or an earlier message, and leaves a request
+of any other shape untouched. The client's response is unchanged; the span's
+``input.value`` and the recorder's ``request`` keep the client's body; the span gets
+``llm.budget_notice = True``. The notice's tokens are billed and counted like any others.
 
 Usage: with ``store=``, each finished call in an attempt context (``/a/``, ``/x/``, or
 ``/c/`` with ``attempt_id`` and no ``review_id``) runs ``store.add_attempt_usage``. Pass
@@ -183,6 +193,7 @@ from foreman_inator import tracing
 from foreman_inator.config import Config, ConfigError, ModelEndpoint
 
 from . import pricing, zai_quota
+from .budget_notice import BudgetUse, with_notice
 
 log = logging.getLogger(__name__)
 
@@ -432,7 +443,7 @@ class SpendHook(Protocol):
         *,
         phase: Phase,
         **extra: Any,
-    ) -> bool | None: ...
+    ) -> bool | BudgetUse | None: ...
 
 
 def no_spend_hook(
@@ -1276,11 +1287,18 @@ class ModelProxy:
             key = self._check_endpoint(ep)
             stream = bool(body.get("stream")) and rest != "embeddings"
             estimate = self._estimate(ep, raw, body, rest)
-            self._preflight(ep, estimate, ctx)
+            use = self._preflight(ep, estimate, ctx)
         except _Refused as r:
             return error_response(r.status, r.code, r.message, r.type, anthropic=anthropic)
 
         call = _Call(self, ctx, ep, rest, body, t0_ns)
+        if use is not None and use.near:
+            # Near its attempt budget: the wrap-up notice goes after the conversation in
+            # what is forwarded only; `call.body` (span, recording) keeps the client's.
+            noticed = with_notice(body, rest, use.text())
+            if noticed is not None:
+                body, call.budget_notice = noticed, True
+                raw = json.dumps(body, separators=(",", ":")).encode()
         # #34: only writer runs (/a/<id>, /x/<id>, a replay's writer context) and chat
         # sessions queue for the local slot. Router, clarify, review and other one-shot
         # calls carry their own short deadline, which would run out behind a long writer
@@ -1519,7 +1537,9 @@ class ModelProxy:
             tokens_out = DEFAULT_MAX_OUT
         return pricing.cost_usd(ep, tokens_in, tokens_out)
 
-    def _preflight(self, ep: ModelEndpoint, estimate: float, ctx: CallContext) -> None:
+    def _preflight(self, ep: ModelEndpoint, estimate: float, ctx: CallContext) -> BudgetUse | None:
+        """Ask the spend hook; raise `_Refused` when it refuses. Returns the attempt's
+        `BudgetUse` when the hook gave one (a writer call under a per-attempt budget)."""
         try:
             allowed = self.spend_hook(ep, estimate, ctx, phase="estimate")
         except Exception as exc:
@@ -1533,6 +1553,7 @@ class ModelProxy:
                 "before it was sent. Approve more spend with `fman approve-spend`.",
                 "insufficient_quota",
             )
+        return allowed if isinstance(allowed, BudgetUse) else None
 
     # ------------------------------------------------------------------ lifecycle
 
@@ -1622,6 +1643,7 @@ class _Call:
         self.queue_wait_s: float | None = None  # #34: time queued for a local slot
         self.release: Callable[[], None] | None = None  # gives the local slot back
         self.fallback_note: str | None = None  # decision 2: "local slot busy, used <model>"
+        self.budget_notice = False  # the wrap-up notice was added upstream (budget_notice)
 
     def release_slot(self) -> None:
         """Give the local slot back (once). Safe to call when none is held."""
@@ -1724,6 +1746,7 @@ class _Call:
                     ),
                     "llm.local_fallback": self.fallback_note,
                     "llm.fallback_from": ctx.fallback_from,
+                    "llm.budget_notice": self.budget_notice or None,
                 },
             )
 

@@ -17,6 +17,9 @@ unfinished writer, or one that left no change, fails as before.
 Ended at the budget: real OpenCode answers a refused call (HTTP 429) by retrying it, so
 the driver ends the writer as soon as the attempt's budget stops it (``budget_stop``)
 instead of waiting for the writer timeout; the attempt then goes on as above.
+
+Wrap-up: a writer call made at 70% of the attempt's budget or past it carries the
+proxy's notice after the conversation; the attempt otherwise runs as before.
 """
 
 from __future__ import annotations
@@ -35,6 +38,7 @@ from fakes.worker_env import REPO, Env
 from foreman_inator.config import Config, ModelEndpoint, SpendCaps
 from foreman_inator.db.store import Store
 from foreman_inator.pr.summary import summary_line
+from foreman_inator.proxy.budget_notice import NOTICE
 from foreman_inator.proxy.server import CallContext
 from foreman_inator.routing import escalation as esc
 from foreman_inator.spend import FLAG_ATTEMPT_BUDGET, Spend
@@ -578,3 +582,29 @@ def test_status_shows_the_dollar_budget_only_for_metered_models(store):
     assert "$0.63 of $1.50" in text(metered)
     # A flat-fee plan model skips the USD budget: its list-price cost stands alone.
     assert "$0.63)" in text(plan) and "of $1.50" not in text(plan)
+
+
+# --------------------------------------------------------------------------- wrap-up
+
+
+def test_a_writer_past_70_percent_of_its_budget_is_told_to_wrap_up(tmp_path):
+    """Four ~100,000-token calls under a 400,000 limit: the fourth is made at 75% and
+    carries the notice; nothing else changes (the attempt finishes, passes, is reviewed)."""
+    e = budget_env(tmp_path, attempt_max_input_tokens_local=400_000)
+    timed = e.driver.inner = TimedDriver(e.driver.inner)
+    try:
+        n = e.label()
+        e.once(Script([*(big_call() for _ in range(4)), *did_the_work(), say("Done.")]))
+        (a,) = e.attempts(n)
+        assert timed.results[a.id].status == "finished" and aborts(e) == []
+        assert a.tests_passed and a.end_reason is None and a.tokens_in == 400_000
+        assert e.ticket(n).pr_number is not None and e.review_calls == 1
+        writer = [r.json["messages"] for r in e.models.requests
+                  if r.json["messages"][0]["content"] == "x" * 300_000]  # fmt: skip
+        assert [len(m) for m in writer] == [1, 1, 1, 2]
+        assert writer[3][1] == {"role": "user", "content": NOTICE.format(
+            usage="300,000 of 400,000 input tokens, 75%")}  # fmt: skip
+        others = [r for r in e.models.requests if r.json["messages"] not in writer]
+        assert others and all("foreman-inator worker" not in str(r.json) for r in others)
+    finally:
+        e.close()
