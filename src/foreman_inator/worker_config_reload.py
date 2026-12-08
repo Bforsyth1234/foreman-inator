@@ -59,6 +59,10 @@ RESTART_FIELDS: tuple[str, ...] = (
     "relay_secret_ref",
 )
 
+#: Logged (and shown by ``fman config plan`` and the settings page) for each
+#: ``RESTART_FIELDS`` entry a change touched.
+HELD_TEXT = "config.toml: {} changed; restart the worker to apply it"
+
 Stamp = tuple[int, int]
 
 
@@ -183,7 +187,7 @@ class ConfigReloadSteps:
             return None
         lines = changes(old, applied)
         for name in held:
-            log.warning("config.toml: %s changed; restart the worker to apply it", name)
+            log.warning(HELD_TEXT.format(name))
         if not lines:
             return []
         self.config = applied
@@ -220,4 +224,4 @@ class ConfigReloadSteps:
             self.parallel = int(new.max_parallel_per_repo)
 
 
-__all__ = ["RESTART_FIELDS", "ConfigReloadSteps", "changes", "hold_restart_fields"]
+__all__ = ["HELD_TEXT", "RESTART_FIELDS", "ConfigReloadSteps", "changes", "hold_restart_fields"]

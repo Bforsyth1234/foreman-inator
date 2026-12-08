@@ -411,3 +411,220 @@ def test_plan_fee_is_cloud_only_and_a_number(foreman_home: Path) -> None:
     _write(foreman_home, _models_toml(extra='plan_usd_month = "18"\n'))
     with pytest.raises(ConfigError, match="number of USD"):
         config.load()
+
+
+# --------------------------------------------------------------------------- plan edits
+
+
+def _plan_config() -> Config:
+    """Two models on one z.ai subscription (same base_url and key), another cloud model
+    with the same key on a different URL, a local model, and non-default settings that a
+    plan edit must keep."""
+    inkling, glm, opus, fable = config.default_models()
+    small = ModelEndpoint(
+        "glm-small", 1, "cloud", "glm-4.7", glm.base_url, "glm", glm.api_key_ref,
+        plan_usd_month=18.0, plan_tier="lite",
+    )  # fmt: skip
+    glm = ModelEndpoint(
+        "glm", 2, "cloud", "glm-5.4", glm.base_url, "glm", glm.api_key_ref, vision=True,
+        plan_usd_month=18.0, plan_tier="lite",
+    )  # fmt: skip
+    other = ModelEndpoint(
+        "glm-other-url", 2, "cloud", "glm-5.4", "https://api.z.ai/api/anthropic", "glm",
+        glm.api_key_ref, wire="anthropic",
+    )  # fmt: skip
+    return Config(
+        app_id=4242,
+        installation_ids=(77,),
+        allowed_users=("octocat",),
+        repos=("acme/widgets",),
+        poll_interval_seconds=60,
+        sandbox_network={"acme/widgets": "allow"},
+        spend_caps=config.SpendCaps(daily_usd=3.0, monthly_usd=40.0),
+        models=(inkling, small, glm, other, opus, fable),
+    )
+
+
+def _plans(cfg: Config) -> dict[str, tuple[float | None, str | None]]:
+    return {m.name: (m.plan_usd_month, m.plan_tier) for m in cfg.models}
+
+
+def _without_plans(cfg: Config) -> Config:
+    from dataclasses import replace
+
+    return replace(
+        cfg, models=tuple(replace(m, plan_usd_month=None, plan_tier=None) for m in cfg.models)
+    )
+
+
+def test_plan_group_is_same_base_url_and_key_ref() -> None:
+    cfg = _plan_config()
+    assert [m.name for m in config.plan_group(cfg, "glm")] == ["glm-small", "glm"]
+    assert [m.name for m in config.plan_group(cfg, "glm-small")] == ["glm-small", "glm"]
+    assert [m.name for m in config.plan_group(cfg, "glm-other-url")] == ["glm-other-url"]
+    assert [m.name for m in config.plan_group(cfg, "inkling-2-mini")] == ["inkling-2-mini"]
+    # claude-opus and claude-fable share a URL and key too
+    assert [m.name for m in config.plan_group(cfg, "claude-opus")] == [
+        "claude-opus",
+        "claude-fable",
+    ]
+
+
+def test_set_plan_sets_changes_and_clears_the_whole_subscription() -> None:
+    cfg = _plan_config()
+    new, group = config.set_plan(cfg, "glm", 12.6, "lite")
+    assert [m.name for m in group] == ["glm-small", "glm"]
+    assert _plans(new)["glm-small"] == _plans(new)["glm"] == (12.6, "lite")
+    assert _plans(new)["glm-other-url"] == (None, None)
+    new, _ = config.set_plan(new, "glm-small", 30, "pro")
+    assert _plans(new)["glm"] == (30.0, "pro")
+    new, _ = config.set_plan(new, "glm", None, None)
+    assert _plans(new)["glm-small"] == _plans(new)["glm"] == (None, None)
+    assert new == _without_plans(cfg)
+
+
+@pytest.mark.parametrize(
+    ("fee", "tier", "match"),
+    [
+        (0, None, "model 'glm': plan_usd_month must be above 0 and at most 1000"),
+        (-1, None, "must be above 0"),
+        (1000.01, None, "at most 1000"),
+        (float("nan"), None, "must be above 0"),
+        (float("inf"), None, "must be above 0"),
+        ("12", None, "model 'glm': plan_usd_month: must be a number of USD"),
+        (True, None, "must be a number of USD"),
+        (12, "ultra", "model 'glm': plan_tier must be one of lite, pro, max"),
+        (None, "lite", "model 'glm': plan_tier needs plan_usd_month"),
+    ],
+)
+def test_set_plan_validation(fee: object, tier: object, match: str) -> None:
+    import re
+
+    with pytest.raises(ConfigError, match=re.escape(match)):
+        config.set_plan(_plan_config(), "glm", fee, tier)
+
+
+def test_plan_tiers_come_from_the_pricing_table() -> None:
+    from foreman_inator.proxy.pricing import PLAN_LIMITS
+
+    assert config.plan_tiers() == tuple(PLAN_LIMITS)
+
+
+def test_set_plan_refuses_an_unknown_or_local_model() -> None:
+    with pytest.raises(ConfigError) as info:
+        config.set_plan(_plan_config(), "nope", 12, None)
+    assert str(info.value) == (
+        "no model named 'nope'; the models are: inkling-2-mini, glm-small, glm,"
+        " glm-other-url, claude-opus, claude-fable"
+    )
+    with pytest.raises(ConfigError, match="only for a cloud model"):
+        config.set_plan(_plan_config(), "inkling-2-mini", 12, None)
+
+
+def test_a_zero_or_huge_fee_in_the_file_is_refused_on_load(foreman_home: Path) -> None:
+    for fee in ("0", "5000", "nan"):
+        _write(foreman_home, _models_toml(extra=f"plan_usd_month = {fee}\n"))
+        with pytest.raises(ConfigError, match="plan_usd_month must be above 0"):
+            config.load()
+
+
+def test_a_plan_round_trip_keeps_every_other_field_and_setting(foreman_home: Path) -> None:
+    from foreman_inator.setup import config_plan_command
+
+    base = _plan_config()
+    path = config.save(base)
+    lines: list[str] = []
+    assert config_plan_command("glm", usd_month=12.6, tier="pro", echo=lines.append) == 0
+    after = config.load(path)
+    assert _without_plans(after) == _without_plans(base)  # models, keys, every setting
+    assert [m.api_key_ref for m in after.models] == [m.api_key_ref for m in base.models]
+    assert _plans(after)["glm"] == _plans(after)["glm-small"] == (12.6, "pro")
+    assert 'api_key_ref = "keychain:foreman-inator/glm"' in path.read_text()
+    assert config_plan_command("glm", clear=True, echo=lines.append) == 0
+    assert config.load(path) == _without_plans(base)
+
+
+# --------------------------------------------------------------------------- fman config plan
+
+KICKSTART = "launchctl kickstart -k gui/$(id -u)/com.foreman-inator.worker"
+HELD = "config.toml: models changed; restart the worker to apply it"
+
+
+def _cli(*args: str) -> tuple[int, str]:
+    from typer.testing import CliRunner
+
+    from foreman_inator.cli import app
+
+    r = CliRunner().invoke(app, ["config", "plan", *args], env={"COLUMNS": "200"})
+    return r.exit_code, r.output
+
+
+def test_cli_plan_shows_sets_changes_and_clears(foreman_home: Path) -> None:
+    path = config.save(_plan_config())
+    code, out = _cli("glm")
+    assert code == 0
+    assert "glm-small: $18.00/month, tier lite\nglm: $18.00/month, tier lite\n" in out
+    assert "glm-small, glm share one subscription (same base_url and api_key_ref)" in out
+    assert HELD not in out
+
+    code, out = _cli("glm", "--usd-month", "12.6", "--tier", "lite")
+    assert code == 0, out
+    assert "glm-small: $18.00/month, tier lite -> $12.60/month, tier lite" in out
+    assert "glm: $18.00/month, tier lite -> $12.60/month, tier lite" in out
+    assert HELD in out and KICKSTART in out
+    assert _plans(config.load(path))["glm-small"] == (12.6, "lite")
+
+    code, out = _cli("glm-small", "--tier", "max")  # keeps the fee
+    assert code == 0, out
+    assert _plans(config.load(path))["glm"] == (12.6, "max")
+
+    code, out = _cli("glm", "--clear")
+    assert code == 0, out
+    assert "glm: $12.60/month, tier max -> no plan (pay per token" in out
+    assert HELD in out
+    assert _plans(config.load(path))["glm-small"] == (None, None)
+
+    code, out = _cli("glm-other-url")
+    assert code == 0 and "share one subscription" not in out
+    code, out = _cli("inkling-2-mini")
+    assert code == 0 and "local model, no plan" in out
+
+
+def test_cli_plan_unchanged_needs_no_restart(foreman_home: Path) -> None:
+    path = config.save(_plan_config())
+    before = path.read_bytes()
+    code, out = _cli("glm", "--usd-month", "18", "--tier", "lite")
+    assert code == 0
+    assert "glm: unchanged ($18.00/month, tier lite)" in out
+    assert HELD not in out and KICKSTART not in out
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    ("args", "message"),
+    [
+        (["glm", "--usd-month", "0"], "model 'glm': plan_usd_month must be above 0 and at most"),
+        (["glm", "--usd-month", "1001"], "at most 1000"),
+        (["glm", "--tier", "ultra"], "plan_tier must be one of lite, pro, max"),
+        (["glm-other-url", "--tier", "lite"], "plan_tier needs plan_usd_month"),
+        (["nope"], "no model named 'nope'; the models are: inkling-2-mini, glm-small"),
+        (["inkling-2-mini", "--usd-month", "5"], "only for a cloud model"),
+        (["glm", "--clear", "--tier", "pro"], "--clear takes no --usd-month or --tier"),
+    ],
+)
+def test_cli_plan_errors_change_nothing(foreman_home: Path, args: list[str], message: str) -> None:
+    path = config.save(_plan_config())
+    before = path.read_bytes()
+    code, out = _cli(*args)
+    assert code == 1
+    assert message in out
+    assert path.read_bytes() == before
+
+
+def test_cli_plan_never_prints_a_key(foreman_home: Path, fake_keyring: FakeKeyring) -> None:
+    fake_keyring.set_password(config.KEYCHAIN_SERVICE, "glm", "fake-secret-value-123")
+    config.save(_plan_config())
+    code, out = _cli("glm", "--usd-month", "12.6")
+    assert code == 0 and "-> $12.60/month" in out
+    assert "fake-secret-value-123" not in out
+    assert fake_keyring.gets == []  # the Keychain is never read

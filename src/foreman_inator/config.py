@@ -92,6 +92,7 @@ Unknown keys are an error, and so is anything that looks like a plain-text key.
 """
 
 import ipaddress
+import math
 import re
 import tomllib
 from collections.abc import Mapping
@@ -127,6 +128,8 @@ DEFAULT_ATTEMPT_MAX_INPUT_TOKENS_LOCAL = 4_000_000
 DEFAULT_CHAT_MONTHLY_USD = 20.0
 #: #56: days an unmerged ticket's recordings, traces and stale scratch are kept.
 DEFAULT_RETENTION_DAYS = 90.0
+#: A flat-fee plan's highest believable ``plan_usd_month``; above it is a typo.
+PLAN_USD_MONTH_MAX = 1000.0
 
 Kind = Literal["local", "cloud"]
 #: #52: the API shape a writer's OpenCode provider speaks to the proxy for this model.
@@ -771,15 +774,15 @@ def _validate_model(m: ModelEndpoint) -> None:
     if m.plan_usd_month is not None:
         if m.kind != "cloud":
             raise ConfigError(f"{where}: plan_usd_month is only for a cloud model")
-        if m.plan_usd_month < 0:
-            raise ConfigError(f"{where}: plan_usd_month must be >= 0")
+        if not (math.isfinite(m.plan_usd_month) and 0 < m.plan_usd_month <= PLAN_USD_MONTH_MAX):
+            raise ConfigError(
+                f"{where}: plan_usd_month must be above 0 and at most {PLAN_USD_MONTH_MAX:g}"
+            )
     if m.plan_tier is not None:
-        from foreman_inator.proxy.pricing import PLAN_LIMITS  # pricing imports config
-
         if m.plan_usd_month is None:
             raise ConfigError(f"{where}: plan_tier needs plan_usd_month")
-        if m.plan_tier not in PLAN_LIMITS:
-            raise ConfigError(f"{where}: plan_tier must be one of {', '.join(PLAN_LIMITS)}")
+        if m.plan_tier not in plan_tiers():
+            raise ConfigError(f"{where}: plan_tier must be one of {', '.join(plan_tiers())}")
     url = urlparse(m.base_url)
     if url.scheme not in ("http", "https") or not url.hostname:
         raise ConfigError(f"{where}: base_url must be an http(s) URL")
@@ -792,6 +795,53 @@ def _validate_model(m: ModelEndpoint) -> None:
             raise ConfigError(f"{where}: a cloud model needs api_key_ref. {_set_key_hint(m.name)}")
     if m.api_key_ref is not None:
         parse_key_ref(m.api_key_ref)
+
+
+def plan_tiers() -> tuple[str, ...]:
+    """The Coding Plan tiers ``plan_tier`` may name: ``proxy.pricing.PLAN_LIMITS``'s keys."""
+    from foreman_inator.proxy.pricing import PLAN_LIMITS  # pricing imports config
+
+    return tuple(PLAN_LIMITS)
+
+
+def same_plan(a: ModelEndpoint, b: ModelEndpoint) -> bool:
+    """One subscription: two cloud models with the same ``base_url`` and the same
+    ``api_key_ref`` (the key is what z.ai bills; the URL is the plan's endpoint)."""
+    return (
+        a.kind == b.kind == "cloud"
+        and a.api_key_ref is not None
+        and (a.base_url, a.api_key_ref) == (b.base_url, b.api_key_ref)
+    )
+
+
+def plan_group(cfg: Config, name: str) -> tuple[ModelEndpoint, ...]:
+    """Model ``name`` and every model on the same subscription (``same_plan``), in file
+    order. ``ConfigError`` listing the model names when there is no such model."""
+    named = next((m for m in cfg.models if m.name == name), None)
+    if named is None:
+        known = ", ".join(m.name for m in cfg.models)
+        raise ConfigError(f"no model named {name!r}; the models are: {known}")
+    return tuple(m for m in cfg.models if m is named or same_plan(m, named))
+
+
+def set_plan(
+    cfg: Config, name: str, usd_month: Any, tier: Any
+) -> tuple[Config, tuple[ModelEndpoint, ...]]:
+    """``cfg`` with ``plan_usd_month``/``plan_tier`` of model ``name`` and of every model
+    on its subscription (``plan_group``) set to ``usd_month``/``tier`` (None: pay per
+    token), validated as ``config.load`` validates them; and that group as it was.
+    Raises ``ConfigError``."""
+    group = plan_group(cfg, name)
+    where = f"model {name!r}"
+    fee = _plan_fee(usd_month, f"{where}: plan_usd_month")
+    tier = _typed(tier, (str, type(None)), f"{where}: plan_tier")
+    named = next(m for m in group if m.name == name)
+    _validate_model(replace(named, plan_usd_month=fee, plan_tier=tier))  # errors name it
+    names = {m.name for m in group}
+    models = tuple(
+        replace(m, plan_usd_month=fee, plan_tier=tier) if m.name in names else m for m in cfg.models
+    )
+    return replace(cfg, models=models), group
 
 
 def _is_loopback(host: str) -> bool:
@@ -1114,6 +1164,7 @@ __all__ = [
     "ConfigError",
     "ExperimentSettings",
     "ModelEndpoint",
+    "PLAN_USD_MONTH_MAX",
     "SpendCaps",
     "default_models",
     "qwen_27b_local",
@@ -1123,8 +1174,12 @@ __all__ = [
     "local_tier2_models",
     "load",
     "parse_key_ref",
+    "plan_group",
+    "plan_tiers",
     "resolve_key",
+    "same_plan",
     "save",
     "set_key",
+    "set_plan",
     "to_dict",
 ]

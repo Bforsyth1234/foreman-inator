@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import html
 import re
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -349,3 +350,220 @@ def test_nav_entry_and_routes_shape() -> None:
     assert ("/settings", ["GET", "HEAD"]) in paths_
     assert ("/settings", ["POST"]) in paths_
     assert ("/settings/repo", ["POST"]) in paths_
+    assert ("/settings/plan", ["POST"]) in paths_
+
+
+# =========================================================================== plans
+
+HELD = "config.toml: models changed; restart the worker to apply it"
+KICKSTART = "launchctl kickstart -k gui/$(id -u)/com.foreman-inator.worker"
+
+
+def _plan_config() -> Config:
+    """``glm-small`` and ``glm`` on one subscription (same base_url and key), a local
+    model, Claude, and non-default settings a plan save must keep."""
+    from foreman_inator.config import ModelEndpoint
+
+    inkling, glm, opus, fable = config_mod.default_models()
+    small = ModelEndpoint(
+        "glm-small", 1, "cloud", "glm-4.7", glm.base_url, "glm", glm.api_key_ref,
+        plan_usd_month=18.0, plan_tier="lite",
+    )  # fmt: skip
+    glm = replace(glm, plan_usd_month=18.0, plan_tier="lite", vision=True)
+    return Config(
+        allowed_users=("brooks",),
+        repos=("acme/widgets",),
+        poll_interval_seconds=60,
+        sandbox_network={"acme/widgets": "allow"},
+        models=(inkling, small, glm, opus, fable),
+    )
+
+
+@pytest.fixture
+def plan_client(cfg_path: Path, client: TestClient) -> TestClient:
+    config_mod.save(_plan_config(), cfg_path)
+    return client
+
+
+def plan_form(c: TestClient, model: str) -> dict[str, str]:
+    """The plan form whose hidden ``model`` is ``model``, as a browser would send it."""
+    text = c.get("/settings").text
+    for form in text.split('action="/settings/plan"')[1:]:
+        form = form.split("</form>", 1)[0]
+        if f'name="model" value="{model}"' not in form:
+            continue
+        out = {m.group(1): m.group(2) for m in re.finditer(r'name="([^"]+)" value="([^"]*)"', form)}
+        tier = re.search(r'<option value="([^"]*)" selected>', form)
+        out["plan_tier"] = tier.group(1) if tier else ""
+        out.pop("csrf_token", None)
+        return out
+    raise AssertionError(f"no plan form for {model}")
+
+
+def _plans(path: Path) -> dict[str, tuple[float | None, str | None]]:
+    return {m.name: (m.plan_usd_month, m.plan_tier) for m in config_mod.load(path).models}
+
+
+def _no_plans(cfg: Config) -> Config:
+    return replace(
+        cfg, models=tuple(replace(m, plan_usd_month=None, plan_tier=None) for m in cfg.models)
+    )
+
+
+def test_the_plan_section_lists_cloud_models_by_subscription(plan_client: TestClient) -> None:
+    text = plan_client.get("/settings").text
+    assert "<h2>Subscription plans</h2>" in text
+    assert "<h3>glm-small, glm</h3>" in text
+    assert "glm-small, glm share one subscription (same base_url and api_key_ref)" in text
+    assert "glm-small (glm-4.7): $18.00/month, tier lite" in text
+    assert "<h3>claude-opus, claude-fable</h3>" in text
+    assert "no plan (pay per token" in text
+    assert 'name="model" value="inkling-2-mini"' not in text  # local: no plan offered
+    f = plan_form(plan_client, "glm-small")
+    assert f["plan_usd_month"] == "18" and f["plan_tier"] == "lite"
+    assert f["config_hash"] == ui.file_hash(paths.config_path())
+    assert '<option value="max">max</option>' in text
+
+
+def test_a_plan_is_set_changed_and_cleared_on_the_whole_subscription(
+    plan_client: TestClient, cfg_path: Path
+) -> None:
+    f = plan_form(plan_client, "glm-small")
+    r = post(plan_client, "/settings/plan", {**f, "plan_usd_month": "12.6"})
+    assert r.status_code == 200, r.text
+    assert "glm: $18.00/month, tier lite -&gt; $12.60/month, tier lite" in r.text
+    assert "glm-small: $18.00/month, tier lite -&gt; $12.60/month, tier lite" in r.text
+    assert HELD in r.text and html.escape(KICKSTART) in r.text
+    assert _plans(cfg_path)["glm"] == _plans(cfg_path)["glm-small"] == (12.6, "lite")
+
+    f = plan_form(plan_client, "glm-small")
+    assert f["plan_usd_month"] == "12.6"
+    r = post(plan_client, "/settings/plan", {**f, "plan_tier": "pro"})
+    assert r.status_code == 200, r.text
+    assert _plans(cfg_path)["glm"] == (12.6, "pro")
+
+    f = plan_form(plan_client, "glm-small")
+    r = post(plan_client, "/settings/plan", {**f, "plan_usd_month": "", "plan_tier": ""})
+    assert r.status_code == 200, r.text
+    assert "glm: $12.60/month, tier pro -&gt; no plan" in r.text
+    assert _plans(cfg_path)["glm"] == _plans(cfg_path)["glm-small"] == (None, None)
+    assert config_mod.load(cfg_path) == _no_plans(_plan_config())  # all else kept
+
+    f = plan_form(plan_client, "claude-opus")  # a pay-per-token model gets a plan
+    r = post(plan_client, "/settings/plan", {**f, "plan_usd_month": "200"})
+    assert r.status_code == 200, r.text
+    assert _plans(cfg_path)["claude-fable"] == (200.0, None)
+
+
+def test_a_plan_save_keeps_every_other_model_field_and_setting(
+    plan_client: TestClient, cfg_path: Path
+) -> None:
+    before = config_mod.load(cfg_path)
+    f = plan_form(plan_client, "glm-small")
+    f.update(model="glm", plan_usd_month="12.6", plan_tier="max")  # either model's name
+    r = post(plan_client, "/settings/plan", f)
+    assert r.status_code == 200, r.text
+    after = config_mod.load(cfg_path)
+    assert _plans(cfg_path)["glm-small"] == _plans(cfg_path)["glm"] == (12.6, "max")
+    assert _no_plans(after) == _no_plans(before)
+    assert [m.api_key_ref for m in after.models] == [m.api_key_ref for m in before.models]
+    assert after.model("glm").vision is True
+
+
+def test_an_unchanged_plan_saves_nothing_and_needs_no_restart(
+    plan_client: TestClient, cfg_path: Path
+) -> None:
+    before = cfg_path.read_bytes()
+    r = post(plan_client, "/settings/plan", plan_form(plan_client, "glm-small"))
+    assert r.status_code == 200
+    assert "Nothing changed." in r.text
+    assert HELD not in r.text
+    assert cfg_path.read_bytes() == before
+
+
+def test_drifted_plans_on_one_subscription_are_shown_and_made_equal(
+    plan_client: TestClient, cfg_path: Path
+) -> None:
+    raw = ui.read_raw(cfg_path)
+    raw["models"][2]["plan_usd_month"] = 30.0  # glm differs from glm-small (hand edit)
+    cfg_path.write_text(tomli_w.dumps(raw))
+    text = plan_client.get("/settings").text
+    assert "Their plans differ now; saving sets this one plan on all of them." in text
+    r = post(plan_client, "/settings/plan", plan_form(plan_client, "glm-small"))
+    assert r.status_code == 200, r.text
+    assert _plans(cfg_path)["glm"] == _plans(cfg_path)["glm-small"] == (18.0, "lite")
+
+
+@pytest.mark.parametrize(
+    ("fee", "tier", "message"),
+    [
+        ("0", "lite", "model 'glm-small': plan_usd_month must be above 0 and at most 1000"),
+        ("-3", "lite", "plan_usd_month must be above 0"),
+        ("5000", "lite", "at most 1000"),
+        ("nan", "lite", "plan_usd_month: must be a number of USD"),
+        ("twelve", "lite", "plan_usd_month: must be a number of USD"),
+        ("12", "ultra", "plan_tier must be one of lite, pro, max"),
+        ("", "lite", "plan_tier needs plan_usd_month"),
+    ],
+)
+def test_an_invalid_plan_is_refused_and_the_file_is_unchanged(
+    plan_client: TestClient, cfg_path: Path, fee: str, tier: str, message: str
+) -> None:
+    before = cfg_path.read_bytes()
+    f = plan_form(plan_client, "glm-small")
+    r = post(plan_client, "/settings/plan", {**f, "plan_usd_month": fee, "plan_tier": tier})
+    assert r.status_code == 400
+    assert cfg_path.read_bytes() == before
+    assert html.escape(f"Not saved: {cfg_path}: ") in r.text
+    assert html.escape(message) in r.text
+    assert "config.toml was not changed" in r.text
+    assert f'name="plan_usd_month" value="{html.escape(fee)}"' in r.text  # shown back
+    assert HELD not in r.text
+
+
+def test_an_unknown_or_local_model_is_refused(plan_client: TestClient, cfg_path: Path) -> None:
+    before = cfg_path.read_bytes()
+    f = plan_form(plan_client, "glm-small")
+    r = post(plan_client, "/settings/plan", {**f, "model": "nope"})
+    assert r.status_code == 400
+    assert "no model named &#x27;nope&#x27;; the models are: inkling-2-mini, glm-small" in r.text
+    r = post(plan_client, "/settings/plan", {**f, "model": "inkling-2-mini"})
+    assert r.status_code == 400
+    assert "only for a cloud model" in r.text
+    assert cfg_path.read_bytes() == before
+
+
+def test_a_stale_plan_form_is_refused_and_a_hand_edit_is_kept(
+    plan_client: TestClient, cfg_path: Path
+) -> None:
+    f = plan_form(plan_client, "glm-small")
+    config_mod.save(replace(config_mod.load(cfg_path), poll_interval_seconds=90), cfg_path)
+    hand = cfg_path.read_bytes()
+    r = post(plan_client, "/settings/plan", {**f, "plan_usd_month": "12.6"})
+    assert r.status_code == 409
+    assert "config.toml changed since this page was loaded" in r.text
+    assert cfg_path.read_bytes() == hand
+
+
+def test_a_plan_post_without_token_or_from_a_foreign_origin_is_403(
+    plan_client: TestClient, cfg_path: Path
+) -> None:
+    before = cfg_path.read_bytes()
+    f = {**plan_form(plan_client, "glm-small"), "plan_usd_month": "1"}
+    assert plan_client.post("/settings/plan", data=f, headers={"origin": BASE}).status_code == 403
+    r = post(plan_client, "/settings/plan", f, headers={"origin": "http://evil.example"})
+    assert r.status_code == 403
+    assert cfg_path.read_bytes() == before
+
+
+def test_plan_values_are_escaped(plan_client: TestClient, cfg_path: Path) -> None:
+    raw = ui.read_raw(cfg_path)
+    raw["models"][1]["model"] = '<script>alert("x")</script>'
+    cfg_path.write_text(tomli_w.dumps(raw))
+    text = plan_client.get("/settings").text
+    assert '<script>alert("x")</script>' not in text
+    assert "&lt;script&gt;" in text
+    f = plan_form(plan_client, "glm-small")
+    r = post(plan_client, "/settings/plan", {**f, "plan_usd_month": '"><script>y</script>'})
+    assert r.status_code == 400
+    assert "<script>y</script>" not in r.text

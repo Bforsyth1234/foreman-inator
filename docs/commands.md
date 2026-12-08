@@ -8,6 +8,7 @@ current text. `fman --version` prints the version.
 | --- | --- |
 | [`fman setup`](#fman-setup) | Register your own GitHub App, check dependencies and install the launchd agents. |
 | [`fman config set-key`](#fman-config-set-key) | Store an API key in the macOS Keychain. |
+| [`fman config plan`](#fman-config-plan) | Show, set or clear a cloud model's flat-fee plan (fee and tier). |
 | [`fman run`](#fman-run) | Run the worker: poll GitHub, work labeled issues, open PRs. |
 | [`fman status`](#fman-status) | Tickets by column with their current attempt, flags and PR numbers. |
 | [`fman metrics`](#fman-metrics) | Serve the metrics page on 127.0.0.1. |
@@ -61,6 +62,31 @@ fman config set-key <name>
 Prompts for the key (not echoed) and stores it in the macOS Keychain under the
 service `foreman-inator` as `<name>`, for example `glm` or `anthropic`. Prints
 the `api_key_ref` to use in `config.toml`.
+
+## `fman config plan`
+
+```bash
+fman config plan <model>                                # print its plan
+fman config plan <model> --usd-month 12.6 --tier lite   # set or change it
+fman config plan <model> --clear                        # pay per token again
+```
+
+Shows, sets or clears a cloud model's flat-fee plan: `plan_usd_month` and
+`plan_tier` on its `[[models]]` table ([configuration.md](configuration.md#models)).
+An option left out keeps its current value. The change applies to every model
+on the same subscription, meaning every cloud model with the same `base_url`
+and the same `api_key_ref`, so their plans cannot drift apart; the command
+names them. The values are validated as `config.toml` is when it loads, and the
+file is rewritten as `fman repo add` rewrites it (comments are not kept).
+`models` is read only when the worker starts, so after a change the command
+prints that the worker needs a restart and how. The `/settings` page of
+`fman metrics` has the same edit under "Subscription plans".
+
+| Option | Meaning |
+| --- | --- |
+| `--usd-month <usd>` | The plan's monthly fee in USD: above 0, at most 1000. |
+| `--tier <tier>` | The GLM Coding Plan tier: `lite`, `pro` or `max` (needs a fee). |
+| `--clear` | Remove fee and tier: pay per token, counted toward the spend caps. |
 
 ## `fman run`
 

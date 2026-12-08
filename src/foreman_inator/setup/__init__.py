@@ -736,6 +736,72 @@ def repo_list_command(
     return 0
 
 
+def plan_text(m: config.ModelEndpoint) -> str:
+    """A model's plan in words: ``$12.60/month, tier lite`` or why it has none."""
+    if not m.is_cloud:
+        return "local model, no plan (free)"
+    if m.plan_usd_month is None:
+        return "no plan (pay per token, counted toward the spend caps)"
+    tier = f", tier {m.plan_tier}" if m.plan_tier else ", no tier"
+    return f"${m.plan_usd_month:.2f}/month{tier}"
+
+
+def shared_plan_text(group: Sequence[config.ModelEndpoint]) -> str:
+    """One line naming the models on one subscription (empty for a single model)."""
+    if len(group) < 2:
+        return ""
+    return (
+        f"{', '.join(m.name for m in group)} share one subscription (same base_url and"
+        " api_key_ref): a plan change applies to all of them."
+    )
+
+
+def config_plan_command(
+    name: str,
+    *,
+    usd_month: float | None = None,
+    tier: str | None = None,
+    clear: bool = False,
+    echo: Echo = print,
+    path: Path | None = None,
+) -> int:
+    """``fman config plan``: show, set or clear a cloud model's flat-fee plan, on every
+    model of its subscription (``config.plan_group``). Exit code."""
+    from foreman_inator.worker_config_reload import HELD_TEXT, hold_restart_fields
+
+    cfg = config.load(path)
+    try:
+        group = config.plan_group(cfg, name)
+        if clear and (usd_month is not None or tier is not None):
+            raise config.ConfigError("--clear takes no --usd-month or --tier")
+        if not clear and usd_month is None and tier is None:
+            for m in group:
+                echo(f"{m.name}: {plan_text(m)}")
+            if shared := shared_plan_text(group):
+                echo(shared)
+            return 0
+        named = next(m for m in group if m.name == name)
+        fee = None if clear else (usd_month if usd_month is not None else named.plan_usd_month)
+        want = None if clear else (tier if tier is not None else named.plan_tier)
+        new, _ = config.set_plan(cfg, name, fee, want)
+    except config.ConfigError as exc:
+        echo(str(exc))
+        return 1
+    if shared := shared_plan_text(group):
+        echo(shared)
+    after = {m.name: m for m in new.models}
+    for m in group:
+        was, now = plan_text(m), plan_text(after[m.name])
+        echo(f"{m.name}: {was} -> {now}" if was != now else f"{m.name}: unchanged ({now})")
+    if new == cfg:
+        return 0
+    config.save(new, path)
+    for held in hold_restart_fields(cfg, new)[1]:
+        echo(HELD_TEXT.format(held))
+    echo(RESTART_TEXT)
+    return 0
+
+
 def uninstall(
     *,
     echo: Echo = print,
@@ -846,10 +912,12 @@ __all__ = [
     "check_repo_name",
     "choice_lines",
     "choose_repos",
+    "config_plan_command",
     "installation_access",
     "list_repo_lines",
     "match_repos",
     "parse_choice",
+    "plan_text",
     "register_app",
     "remove_repos",
     "repo_add_command",
@@ -857,5 +925,6 @@ __all__ = [
     "repo_remove_command",
     "run_setup",
     "setup_command",
+    "shared_plan_text",
     "uninstall",
 ]
