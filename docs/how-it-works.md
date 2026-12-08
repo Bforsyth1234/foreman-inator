@@ -9,7 +9,9 @@ Terms:
 
 - **Ticket:** the worker's record of one labeled issue, kept in SQLite.
 - **Attempt:** one run of one model on a ticket: write the change, then run the checks.
-- **Tier:** a cost level. Tiers 1 and 2 are local models; tier 3 is cloud models.
+- **Tier:** a cost level. By default tier 1 is a local model, tier 2 is an
+  open-weights cloud model (GLM) and tier 3 is Claude; see
+  [setup.md](setup.md#keeping-tier-2-local) for a local tier 2.
 - **Rung:** one configured writer model. The escalation ladder is every model
   in `config.toml`, ordered by tier and then by the order in the file.
 - **Kickback:** a change sent back with a note and optionally a tag (`wrong`,
@@ -239,7 +241,7 @@ flowchart LR
         OC["opencode serve<br/>one per attempt, sandboxed"]
         WT["Git worktrees<br/>one per attempt"]
         TR["Traces and recordings"]
-        OL["Ollama<br/>tiers 1-2, router,<br/>clarify, embeddings"]
+        OL["Ollama<br/>tier 1 (optional local tier 2),<br/>router, clarify, embeddings"]
         M["Metrics page<br/>127.0.0.1:8642"]
         X["Nightly experiments<br/>fman experiment run --all"]
     end
@@ -338,9 +340,10 @@ not lower and its cost per review not higher than the champion's. There is no
 live check for writers yet, so a writer is promoted only with `--replay-only`,
 and the history notes that.
 
-Not built yet (SPEC milestone 5): seeded-bug reviewer tests, traffic split and
-head-to-head writer experiments, and restarting a recorded run from its
-failure step.
+Also built (SPEC milestone 5): seeded-bug reviewer tests (`fman experiment run
+--mode seeded`), a traffic split between two writers (`fman experiment split`),
+head-to-head pairs (next section), and a fork that restarts a recorded
+attempt at its failure step with a new prompt or model (`fman replay --fork`).
 
 Interactive chat sessions are described under [Chat sessions](#chat-sessions).
 
@@ -404,7 +407,7 @@ they decided then (exit 1 on any difference).
 | --- | --- | --- |
 | API calls as your App: reading issues, reviews and CI; posting comments, PRs and labels | GitHub | Every poll and every action |
 | The change itself, on `fman/...` branches | GitHub | Each attempt that passes its checks |
-| Prompts: the issue, files the writer reads, check output, earlier notes; for the reviewer, the issue and the diff | The cloud API of that model | Only for a model with `kind = "cloud"` (tier 3, or a cloud reviewer), only inside the spend caps; each call is an `llm.call` span |
+| Prompts: the issue, files the writer reads, check output, earlier notes; for the reviewer, the issue and the diff | The cloud API of that model | Only for a model with `kind = "cloud"` (tiers 2 and 3 by default, or a cloud reviewer), only inside the spend caps; each call is an `llm.call` span |
 | Anything the repo's checks send | Anywhere | Only for a repo with `sandbox_network = "allow"` |
 | A chat session's messages and the files its model reads | The cloud API of that model | Only on a cloud tier (or the local-slot fallback), inside the caps and the chat sub-cap; never for a local-only repo |
 | A chat session's branch, as a draft PR | GitHub | Only when you run `/pr` |
@@ -421,9 +424,11 @@ been checked.
 foreman-inator does the same basic job as tools where you assign an issue and
 a coding agent opens a PR. What it adds:
 
-- **Local models first.** Tiers 1 and 2 run on your Mac through Ollama at no
-  cost per call. A cloud model is used only when the local ones fail, or when
-  the router predicts a large change, and always inside spend caps you set.
+- **Local models first.** Tier 1 runs on your Mac through Ollama at no cost
+  per call, and tier 2 can too. By default tier 2 is a cheap open-weights
+  cloud model; a stronger cloud model is used only when the lower tiers fail,
+  or when the router predicts a large change, and always inside spend caps
+  you set.
 - **A router that learns.** The first model for a ticket is picked by rules at
   first, and after 50 accepted tickets by the tiers that similar past tickets
   were accepted on.

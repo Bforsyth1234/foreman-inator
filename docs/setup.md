@@ -1,9 +1,10 @@
 # Setting up foreman-inator
 
 This guide takes you from nothing to a first pull request. It describes what
-the code does. Most of it has only been run against fakes in the test suite;
-the live checks still open are listed in [todo.md](../todo.md#live-checks), and
-the steps most likely to differ on a real Mac are marked **Not yet checked live**.
+the code does. The owner has run these steps on their own Mac, but not yet
+from scratch on a second account (todo #32's live check); the live checks
+still open are listed in [todo.md](../todo.md#live-checks), and the steps most
+likely to differ on a real Mac are marked **Not yet checked live**.
 
 Terms used below:
 
@@ -55,22 +56,20 @@ instead, `ollama pull qwen3.8:27b` and list the models in
 
 ## 1. Install the `fman` command
 
-The package is not on PyPI. Once the code is merged into the repo's `main`
-branch, install it straight from GitHub:
+The package is not on PyPI. Install it straight from GitHub, from the repo's
+`main` branch:
 
 ```bash
 uv tool install git+https://github.com/Bforsyth1234/foreman-inator
 ```
 
-At the time of writing `main` holds only the spec and the plan; the code is on
-the stacked `wave-*` branches waiting to be merged, and the command above fails
-with "does not appear to be a Python project". Until the merge, install from a
-checkout of the latest wave branch:
+If that fails, or you want a branch that is not merged yet, install from a
+checkout:
 
 ```bash
 git clone https://github.com/Bforsyth1234/foreman-inator.git
 cd foreman-inator
-git checkout <latest wave branch>
+git checkout <branch>
 uv tool install .
 ```
 
@@ -336,11 +335,20 @@ continues on the next pass:
 fman repo set-verify <owner/name> 'make test'
 ```
 
-The checks run inside the sandbox with no network. A repo whose dependencies
-are not already installed then fails its checks for reasons unrelated to the
-change (todo #45, seen in the first live run). Until that is fixed, the way
-out is to allow network for that repo's checks in `config.toml`, which also
-lets the check code send anything it can read:
+Before the writer starts, the worker installs the repo's dependencies in the
+new worktree: a command you saved with `fman repo set-install`, else one it
+detects from the lockfile (`uv sync --locked`, `poetry install`, `npm ci`,
+pnpm or yarn, `swift package resolve`). That one step may reach the network on
+ports 80 and 443; from then on everything runs inside the sandbox with no
+network. A repo with no detectable command needs `fman repo set-install` when
+its checks depend on installed packages. If the install fails or times out,
+the ticket is flagged once (`setup_failed: dependency_install`) with the log
+tail, and no model is tried. To skip the step for a repo, set
+`[sandbox_install] "owner/name" = "off"` in `config.toml`.
+
+If a repo's checks themselves need the network (they download data, or call a
+service), allow it for that repo in `config.toml`, which also lets the check
+code send anything it can read:
 
 ```toml
 [sandbox_network]
@@ -428,7 +436,7 @@ cloud spend line and the sandbox line.
 | `WAITING: on files held by ticket(s) #N` | Another open ticket holds a file this one needs. | Nothing; it starts when the other ticket is merged or dropped. |
 | `WAITING: GitHub CI on the PR head` | Local checks passed; the worker waits for the PR's CI. | Nothing. With no CI after 2 minutes it continues; still pending after 30 minutes, it continues with a note. A red job sends the change back with the job's log. |
 | `WAITING: needs-info: answer the question on the issue, or remove the label` | The bot asked questions on a vague issue. | Answer in a comment, or remove `needs-info`. |
-| `FLAGGED: <reason>` | The ticket was handed to you. The reason starts with a code, for example `checks_failed`, `kickback_cap`, `ai_kickback_cap`, `kickback_wrong`, `reviewer_handover`, `no_reviewer`, `review_skipped`, `rebase_cap`, `no_verify_command`, `sandbox_unavailable`, `interrupted`, `publish_failed`. The same explanation is on the issue. | Review the PR if there is one. For `no_verify_command`, run `fman repo set-verify`. Otherwise fix the cause and start the ticket over. |
+| `FLAGGED: <reason>` | The ticket was handed to you. The reason starts with a code, for example `checks_failed`, `kickback_cap`, `ai_kickback_cap`, `kickback_wrong`, `reviewer_handover`, `no_reviewer`, `review_skipped`, `rebase_cap`, `no_verify_command`, `sandbox_unavailable`, `setup_failed`, `interrupted`, `publish_failed`. The same explanation is on the issue. | Review the PR if there is one. For `no_verify_command`, run `fman repo set-verify`. For `setup_failed: dependency_install`, run `fman repo set-install` with the repo's install command. Otherwise fix the cause and start the ticket over. |
 | `Repos: N in config.toml (fman repo list).` | How many repos the worker polls. Above 20 it adds the hourly GitHub request estimate. | `fman repo remove <owner/name>` for any you do not want worked on (applies on the next poll). |
 | `Sandbox: on (sandbox-exec).` | Model-written code runs sandboxed. | Nothing. |
 | `!!! Sandbox: OFF (sandbox = "off" in config): model-written code runs unsandboxed. !!!` | `sandbox = "off"` is set. | Set it back to `"on"` unless you accept the risk. |

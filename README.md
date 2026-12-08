@@ -4,6 +4,11 @@ Label a GitHub issue and foreman-inator opens a pull request for it, using the
 cheapest model that can do the job. It learns which model that is from your
 reviews.
 
+![Placeholder image listing the four steps: label, draft PR, AI review, merge](docs/demo.gif)
+
+*Placeholder until a real run has been recorded: the real gif will show label →
+draft PR → AI review → merge.*
+
 It is a GitHub App plus a worker that runs on your Mac, for a developer who
 wants local models to do most of their issues and cloud models only when the
 local ones fail.
@@ -11,7 +16,39 @@ local ones fail.
 **Status:** built and tested against fakes (over 1,100 automated tests), but not
 yet run end to end (label to merged PR) against real GitHub and real models.
 A first partial run on a private test repo found problems that are still open,
-and the live checks are listed in [todo.md](todo.md#live-checks).
+and the live checks are listed in [todo.md](todo.md#live-checks). It is a
+personal project with no promised support.
+
+## Install and first run
+
+You need macOS, git 2.31 or newer, [uv](https://docs.astral.sh/uv/),
+[OpenCode](https://opencode.ai/docs/) and [Ollama](https://ollama.com/download).
+The package is not on PyPI; install it from GitHub:
+
+```bash
+uv tool install git+https://github.com/Bforsyth1234/foreman-inator
+ollama pull inkling-2-mini
+fman setup
+```
+
+This installs from the repo's `main` branch. If the install fails, or you want
+a branch that is not merged yet, install from a checkout as described in
+[docs/setup.md](docs/setup.md#1-install-the-fman-command).
+
+`fman setup` opens your browser to register your own private GitHub App, asks
+you to install it on the repos it may work on, checks the dependencies, and
+installs a launchd agent that starts the worker at login.
+
+For tiers 2 and 3 and the AI review, store the cloud API keys in the Keychain:
+
+```bash
+fman config set-key glm
+fman config set-key anthropic
+```
+
+Then add the `agent` label to an issue in one of those repos and watch it with
+`fman status`. The full guide, including what each step shows and how to
+review, is [docs/setup.md](docs/setup.md).
 
 ## What happens when you label an issue
 
@@ -51,38 +88,6 @@ on the local tier 1, `/tier up` moves it to a stronger model, its spend shows
 next to ticket spend in `fman status`, and `/pr` opens a draft PR (nothing
 merges). See [docs/commands.md](docs/commands.md#fman-chat).
 
-## Install and first run
-
-You need macOS, git 2.31 or newer, [uv](https://docs.astral.sh/uv/),
-[OpenCode](https://opencode.ai/docs/) and [Ollama](https://ollama.com/download).
-The package is not on PyPI; install it from GitHub:
-
-```bash
-uv tool install git+https://github.com/Bforsyth1234/foreman-inator
-ollama pull inkling-2-mini
-fman setup
-```
-
-This installs from the repo's `main` branch. At the time of writing `main`
-holds only the spec, and the code is on the `wave-*` branches waiting to be
-merged; until they are, install from a checkout as described in
-[docs/setup.md](docs/setup.md#1-install-the-fman-command).
-
-`fman setup` opens your browser to register your own private GitHub App, asks
-you to install it on the repos it may work on, checks the dependencies, and
-installs a launchd agent that starts the worker at login.
-
-For tiers 2 and 3 and the AI review, store the cloud API keys in the Keychain:
-
-```bash
-fman config set-key glm
-fman config set-key anthropic
-```
-
-Then add the `agent` label to an issue in one of those repos and watch it with
-`fman status`. The full guide, including what each step shows and how to
-review, is [docs/setup.md](docs/setup.md).
-
 ## Safety
 
 - **Nothing merges without you.** The worker cannot approve or merge a PR, and
@@ -114,4 +119,4 @@ review, is [docs/setup.md](docs/setup.md).
 - [docs/chat-design.md](docs/chat-design.md): the chat feature's design and decisions (built; live checks pending)
 - [SPEC.md](SPEC.md): the full design; [DONE.md](DONE.md): what was built and where it differs
 
-This is a personal project with no promised support. It is MIT licensed.
+It is MIT licensed.
