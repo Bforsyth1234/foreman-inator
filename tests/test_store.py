@@ -112,6 +112,8 @@ EXTRA_COLUMNS: dict[str, list[str]] = {
         # migration 008 (#51)
         "writer_mode",
         "review_mode",
+        # migration 018 (#124): whether the model was local or cloud
+        "kind",
     ],
     "kickbacks": ["failure_step_index"],
     "reviews": ["created_at", "shadow"],
@@ -689,6 +691,61 @@ def test_attempt_lifecycle(store: Store, clock: FakeClock) -> None:
     other = _ticket(store, 2)
     with pytest.raises(StoreError):
         store.set_accepted_attempt(other.id, a.id)
+
+
+def test_attempt_stores_its_models_kind(store: Store) -> None:
+    """#124: the row keeps the kind the model's config entry gave it, and nothing else."""
+    t = _ticket(store)
+    local = store.add_attempt(t.id, model="inkling-2-mini", tier=1, trigger="first", kind="local")
+    cloud = store.add_attempt(t.id, model="glm", tier=2, trigger="escalation", kind="cloud")
+    # A caller that says nothing is never taken as local.
+    unstated = store.add_attempt(t.id, model="inkling-2-mini", tier=1, trigger="kickback")
+    assert (local.kind, cloud.kind, unstated.kind) == ("local", "cloud", "cloud")
+    assert [a.kind for a in store.list_attempts(t.id)] == ["local", "cloud", "cloud"]
+    with pytest.raises(sqlite3.IntegrityError, match="CHECK"):
+        store.add_attempt(t.id, model="m", tier=1, trigger="first", kind="hybrid")  # type: ignore[arg-type]
+    # The column takes no NULL: every attempt has a kind.
+    with pytest.raises(sqlite3.IntegrityError, match="NOT NULL"), store.transaction() as conn:
+        conn.execute("UPDATE attempts SET kind = NULL WHERE id = ?", (local.id,))
+
+
+def test_migration_018_fills_kind_for_every_attempt(tmp_path: Path) -> None:
+    """#124: a database at 017 migrates, and every attempt row gets a kind from the
+    models that wrote them. A model not in the map (one ``[[models]]`` dropped, or never
+    known) is cloud, so the metric never counts it as local."""
+    folder = tmp_path / "migrations"
+    folder.mkdir()
+    for m in load_migrations():
+        if m.version <= 17:
+            (folder / m.name).write_text(m.sql, encoding="utf-8")
+    db = tmp_path / "old.db"
+    models = (
+        "inkling-2-mini",
+        "qwen3.8-27b",
+        "glm",
+        "glm-small",
+        "claude-opus",
+        "claude-fable",
+        "some-model-removed-since",
+    )
+    with Store(db, migrations=folder) as old:
+        assert old.schema_version() == 17
+        t = _ticket(old)
+        for name in models:
+            old.add_attempt(t.id, model=name, tier=1, trigger="first")
+    with Store(db) as new:
+        assert new.schema_version() == 18
+        attempts = new.list_attempts(t.id)
+        assert new.query("SELECT COUNT(*) FROM attempts WHERE kind IS NULL")[0][0] == 0
+    assert {a.model: a.kind for a in attempts} == {
+        "inkling-2-mini": "local",
+        "qwen3.8-27b": "local",
+        "glm": "cloud",
+        "glm-small": "cloud",
+        "claude-opus": "cloud",
+        "claude-fable": "cloud",
+        "some-model-removed-since": "cloud",
+    }
 
 
 def test_kickbacks(store: Store) -> None:

@@ -193,6 +193,7 @@ class RebaseSteps:
                 worktree=str(wt.path),
                 branch=wt.branch,
                 base_commit=wt.base_sha,
+                kind=endpoint.kind,
             )
         log.info(
             "ticket %d: rebase attempt %d started (%s, tier %d): %d conflicted file(s)",

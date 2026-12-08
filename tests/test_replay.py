@@ -52,6 +52,7 @@ LADDER = (
     Rung(3, "glm-5"),
     Rung(3, "claude-sonnet"),
 )
+KINDS = {"inkling-2-mini": "local", "qwen3.8-27b": "local"}
 REVIEWER = "claude-sonnet"
 HOSTILE = '<script>alert("pwned")</script><b>bold</b><img src=x onerror=alert(1)>'
 APPROVE = json.dumps({"verdict": "approve", "tag": None, "note": "Does what the issue asks."})
@@ -171,6 +172,7 @@ class _Gen:
             variant_id=variant,
             branch=f"fman/issue-{t.issue_number}/a{n}",
             base_commit=BASE,
+            kind=KINDS.get(model, "cloud"),
         )
         self.move(lifecycle.AttemptStarted(t.id, trigger))
         marked = None
