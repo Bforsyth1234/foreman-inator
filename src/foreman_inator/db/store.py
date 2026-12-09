@@ -212,6 +212,9 @@ class Attempt:
     # because the model may leave the config later. 'cloud' when nothing says (before 018
     # and a caller that gives none): an attempt is never counted as local on a guess.
     kind: ModelKind = "cloud"
+    # migration 019: the part of ``tokens_in`` the provider read from its prompt cache.
+    # The per-attempt input-token limit counts ``tokens_in - tokens_cached``.
+    tokens_cached: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -1202,15 +1205,25 @@ class Store:
         return self.get_attempt(attempt_id)
 
     def add_attempt_usage(
-        self, attempt_id: int, *, tokens_in: int = 0, tokens_out: int = 0, cost_usd: float = 0.0
+        self,
+        attempt_id: int,
+        *,
+        tokens_in: int = 0,
+        tokens_out: int = 0,
+        cost_usd: float = 0.0,
+        tokens_cached: int = 0,
     ) -> Attempt:
-        """Add one model call's usage to the attempt's running totals (the proxy, #9)."""
+        """Add one model call's usage to the attempt's running totals (the proxy, #9).
+        ``tokens_cached`` is the part of ``tokens_in`` read from the provider's prompt
+        cache (clamped to it); a store not yet migrated to 019 drops it."""
+        cached = min(max(0, int(tokens_cached)), max(0, int(tokens_in)))
+        sets = "tokens_in = tokens_in + ?, tokens_out = tokens_out + ?, cost_usd = cost_usd + ?"
+        args: list[Any] = [tokens_in, tokens_out, cost_usd]
+        if cached and self._has_column("attempts", "tokens_cached"):
+            sets += ", tokens_cached = tokens_cached + ?"
+            args.append(cached)
         with self.transaction() as conn:
-            cur = conn.execute(
-                "UPDATE attempts SET tokens_in = tokens_in + ?, tokens_out = tokens_out + ?,"
-                " cost_usd = cost_usd + ? WHERE id = ?",
-                (tokens_in, tokens_out, cost_usd, attempt_id),
-            )
+            cur = conn.execute(f"UPDATE attempts SET {sets} WHERE id = ?", (*args, attempt_id))
             if cur.rowcount == 0:
                 raise NotFoundError(f"no attempt {attempt_id}")
         return self.get_attempt(attempt_id)

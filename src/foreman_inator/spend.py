@@ -71,13 +71,16 @@ Rules as implemented:
   an attempt's writer calls run one at a time).
 * **Per-attempt budget** (#58). One writer attempt (live calls with an ``attempt_id`` and
   no ``review_id``) may spend at most ``attempt_budget_usd`` on cloud models, and may
-  send at most ``attempt_max_input_tokens_cloud`` / ``_local`` input tokens (by the
-  endpoint's kind; local calls are checked too, though they cost nothing). The running
-  totals are the attempt row's ``cost_usd`` and ``tokens_in``, which the proxy adds
-  before it settles a call here. A call is refused (cap ``attempt``, before it is sent)
-  when ``cost_usd + reserved + estimate > attempt_budget_usd`` (the same boundary as the
-  caps) or when ``tokens_in`` has already reached the token limit. The refusal is not a
-  pause and asks nobody (``needs_approval`` is False): ``budget_stop(attempt_id)`` tells
+  send at most ``attempt_max_input_tokens_cloud`` / ``_local`` uncached input tokens (by
+  the endpoint's kind; local calls are checked too, though they cost nothing). Input the
+  provider read from its prompt cache does not count: a writer re-sends the whole
+  conversation on every call, so counting it would end a long attempt for re-reading its
+  own history. The running totals are the attempt row's ``cost_usd`` and ``tokens_in``
+  less ``tokens_cached``, which the proxy adds before it settles a call here. A call is
+  refused (cap ``attempt``, before it is sent) when
+  ``cost_usd + reserved + estimate > attempt_budget_usd`` (the same boundary as the
+  caps) or when the uncached input has already reached the token limit. The refusal is
+  not a pause and asks nobody (``needs_approval`` is False): ``budget_stop(attempt_id)`` tells
   the worker, which ends the attempt with ``end_reason = 'budget'``, and escalation hands
   the ticket to the user (flag ``attempt_budget: ...``) with no retry on any tier.
   Worst-case overshoot, for one attempt (its writer calls run one at a time): the USD
@@ -236,8 +239,9 @@ class Refusal:
     attempt_id: int | None = None
     review_id: int | None = None
     model: str | None = None
-    # cap "attempt" only (#58): the attempt's input tokens and the limit that refused it
-    # (None when the dollar budget refused it).
+    # cap "attempt" only (#58): the attempt's uncached input tokens (those not read from
+    # the provider's prompt cache) and the limit that refused it (None when the dollar
+    # budget refused it).
     tokens_in: int | None = None
     token_limit: int | None = None
     chat_session_id: int | None = None  # a chat call (todo #71)
@@ -262,7 +266,7 @@ class Refusal:
     def detail(self) -> str:
         """For cap ``attempt``: what the attempt used against which limit."""
         if self.token_limit is not None:
-            return f"sent {self.tokens_in or 0:,} input tokens of {self.token_limit:,}"
+            return f"sent {self.tokens_in or 0:,} uncached input tokens of {self.token_limit:,}"
         # The check runs before the call, so say what the refused call would have added.
         ahead = self.reserved_usd + self.estimate_usd
         return (
@@ -893,7 +897,11 @@ class Spend:
         except NotFoundError:
             return None, None
         reserved = self._attempt_reserved(who.attempt_id)
-        tokens_in = int(att.tokens_in or 0)
+        # Only input the provider did not read from its prompt cache counts: a writer
+        # re-sends the whole conversation on every call, so the cached part is the same
+        # text again, not new work (and it is billed at a fraction of the price).
+        cached = int(getattr(att, "tokens_cached", 0) or 0)
+        tokens_in = max(0, int(att.tokens_in or 0) - cached)
         base = Refusal(
             bucket="live",
             cap="attempt",

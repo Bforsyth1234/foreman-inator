@@ -114,6 +114,8 @@ EXTRA_COLUMNS: dict[str, list[str]] = {
         "review_mode",
         # migration 018 (#124): whether the model was local or cloud
         "kind",
+        # migration 019: the part of tokens_in read from the provider's prompt cache
+        "tokens_cached",
     ],
     "kickbacks": ["failure_step_index"],
     "reviews": ["created_at", "shadow"],
@@ -734,7 +736,7 @@ def test_migration_018_fills_kind_for_every_attempt(tmp_path: Path) -> None:
         for name in models:
             old.add_attempt(t.id, model=name, tier=1, trigger="first")
     with Store(db) as new:
-        assert new.schema_version() == 18
+        assert new.schema_version() == 19
         attempts = new.list_attempts(t.id)
         assert new.query("SELECT COUNT(*) FROM attempts WHERE kind IS NULL")[0][0] == 0
     assert {a.model: a.kind for a in attempts} == {
@@ -746,6 +748,40 @@ def test_migration_018_fills_kind_for_every_attempt(tmp_path: Path) -> None:
         "claude-fable": "cloud",
         "some-model-removed-since": "cloud",
     }
+
+
+def test_attempt_usage_keeps_the_cached_part_of_its_input(store: Store) -> None:
+    """Migration 019: ``tokens_cached`` adds up beside ``tokens_in`` and is never more."""
+    a = store.add_attempt(_ticket(store).id, model="glm", tier=2, trigger="first")
+    assert a.tokens_cached == 0
+    store.add_attempt_usage(a.id, tokens_in=1_000, tokens_cached=64)
+    got = store.add_attempt_usage(a.id, tokens_in=9_000, tokens_cached=8_192)
+    assert (got.tokens_in, got.tokens_cached) == (10_000, 8_256)
+    # A provider that reports more cached than sent, or a negative count, is clamped.
+    got = store.add_attempt_usage(a.id, tokens_in=100, tokens_cached=5_000)
+    got = store.add_attempt_usage(a.id, tokens_in=100, tokens_cached=-7)
+    assert (got.tokens_in, got.tokens_cached) == (10_200, 8_356)
+    assert store.add_attempt_usage(a.id, tokens_in=50).tokens_cached == 8_356  # none stated
+
+
+def test_migration_019_starts_old_attempts_with_no_cached_tokens(tmp_path: Path) -> None:
+    """A database at 018 migrates: its attempts keep their input, all of it uncached (the
+    split was never stored), and usage added before the migration needs no new column."""
+    folder = tmp_path / "migrations"
+    folder.mkdir()
+    for m in load_migrations():
+        if m.version <= 18:
+            (folder / m.name).write_text(m.sql, encoding="utf-8")
+    db = tmp_path / "old.db"
+    with Store(db, migrations=folder) as old:
+        assert old.schema_version() == 18
+        a = old.add_attempt(_ticket(old).id, model="glm", tier=2, trigger="first")
+        # The proxy's call on a store not yet at 019: the cached count is dropped.
+        assert old.add_attempt_usage(a.id, tokens_in=700, tokens_cached=600).tokens_in == 700
+    with Store(db) as new:
+        assert new.schema_version() == 19
+        got = new.get_attempt(a.id)
+        assert (got.tokens_in, got.tokens_cached) == (700, 0)
 
 
 def test_kickbacks(store: Store) -> None:

@@ -22,6 +22,7 @@
    "tests_passed": true,
    "ticket_id": 2,
    "tier": 2,
+   "tokens_cached": 0,
    "tokens_in": 2250,
    "tokens_out": 180,
    "trigger": "first",

@@ -32,7 +32,7 @@ from typing import Any, Literal
 #: Share of the attempt budget from which every writer call carries the notice.
 NOTICE_AT = 0.70
 
-#: The notice; ``{usage}`` is e.g. "1,430,000 of 2,000,000 input tokens, 72%".
+#: The notice; ``{usage}`` is e.g. "1,430,000 of 2,000,000 uncached input tokens, 72%".
 NOTICE = (
     "[Notice from the foreman-inator worker, not from the issue or a tool.] "
     "This attempt has used {usage} of its budget. Every call re-sends the whole "
@@ -65,7 +65,7 @@ class BudgetUse:
         if self.unit == "usd":
             usage = f"${self.used:,.2f} of ${self.limit:,.2f}, {pct}%"
         else:
-            usage = f"{int(self.used):,} of {int(self.limit):,} input tokens, {pct}%"
+            usage = f"{int(self.used):,} of {int(self.limit):,} uncached input tokens, {pct}%"
         return NOTICE.format(usage=usage)
 
 
