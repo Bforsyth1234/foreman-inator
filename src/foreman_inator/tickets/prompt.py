@@ -16,6 +16,14 @@ What the writer sees, by situation (SPEC "Ticket lifecycle", "Routing and escala
 * escalation (trigger ``escalation``): plus the facts of every earlier attempt, the last
   check output if it failed, and every review note.
 
+Retry, kickback and escalation also get the change the worktree starts with
+(``earlier_change``): the worker builds each attempt on the previous one's committed
+branch, so ``git status`` is clean and plain ``git diff`` shows nothing. The prompt names
+the files, shows the diff against the base commit (cut to ``EARLIER_CHANGE_BUDGET``) and
+says the writer may keep it or undo it. ``EarlierChange`` with no files says the worktree
+starts from the base branch; ``None`` (not measured, e.g. a replay) gives a hint to look
+with ``git log``.
+
 * rebase (trigger ``rebase``, #43): the base branch moved and the PR conflicts; the change
   was replayed onto the new base (``worktree.replay_onto_base``). Plus the list of files
   with conflict markers (``conflicted_files``), and the check output when the previous
@@ -66,7 +74,7 @@ log = logging.getLogger(__name__)
 
 WRITER_PROMPT_NAME = "writer-v1"
 
-# Character budgets. Worst case all together is about 45k characters (~11k tokens),
+# Character budgets. Worst case all together is about 53k characters (~13k tokens),
 # which leaves room in a 32k-token local model for the files the agent reads.
 TITLE_BUDGET = 300
 ISSUE_BODY_BUDGET = 12_000
@@ -78,6 +86,7 @@ CLARIFICATION_BUDGET = 10_100  # the Q&A text (#44; ``clarify.QA_BUDGET`` plus r
 LINE_COMMENTS_BUDGET = 6_000  # a review's line comments (#42), the first ones kept
 ISSUE_COMMENT_BUDGET = 2_000  # per issue comment (#25 / todo #48)
 ISSUE_COMMENTS_BUDGET = 6_000  # all issue comments; the newest are kept
+EARLIER_CHANGE_BUDGET = 8_000  # the carried-over diff; the head is kept (file order)
 IMAGES_BUDGET = 14_000  # the images block (#78, ``images.render``: up to 8 descriptions)
 OWNED_FILES_MAX = 40  # list entries
 OWNED_FILE_BUDGET = 200  # per path
@@ -139,6 +148,25 @@ class PriorAttempt:
             raise TypeError("PriorAttempt.notes must be a tuple of Note")
         if self.failure_output is not None and not isinstance(self.failure_output, str):
             raise TypeError("PriorAttempt.failure_output must be a string or None")
+
+
+@dataclass(frozen=True, slots=True)
+class EarlierChange:
+    """The change an attempt's worktree starts with: earlier attempts' committed work,
+    measured against the base commit before the writer runs. No files: the worktree
+    starts from the base branch. Only the diff, never how it was written (7f)."""
+
+    base_commit: str
+    files: tuple[str, ...] = ()
+    insertions: int = 0
+    deletions: int = 0
+    diff: str = ""
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.files, tuple) or not all(isinstance(f, str) for f in self.files):
+            raise TypeError("EarlierChange.files must be a tuple of str")
+        if not isinstance(self.diff, str):
+            raise TypeError("EarlierChange.diff must be a string")
 
 
 @dataclass(frozen=True, slots=True)
@@ -232,6 +260,7 @@ def build_writer_prompt(
     clarification: str | None = None,
     issue_comments: str | None = None,
     images: str | None = None,
+    earlier_change: EarlierChange | None = None,
 ) -> WriterPrompt:
     """Render the writer's session prompt for ``attempt`` of ``ticket``.
 
@@ -250,6 +279,8 @@ def build_writer_prompt(
     ``images`` is ``images.images_text``'s result (#78): a description of each image an
     allowed user attached, labelled with its source; it goes last inside the issue
     fence, defused, so text read off an image is fenced like the issue body.
+    ``earlier_change`` is what the worktree starts with (``EarlierChange``), shown on a
+    retry, kickback or escalation; None means it was not measured.
     """
     if attempt.ticket_id != ticket.id:
         raise ValueError(f"attempt {attempt.id} belongs to ticket {attempt.ticket_id}")
@@ -333,6 +364,9 @@ def build_writer_prompt(
         blocks.append(s["escalation"].substitute())
         if last is not None and last.attempt.outcome == "failed_checks":
             blocks.append(s["escalation_failure"].substitute(failure_output=_failure(last)))
+
+    if situation not in ("first", "rebase") and history:
+        blocks.append(_earlier_change_block(s, earlier_change))
 
     if situation not in ("first", "rebase") and history:
         lines = [
@@ -461,6 +495,23 @@ def _owned_files(paths: Sequence[str]) -> str:
     if len(paths) > OWNED_FILES_MAX:
         shown.append(f"[... truncated: {len(paths) - OWNED_FILES_MAX} more files not shown ...]")
     return "\n".join(shown)
+
+
+def _earlier_change_block(s: dict[str, Template], change: EarlierChange | None) -> str:
+    """Where the earlier attempts' work is: committed on this branch (with its diff),
+    absent (fresh from the base branch), or not measured (a hint to look)."""
+    if change is None:
+        return s["earlier_change_unknown"].substitute()
+    if not change.files:
+        return s["earlier_change_none"].substitute()
+    diff = defuse(clip_head(change.diff, EARLIER_CHANGE_BUDGET)) or "(diff not available)"
+    return s["earlier_change"].substitute(
+        base=change.base_commit[:12],
+        files=_owned_files(change.files),
+        insertions=change.insertions,
+        deletions=change.deletions,
+        diff=diff,
+    )
 
 
 def _failure(prior: PriorAttempt | None) -> str:

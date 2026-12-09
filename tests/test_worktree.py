@@ -226,6 +226,30 @@ def test_start_point_continues_previous_attempt(mgr, origin, token):
     assert a2.changed_files() == ["one.py"]  # diff is the PR's whole change vs base
 
 
+def test_earlier_change_is_the_committed_work_a_retry_starts_with(mgr, origin, token):
+    """The carried work is committed, so `git status` is clean; the prompt's earlier
+    change still lists it, as a diff against the base."""
+    from types import SimpleNamespace
+
+    from foreman_inator.worker_attempt import _earlier_change
+
+    a1 = mgr.create("acme/widgets", "trunk", 8, 1, clone_url=origin["url"], token=token)
+    (a1.path / "one.py").write_text("print(1)\n")
+    a1.commit_all("a1")
+    a1.push(token)
+    a2 = mgr.create("acme/widgets", "trunk", 8, 2, clone_url=origin["url"], token=token,
+                    start_point="origin/fman/issue-8/a1")  # fmt: skip
+    assert git("status", "--porcelain", cwd=a2.path) == ""
+    change = _earlier_change(a2, SimpleNamespace(id=2, trigger="escalation"))
+    assert change is not None and change.base_commit == a2.base_sha
+    assert change.files == ("one.py",) and change.insertions == 1 and change.deletions == 0
+    assert "+print(1)" in change.diff
+    assert _earlier_change(a2, SimpleNamespace(id=2, trigger="rebase")) is None
+    fresh = mgr.create("acme/widgets", "trunk", 9, 1, clone_url=origin["url"], token=token)
+    empty = _earlier_change(fresh, SimpleNamespace(id=3, trigger="first"))
+    assert empty is not None and empty.files == () and empty.diff == ""
+
+
 def _advance_trunk(tmp_path: Path, origin: dict, name: str, text: str) -> str:
     """A new commit on origin's trunk (someone merged a PR), from the fixture's seed."""
     seed = tmp_path / "seed"
