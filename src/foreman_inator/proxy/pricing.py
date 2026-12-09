@@ -194,6 +194,25 @@ def cost_usd(endpoint: ModelEndpoint, tokens_in: int, tokens_out: int, **cache: 
     return price_for(endpoint).cost(tokens_in, tokens_out, **cache)
 
 
+#: The output a writer call is expected to produce, for the per-attempt budget's
+#: expected cost (``expected_cost_usd``). Live writer calls return a few hundred tokens;
+#: 4,096 leaves room for a long edit without pricing every call at its ``max_tokens``.
+EXPECTED_OUT_TOKENS = 4_096
+
+
+def expected_cost_usd(
+    endpoint: ModelEndpoint, tokens_in: int, max_out: int, *, cached: bool = True
+) -> float:
+    """What a call is expected to cost, for the per-attempt budget only (the spend caps
+    keep the deliberately high estimate): ``min(max_out, EXPECTED_OUT_TOKENS)`` output,
+    and ``tokens_in`` priced as prompt-cache reads (``cached``; plain input for a model
+    without a cache price) or as plain input (``cached=False``: a first call, whose
+    prompt is not in the cache yet). A writer re-sends its whole conversation on every
+    call, so after its first call nearly all of its input is a cache read."""
+    out = min(max(0, max_out), EXPECTED_OUT_TOKENS)
+    return price_for(endpoint).cost(tokens_in, out, cache_read=tokens_in if cached else 0)
+
+
 def estimate_tokens(text_or_bytes: str | bytes) -> int:
     """Rough token count when the upstream reports none: ~1 token per 3 characters
     (deliberately high, used for pre-flight spend estimates and missing usage)."""
@@ -282,11 +301,13 @@ __all__ = [
     "PLAN_CREDITS",
     "PLAN_LIMITS",
     "PRICES",
+    "EXPECTED_OUT_TOKENS",
     "CreditRate",
     "Price",
     "cost_usd",
     "credit_rate",
     "estimate_tokens",
+    "expected_cost_usd",
     "is_peak",
     "plan_credits",
     "price_for",

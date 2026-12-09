@@ -396,7 +396,7 @@ class ActionHandlers:
                 self.api,
                 self.store,
                 t.id,
-                attempt_budget_usd=getattr(self.config, "attempt_budget_usd", None),
+                attempt_budget_usd=getattr(self.config, "attempt_budget_for", None),
             )
             if res.posted:
                 log.info("ticket %d: summary comment posted", t.id)

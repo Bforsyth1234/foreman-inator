@@ -193,6 +193,22 @@ more attempt of that ticket, with its review, up to one daily cap's worth past
 the caps; the next attempt asks again. A paused ticket also resumes by itself
 when the cap resets. A cap of 0 turns cloud calls off.
 
+Each writer attempt also has its own budget (`attempt_budget_usd`, $1.50 by
+default, or the model's own). The estimate the caps reserve is deliberately high
+(the prompt at the full input price plus the request's whole `max_tokens` of
+output: $0.83 for a Claude Opus call that really cost about $0.06), so the
+attempt budget is checked against an expected cost instead: the prompt at the
+model's prompt-cache read price once the attempt has made a call on that model
+(at its plain input price before that), or the dearest call the attempt has made
+on it if that is more, plus at most 4,096 output tokens. When the next call would
+take the attempt past its budget, or the attempt has already spent it all, the
+writer is stopped and the ticket handed to you. The attempt's other calls still
+in flight (subagents, title calls) count at the high estimate, so only the last
+call let through can cost more than expected: an attempt can end above its
+budget by at most one call; the
+daily and monthly caps still reserve the high estimate, so they bound total
+spend.
+
 GLM is priced at its pay-as-you-go list price even on the flat-fee Coding Plan,
 so it over-counts toward the caps on purpose.
 

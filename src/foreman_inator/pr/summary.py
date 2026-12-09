@@ -25,6 +25,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 
+from foreman_inator.config import AttemptBudget, attempt_budget_of
 from foreman_inator.db.store import Attempt, Kickback, PlanSpend, Review, Store, Ticket
 from foreman_inator.github.client import Comment, GitHubAPI
 from foreman_inator.pr.publisher import format_cost, format_spend, plan_paid_usd
@@ -74,7 +75,7 @@ def summary_line(
     kickbacks: Sequence[Kickback],
     *,
     now: datetime | None = None,
-    attempt_budget_usd: float | None = None,
+    attempt_budget_usd: AttemptBudget = None,
     pair_total_usd: float | None = None,
     plan: PlanSpend | None = None,
     attempt_plans: Mapping[int, PlanSpend] | None = None,
@@ -88,8 +89,9 @@ def summary_line(
       restart and re-run, not separate tries).
     * kickbacks: all of the ticket's kickbacks, split into yours and the AI reviewer's.
     * cost: every attempt plus every non-shadow review (shadow reviews are experiment
-      spend), formatted like the PR body. With ``attempt_budget_usd`` (#58) it adds the
-      most one attempt spent against that per-attempt limit, and how many attempts
+      spend), formatted like the PR body. With ``attempt_budget_usd`` (#58: one amount,
+      or a lookup by model name such as ``Config.attempt_budget_for``) it adds the most
+      one attempt spent against the limit of that attempt's model, and how many attempts
       stopped at their budget (``end_reason`` ``budget``) whenever any did.
     * pair total (``pair_total_usd``, #34): both sides' spend when the ticket is a side
       of an ``ab:pair``.
@@ -139,20 +141,22 @@ def summary_line(
 
 
 def _attempt_budget_part(
-    tries: Sequence[Attempt], limit: float | None, plans: Mapping[int, PlanSpend]
+    tries: Sequence[Attempt], budget: AttemptBudget, plans: Mapping[int, PlanSpend]
 ) -> str:
     """``max $0.42 per attempt of $1.50 limit``, ``1 stopped at its budget`` (#58). The
     maximum is money paid: attempts that ran only on a flat-fee plan are left out (their
-    calls skip the USD budget), and with none left so is the maximum."""
+    calls skip the USD budget), and with none left so is the maximum. The limit is that
+    of the attempt with the maximum (a model can have its own budget)."""
     bits: list[str] = []
     metered = [
-        plan_paid_usd(a.cost_usd, plans.get(a.id))
+        (plan_paid_usd(a.cost_usd, plans.get(a.id)), a)
         for a in tries
         if a.id not in plans or plan_paid_usd(a.cost_usd, plans[a.id]) > 1e-6
     ]
-    if limit is not None and metered:
-        top = max(metered)
-        bits.append(f"max {format_cost(top)} per attempt of {format_cost(limit)} limit")
+    if budget is not None and metered:
+        top, at = max(metered, key=lambda pair: pair[0])
+        limit = attempt_budget_of(budget, at.model)
+        bits.append(f"max {format_cost(top)} per attempt of {format_cost(limit or 0.0)} limit")
     stopped = sum(1 for a in tries if getattr(a, "end_reason", None) == "budget")
     if stopped:
         bits.append(f"{stopped} stopped at the attempt budget")
@@ -166,7 +170,7 @@ def summary_comment(
     kickbacks: Sequence[Kickback],
     *,
     now: datetime | None = None,
-    attempt_budget_usd: float | None = None,
+    attempt_budget_usd: AttemptBudget = None,
     pair_total_usd: float | None = None,
     plan: PlanSpend | None = None,
     attempt_plans: Mapping[int, PlanSpend] | None = None,
@@ -236,7 +240,7 @@ def pair_plan(store: Store, ticket_id: int) -> PlanSpend | None:
 
 
 def post_summary(
-    api: GitHubAPI, store: Store, ticket_id: int, *, attempt_budget_usd: float | None = None
+    api: GitHubAPI, store: Store, ticket_id: int, *, attempt_budget_usd: AttemptBudget = None
 ) -> SummaryResult:
     """Post the ticket's summary on its issue once; a retry finds it and does not repost.
 

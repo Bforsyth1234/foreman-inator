@@ -70,7 +70,9 @@ Rules as implemented:
   process had sent whose cost never reached the store counts as $0 (at most one call:
   an attempt's writer calls run one at a time).
 * **Per-attempt budget** (#58). One writer attempt (live calls with an ``attempt_id`` and
-  no ``review_id``) may spend at most ``attempt_budget_usd`` on cloud models, and may
+  no ``review_id``) may spend at most ``attempt_budget_usd`` on cloud models (the
+  budget of the attempt's model: its ``[[models]]`` entry's ``attempt_budget_usd``, else
+  the global one; ``attempt_budget_for``), and may
   send at most ``attempt_max_input_tokens_cloud`` / ``_local`` uncached input tokens (by
   the endpoint's kind; local calls are checked too, though they cost nothing). Input the
   provider read from its prompt cache does not count: a writer re-sends the whole
@@ -78,16 +80,37 @@ Rules as implemented:
   own history. The running totals are the attempt row's ``cost_usd`` and ``tokens_in``
   less ``tokens_cached``, which the proxy adds before it settles a call here. A call is
   refused (cap ``attempt``, before it is sent) when
-  ``cost_usd + reserved + estimate > attempt_budget_usd`` (the same boundary as the
-  caps) or when the uncached input has already reached the token limit. The refusal is
+  ``cost_usd + reserved + expected > budget`` (the same boundary as the caps; so always
+  once ``cost_usd >= budget``) or when the uncached input has already reached the token
+  limit. ``expected`` is the call's expected cost, not the caps' worst case, which priced
+  a 32,000-``max_tokens`` Opus call at $0.83 when it really cost about $0.06 and so
+  ended attempts at half their budget. Output is taken as ``min(max_tokens, 4,096)``
+  tokens. On the attempt's first call to a model (nothing settled on it yet, so the
+  prompt cache is cold) the prompt is priced at the plain input rate
+  (``expected_cold_usd``); after that, ``expected`` is the larger of the prompt at the
+  model's cache-read rate (``expected_usd``) and the dearest call this attempt has
+  already settled on that model. It is never more than the worst-case estimate. The
+  cold price leaves out the cache-write premium (1.25x the input rate on Anthropic
+  models), so a first call can cost more than expected: a known underestimate, inside
+  the overshoot bound below. ``reserved`` is the attempt's calls already in flight, at
+  their worst-case estimate: only the call being checked is taken at its expected cost,
+  because an attempt's calls can run at once (OpenCode's ``task`` subagents and its
+  title/summary calls share the attempt). The dearest-call
+  memory is per process and in memory: a restart supersedes the attempt anyway, and its
+  successor starts with none. A hook caller that sends no ``expected_usd`` gets the
+  worst case, as before. The refusal is
   not a pause and asks nobody (``needs_approval`` is False): ``budget_stop(attempt_id)`` tells
   the worker, which ends the attempt with ``end_reason = 'budget'``, and escalation hands
   the ticket to the user (flag ``attempt_budget: ...``) with no retry on any tier.
-  Worst-case overshoot, for one attempt (its writer calls run one at a time): the USD
-  check uses the proxy's high estimate, so the attempt's cost passes the budget by at
-  most one call's (actual - estimate), which is zero unless that call returned more than
-  its estimated output tokens; the token check sees only calls already made, so input
-  tokens pass the limit by at most one call's input. ``None`` turns a limit off, and is
+  Worst-case overshoot, for one attempt, with its calls one at a time or several in
+  flight: each call is let through only if the cost so far, the worst case of every
+  call already in flight and its own expected cost fit the budget, so only the last call
+  let through can push the cost past it, by at most that call's (actual - expected);
+  its real cost is bounded by its ``max_tokens`` output and its prompt (the caps'
+  worst-case estimate, which the daily and monthly caps still reserve, so they still
+  bound total spend). No further call is made once the cost has reached the budget. The token check
+  sees only calls already made, so input tokens pass the limit by at most one call's
+  input. ``None`` turns a limit off, and is
   the constructor's default (so a bare ``Spend`` keeps the old behaviour); the worker
   passes the config's values, whose defaults are the ``DEFAULT_ATTEMPT_*`` constants.
   An allowed writer call under such a limit gets a ``BudgetUse`` (the larger share of
@@ -520,6 +543,18 @@ class Spend:
             "local": attempt_max_input_tokens_local,
         }
         self._budget_stops: dict[int, Refusal] = {}
+        #: Each configured model's own ``attempt_budget_usd`` by entry name (None: the
+        #: global one). ``models`` is a restart field, so this is fixed for the process.
+        self._model_budgets: dict[str, float | None] = {
+            m.name: m.attempt_budget_usd for m in models
+        }
+        #: (attempt id, model id) -> the most one settled writer call of that attempt
+        #: cost on that model: the floor of the next call's expected cost, and the sign
+        #: that the model's prompt cache is warm (in memory; an attempt cut by a restart
+        #: is superseded, and its successor starts afresh). Keyed by the model id, not the
+        #: entry name: the price and the prompt cache belong to the id, and the proxy
+        #: resolves an id shared by several entries to the first of them.
+        self._attempt_peak: dict[tuple[int, str], float] = {}
         #: The refused call's estimate per ticket paused at a live cap: a cap pause lifts
         #: only once that much fits again, not at the first cent of headroom (in memory).
         self._pause_estimates: dict[int, float] = {}
@@ -749,7 +784,8 @@ class Spend:
             if not self._repo_allows_cloud(who):
                 return self._refuse_local_only(ep, estimate, bucket, who, now)
             reserved = self._reserved(bucket, now)
-            stop, use = self._attempt_check(ep, estimate, ctx, bucket, who, now)
+            expected = self._expected(ep, estimate, ctx, who)
+            stop, use = self._attempt_check(ep, expected, ctx, bucket, who, now)
             if stop is not None:
                 return self._stop(stop, who, ep)
             refusal = self._cap_check(estimate, bucket, now, reserved)
@@ -768,7 +804,12 @@ class Spend:
                 log.info("spend: refused %s call (%s cap)", ep.name, refusal.cap)
                 return False
             key = self._key(ep, ctx, bucket)
-            res = _Reservation(estimate, now, who.attempt_id if granted else None, thrifty=thrifty)
+            res = _Reservation(
+                estimate,
+                now,
+                who.attempt_id if granted else None,
+                thrifty=thrifty,
+            )
             self._state.reservations.setdefault(key, deque()).append(res)
             return use or True
 
@@ -880,22 +921,61 @@ class Spend:
             stop, use = self._attempt_check(ep, 0.0, ctx, bucket, who, now)
             return (use or True) if stop is None else self._stop(stop, who, ep)
 
+    def _expected(self, ep: ModelEndpoint, estimate: float, ctx, who: _Who) -> float:
+        """The next call's expected cost, for the per-attempt USD budget only. Once the
+        attempt has settled a call on this model: the larger of the proxy's
+        ``expected_usd`` (prompt at the cache-read rate, modest output) and the dearest
+        call settled so far. Before that (the cache is cold): ``expected_cold_usd``
+        (prompt at the plain input rate). Never above the worst-case ``estimate``.
+        Without ``expected_usd`` (a caller other than the proxy) it is ``estimate``, the
+        rule before expected costs."""
+        warm = getattr(ctx, "expected_usd", None)
+        if warm is None:
+            return estimate
+        peak = None
+        if who.attempt_id is not None:
+            peak = self._attempt_peak.get((who.attempt_id, ep.model))
+        if peak is None:
+            cold = getattr(ctx, "expected_cold_usd", None)
+            return min(estimate, float(warm if cold is None else cold))
+        return min(estimate, max(float(warm), peak))
+
+    def attempt_budget_for(self, ep: ModelEndpoint, model: str | None = None) -> float | None:
+        """The per-attempt USD budget of a writer call to ``ep`` in an attempt on
+        ``model`` (the attempt row's model: a ``[[models]]`` entry name). The proxy
+        resolves a request by model id, and when several entries share an id it hands
+        over the first, so ``ep`` may be another entry than the attempt's: the budget is
+        that of the attempt's entry when it is configured (``Config.attempt_budget_for``
+        has the same rule), else ``ep``'s own, else the global one. Whether a budget
+        applies at all comes from ``ep.metered``: entries the proxy treats as one share
+        ``plan_usd_month`` (it is part of the proxy's forwarding key), so they agree.
+        None for an unmetered model (local, flat-fee plan) or when the per-attempt budget
+        is off (global None)."""
+        if not ep.metered or self.attempt_budget_usd is None:
+            return None
+        if model is not None and model in self._model_budgets:
+            own = self._model_budgets[model]
+        else:
+            own = getattr(ep, "attempt_budget_usd", None)
+        return float(own) if own is not None else self.attempt_budget_usd
+
     def _attempt_check(
         self, ep: ModelEndpoint, estimate: float, ctx, bucket: str, who: _Who, now: datetime
     ) -> tuple[Refusal | None, BudgetUse | None]:
         """The per-attempt budget (#58) for a writer call: the refusal (None when it fits)
         and how much of the budget the attempt has used (None: no budget applies), the
-        larger share when it has both. The wrap-up notice reads the latter."""
+        larger share when it has both. The wrap-up notice reads the latter. ``estimate``
+        is the call's expected cost (``_expected``), not the caps' worst case."""
         if bucket != "live" or who.attempt_id is None or getattr(ctx, "review_id", None):
             return None, None
         token_limit = self.attempt_max_input_tokens.get(ep.kind)
-        budget = self.attempt_budget_usd if ep.metered else None
-        if token_limit is None and budget is None:
+        if token_limit is None and self.attempt_budget_for(ep) is None:
             return None, None
         try:
             att = self.store.get_attempt(who.attempt_id)
         except NotFoundError:
             return None, None
+        budget = self.attempt_budget_for(ep, getattr(att, "model", None))
         reserved = self._attempt_reserved(who.attempt_id)
         # Only input the provider did not read from its prompt cache counts: a writer
         # re-sends the whole conversation on every call, so the cached part is the same
@@ -921,12 +1001,19 @@ class Spend:
         use = max(uses, key=lambda u: u.share)
         if token_limit is not None and tokens_in >= token_limit:
             return replace(base, token_limit=int(token_limit)), use
-        if budget is not None and not _fits(base.spent_usd + reserved, estimate, budget):
+        # _room, not _fits: an expected cost can be 0 (a zero-price model, a bare caller),
+        # and once the attempt has spent its whole budget no call may go, whatever it is
+        # expected to cost (the overshoot bound in the module docstring).
+        if budget is not None and not _room(base.spent_usd + reserved, estimate, budget):
             return base, use
         return None, use
 
     def _attempt_reserved(self, attempt_id: int) -> float:
-        """Unsettled live writer-call reservations of one attempt (keys from ``_key``)."""
+        """Unsettled live writer-call reservations of one attempt (keys from ``_key``), at
+        their worst-case estimate. Only the call being checked is taken at its expected
+        cost: an attempt's calls can be in flight together (OpenCode's ``task`` subagents,
+        its title/summary ``small_model`` calls), and counting each at its expected cost
+        would let any number of them through at once, each able to cost its worst case."""
         return sum(
             r.amount
             for key, q in self._state.reservations.items()
@@ -1065,6 +1152,9 @@ class Spend:
                     if cost > 0:  # #82: kept with the approval, so a restart still knows it
                         self.store.add_spend_approval_spend(grant.approval_id, cost)
             who = self._who(ctx)
+            if bucket == "live" and who.attempt_id is not None and not who.review_id and cost > 0:
+                peak = (who.attempt_id, ep.model)
+                self._attempt_peak[peak] = max(self._attempt_peak.get(peak, 0.0), cost)
         self.record(cost, bucket, model=ep.name, ticket_id=who.ticket_id, attempt_id=who.attempt_id)
 
     # ------------------------------------------------------------------ chat (todo #71)

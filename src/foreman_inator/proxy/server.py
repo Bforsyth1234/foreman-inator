@@ -69,7 +69,12 @@ Spend hook (#18 replaces the no-op default). Called twice per call:
 
 ``phase="estimate"`` before anything is sent (``cost_usd`` is a deliberately high
 estimate: prompt chars/3 tokens in, ``max_tokens``/``max_completion_tokens`` or 4,096
-out). Returning False (or raising) refuses the call with HTTP 429 ``spend_cap_reached``.
+out). For a call that counts toward an attempt, the context also carries
+``expected_usd``: the same input priced at the model's prompt-cache read rate and at most
+4,096 output tokens (``pricing.expected_cost_usd``), and ``expected_cold_usd``: the same
+with the input at the plain rate (a first call, cache cold). The per-attempt budget uses
+them; the spend caps use ``cost_usd``. Returning False (or raising) refuses the call
+with HTTP 429 ``spend_cap_reached``.
 ``phase="actual"`` after the call, with the real cost; its return value is ignored.
 For a flat-fee plan endpoint (``plan_usd_month``, #85) the actual call also gets
 ``credits=`` (estimated GLM Coding Plan credits, ``pricing.plan_credits``) when the
@@ -476,6 +481,13 @@ class CallContext:
     #: Set on the context of a chat call the proxy sent to a cloud model because the local
     #: slot stayed busy (decision 2): the local model's name. The spend hook sees it.
     fallback_from: str | None = None
+    #: Set only on the context the proxy passes to the spend hook's ``estimate`` phase,
+    #: for a call that counts toward an attempt: the call's expected cost
+    #: (``pricing.expected_cost_usd``) with its prompt read from the cache, and with it
+    #: priced as plain input (an attempt's first call), which the per-attempt budget uses
+    #: instead of the worst-case ``cost_usd``. None everywhere else.
+    expected_usd: float | None = None
+    expected_cold_usd: float | None = None
     _captured: contextvars.Context | None = field(default=None, repr=False, compare=False)
 
     @property
@@ -788,6 +800,16 @@ def _forwarding_key(ep: ModelEndpoint) -> tuple[Any, ...]:
     equal here are interchangeable for forwarding (only their name and tier differ)."""
     return (ep.kind, ep.model, ep.base_url, ep.wire, ep.api_key_ref, ep.plan_usd_month,
             ep.plan_tier, ep.family)  # fmt: skip
+
+
+def _max_out(body: dict[str, Any]) -> int:
+    """The request's output limit (``max_completion_tokens`` / ``max_tokens``), or
+    ``DEFAULT_MAX_OUT`` when it sets none or an unreadable one."""
+    out = body.get("max_completion_tokens") or body.get("max_tokens") or DEFAULT_MAX_OUT
+    try:
+        return int(out)
+    except (TypeError, ValueError):
+        return DEFAULT_MAX_OUT
 
 
 def _with_model(body: dict[str, Any], model: str) -> bytes:
@@ -1303,7 +1325,7 @@ class ModelProxy:
             key = self._check_endpoint(ep)
             stream = bool(body.get("stream")) and rest != "embeddings"
             estimate = self._estimate(ep, raw, body, rest)
-            use = self._preflight(ep, estimate, ctx)
+            use = self._preflight(ep, estimate, ctx, self._expected(ep, raw, body, rest))
         except _Refused as r:
             return error_response(r.status, r.code, r.message, r.type, anthropic=anthropic)
 
@@ -1546,16 +1568,37 @@ class ModelProxy:
         tokens_in = pricing.estimate_tokens(raw)
         if rest == "embeddings":
             return pricing.cost_usd(ep, tokens_in, 0)
-        out = body.get("max_completion_tokens") or body.get("max_tokens") or DEFAULT_MAX_OUT
-        try:
-            tokens_out = int(out)
-        except (TypeError, ValueError):
-            tokens_out = DEFAULT_MAX_OUT
-        return pricing.cost_usd(ep, tokens_in, tokens_out)
+        return pricing.cost_usd(ep, tokens_in, _max_out(body))
 
-    def _preflight(self, ep: ModelEndpoint, estimate: float, ctx: CallContext) -> BudgetUse | None:
+    def _expected(
+        self, ep: ModelEndpoint, raw: bytes, body: dict[str, Any], rest: str
+    ) -> tuple[float, float]:
+        """The call's expected cost (``pricing.expected_cost_usd``) with its prompt read
+        from the cache and with it not (a first call), which only the per-attempt budget
+        uses; the caps keep ``_estimate``'s worst case."""
+        if rest == "embeddings":
+            whole = self._estimate(ep, raw, body, rest)
+            return whole, whole
+        tokens_in, out = pricing.estimate_tokens(raw), _max_out(body)
+        return (
+            pricing.expected_cost_usd(ep, tokens_in, out),
+            pricing.expected_cost_usd(ep, tokens_in, out, cached=False),
+        )
+
+    def _preflight(
+        self,
+        ep: ModelEndpoint,
+        estimate: float,
+        ctx: CallContext,
+        expected: tuple[float, float] | None = None,
+    ) -> BudgetUse | None:
         """Ask the spend hook; raise `_Refused` when it refuses. Returns the attempt's
-        `BudgetUse` when the hook gave one (a writer call under a per-attempt budget)."""
+        `BudgetUse` when the hook gave one (a writer call under a per-attempt budget).
+        ``expected`` (cached, cold) goes to the hook on the context (``expected_usd``,
+        ``expected_cold_usd``) of a call that counts toward an attempt: the hook's
+        signature stays as it is, so a wrapping hook (a replay's tap) passes it on."""
+        if expected is not None and ctx.counts_toward_attempt:
+            ctx = replace(ctx, expected_usd=expected[0], expected_cold_usd=expected[1])
         try:
             allowed = self.spend_hook(ep, estimate, ctx, phase="estimate")
         except Exception as exc:

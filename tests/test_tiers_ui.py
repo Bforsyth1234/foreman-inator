@@ -135,6 +135,21 @@ def test_edit_renames_and_follows_into_reviewer_models(cfg_path: Path) -> None:
     assert [m.name for m in cfg.models] == ["w-one", "w-alt", "w-two", "rev-y"]
 
 
+def test_edit_keeps_the_keys_the_form_does_not_show(cfg_path: Path) -> None:
+    cfg = make_config()
+    rev = replace(cfg.model("rev-x"), plan_usd_month=18.0, plan_tier="pro",
+                  attempt_budget_usd=3.0)  # fmt: skip
+    config.save(replace(cfg, models=(*cfg.models[:3], rev)))
+    c = make_client()
+    form = {"original": "rev-x", "name": "rev-x", "tier": "3", "kind": "cloud",
+            "model": "rev-x-up2", "base_url": "https://x.example.invalid/v1", "wire":
+            "openai", "family": "fam-x", "key_name": "x"}  # fmt: skip
+    assert post(c, "/tiers/endpoint", form).status_code == 200
+    got = config.load().model("rev-x")
+    assert got.model == "rev-x-up2"  # the form's change is made
+    assert (got.plan_usd_month, got.plan_tier, got.attempt_budget_usd) == (18.0, "pro", 3.0)
+
+
 def test_invalid_change_is_refused_with_config_loads_message_and_file_unchanged(
     cfg_path: Path, fake_keyring: FakeKeyring
 ) -> None:
