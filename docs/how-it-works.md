@@ -79,6 +79,10 @@ Step by step:
    attempt. The prompt tells the writer to run only the tests (and any linter
    or type checker) for the code it changed. Running the full check command is
    optional, at most once at the end, since the worker runs it in Verify.
+   It also tells the writer to find code by search, read only the lines it
+   needs, skip project logs and to-do lists unless the issue, the repo's
+   instructions or a conflict points to them, and make related edits together, since everything it reads is re-sent on
+   each model call.
    OpenCode runs under the sandbox and reaches models only through the
    worker's proxy. Once the attempt has used 70% of its per-attempt budget,
    the proxy adds a short note after the conversation on each of its model

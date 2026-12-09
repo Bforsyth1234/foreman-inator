@@ -351,13 +351,62 @@ def test_an_older_template_with_verify_command_in_its_steps_still_renders(tmp_pa
     text = load_writer_template().text
     head, rest = text.split("<!-- section: full_check -->\n", 1)
     old = head + rest[rest.index("<!-- section: no_verify -->") :]
-    old = old.replace("6. $full_check", "6. Run the checks: $verify_command")
+    assert "8. $full_check" in old
+    old = old.replace("8. $full_check", "8. Run the checks: $verify_command")
     path = tmp_path / "writer-old.md"
     path.write_text(old)
     ref = P.load_prompt(str(path))
-    assert f"6. Run the checks: {VERIFY}\n" in build(ticket(), attempt(1), template=ref).text
+    assert f"8. Run the checks: {VERIFY}\n" in build(ticket(), attempt(1), template=ref).text
     none = build(ticket(), attempt(1), template=ref, verify_command=None).text
-    assert "6. Run the checks: No check command is known" in none
+    assert "8. Run the checks: No check command is known" in none
+
+
+# --------------------------------------------------------------------------- reading and editing
+
+
+def scenario_rebase():
+    prior = PriorAttempt(attempt(1, outcome="accepted"))
+    return build(ticket(), attempt(2, "rebase"), (prior,), conflicted_files=("src/a.py",))
+
+
+READ_EDIT_STEPS = (
+    "1. Read the issue. Find the code it is about by searching first",
+    "2. Read the code before you edit it, but read only the part you need.",
+    "read only a range of lines around what the search found, not the whole file",
+    "Do not read the same lines again unless the file changed or an edit failed to apply.",
+    "3. Do not open project log or planning files",
+    "unless the issue, the repository's instructions or a merge conflict points to them",
+    "4. Make the change. Make related edits together",
+    "never two edits to the same file in one reply",
+    "5. Add or update tests for it.",
+)
+
+
+@pytest.mark.parametrize(
+    "make",
+    [
+        scenario_first,
+        scenario_retry,
+        scenario_kickback,
+        scenario_ai_kickback,
+        scenario_escalation,  # also the no-check-command steps
+        scenario_rebase,
+    ],
+)
+def test_every_situation_is_told_to_search_read_ranges_and_batch_edits(make):
+    steps = _steps(make().text)
+    for needle in READ_EDIT_STEPS:
+        assert needle in steps
+    positions = [steps.index(n) for n in READ_EDIT_STEPS]
+    assert positions == sorted(positions)  # before the test-running steps, in order
+    assert steps.index("never two edits to the same file") < steps.index("6. Run only the tests")
+
+
+def test_log_and_planning_files_are_named_generically():
+    steps = _steps(scenario_first().text)
+    assert "changelogs, to-do lists or lists of finished work" in steps
+    for name in ("todo.md", "DONE.md", "CHANGELOG"):
+        assert name not in steps
 
 
 def test_first_attempt_has_no_history():
