@@ -1,4 +1,4 @@
-"""Chat skeleton (todo #71 / #75 design pass): the settled pure helpers in ``chat.py``."""
+"""Chat skeleton (todo #71 / #75 design pass): the settled pure helpers in ``chat/helpers.py``."""
 
 from __future__ import annotations
 
