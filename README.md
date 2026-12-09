@@ -13,10 +13,14 @@ It is a GitHub App plus a worker that runs on your Mac, for a developer who
 wants local models to do most of their issues and cloud models only when the
 local ones fail.
 
-**Status:** built and tested against fakes (over 1,100 automated tests), but not
-yet run end to end (label to merged PR) against real GitHub and real models.
-A first partial run on a private test repo found problems that are still open,
-and the live checks are listed in [todo.md](todo.md#live-checks). It is a
+**Status:** in daily use on its own repo since December 2026. As of 2026-12-08
+it has taken 8 issues of this repo from label to merged PR
+([the merged `fman/` pull requests](https://github.com/Bforsyth1234/foreman-inator/pulls?q=is%3Apr+is%3Amerged+head%3Afman%2F)),
+over 159 attempts on real models. Most attempts fail their checks and are
+retried or escalated; the cheap cloud tier (GLM) wrote most of the merged
+changes and the local models few. It has over 2,000 automated tests against
+fakes. It has run on one Mac for one user, and some features have not had their
+live check yet: those are listed in [todo.md](todo.md#live-checks). It is a
 personal project with no promised support.
 
 ## Install and first run

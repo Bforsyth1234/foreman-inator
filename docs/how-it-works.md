@@ -2,8 +2,9 @@
 
 This describes what the code does today. Where it differs from the design in
 [SPEC.md](../SPEC.md), the difference is said here and recorded in
-[DONE.md](../DONE.md). None of it has yet been run end to end against real
-GitHub and real models; see the live checks in [todo.md](../todo.md#live-checks).
+[DONE.md](../DONE.md). The ticket lifecycle runs daily on this repo against real
+GitHub and real models; the features that have not had a live check yet are
+listed in [todo.md](../todo.md#live-checks).
 
 Terms:
 
@@ -512,5 +513,5 @@ a coding agent opens a PR. What it adds:
   diff.
 
 What it costs you: it runs only on macOS, you run and maintain the worker
-yourself, local models need a machine that can hold them, and it has not yet
-been proven on real work.
+yourself, local models need a machine that can hold them, and so far it has
+been proven only on its own repo, by one user.
