@@ -9,14 +9,18 @@ uv's cache (offline); the coverage-dependent tests skip if that is impossible.
 
 from __future__ import annotations
 
+import dataclasses
 import gzip
 import inspect
 import json
 import secrets
 import subprocess
 import sys
+import threading
+import time
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -41,6 +45,8 @@ from foreman_inator.review.reviewer import (
     pick_reviewer,
     review_change,
 )
+from foreman_inator.runner import blame
+from foreman_inator.runner.verify import SetAside
 from foreman_inator.runner.worktree import RepoMirror, _base_env
 from foreman_inator.spend import Spend
 
@@ -252,6 +258,190 @@ def test_failing_tests_are_broke_and_later_checks_skipped(make_pr, run, models):
     assert out.coverage is None and out.revert is None and out.run_app is None
     assert models.requests == []
     _no_scratch_left(change)
+
+
+# A test the sandbox breaks at the base and at the change alike (like `ps` refused).
+ENV_BROKEN = {"tests/test_env.py": "def test_ps():\n    raise PermissionError('ps')\n"}
+
+
+def test_failure_that_also_fails_at_the_base_is_set_aside_by_check_1(make_pr, run, models):
+    blame.BASE_RUNS.clear()
+    change = make_pr(GOOD, base={**BASE_FILES, **ENV_BROKEN})
+    models.queue_reply(APPROVE)
+    out = run(change)
+    assert out.tests.status == "passed" and out.tests_passed is True
+    assert out.tests.set_aside == (SetAside("tests/test_env.py::test_ps", blame.AT_BASE),)
+    assert "Failures set aside, not caused by this change: `tests/test_env.py::test_ps`" in (
+        out.comment_body
+    )
+    assert out.revert is not None  # the other checks ran
+    assert out.verdict == "approve"
+    _no_scratch_left(change)
+
+
+def test_real_failure_is_still_broke_with_a_base_failure_beside_it(make_pr, run, models):
+    blame.BASE_RUNS.clear()
+    change = make_pr(BROKEN, base={**BASE_FILES, **ENV_BROKEN})
+    out = run(change)
+    assert out.tests_passed is False and out.tests.set_aside == ()
+    assert (out.verdict, out.tag) == ("request_changes", "broke")
+    assert models.requests == []
+    _no_scratch_left(change)
+
+
+def _on_base_run(monkeypatch, action):
+    """Run ``action()`` when check 1's judgement makes its base run (after the run)."""
+    real = R.verify.run
+
+    def run(cmd, cwd, *a, **kw):
+        res = real(cmd, cwd, *a, **kw)
+        if Path(kw.get("output_path", "")).name == "verify-base.log":
+            action()
+        return res
+
+    monkeypatch.setattr(R.verify, "run", run)
+
+
+def test_cancel_during_check_1_judgement_hands_over_not_broke(make_pr, run, monkeypatch):
+    blame.BASE_RUNS.clear()
+    change = make_pr(GOOD, base={**BASE_FILES, **ENV_BROKEN})
+    cancel = threading.Event()
+    _on_base_run(monkeypatch, cancel.set)
+    out = run(change, cancel=cancel)
+    assert out.tests.status == "timed_out"
+    assert out.verdict == "handed_to_user" and out.tag is None
+    _no_scratch_left(change)
+
+
+def test_check_1_budget_used_up_by_the_base_run_hands_over(make_pr, run, monkeypatch):
+    blame.BASE_RUNS.clear()
+    change = make_pr(GOOD, base={**BASE_FILES, **ENV_BROKEN})
+    offset = [0.0]
+    _on_base_run(monkeypatch, lambda: offset.__setitem__(0, 500.0))
+    out = run(change, timeout=10_000, check_timeout=60, clock=lambda: time.monotonic() + offset[0])
+    assert out.tests.status == "timed_out"
+    assert "ran out of time" in out.tests.reason
+    assert out.verdict == "handed_to_user" and out.tag is None
+    _no_scratch_left(change)
+
+
+def test_check_1_cached_base_timeout_with_a_real_failure_is_broke(make_pr, run, monkeypatch):
+    blame.BASE_RUNS.clear()
+    change = make_pr(BROKEN, base={**BASE_FILES, **ENV_BROKEN})
+    real = R.verify.run
+
+    def run_(cmd, cwd, *a, **kw):
+        res = real(cmd, cwd, *a, **kw)
+        if Path(kw.get("output_path", "")).name == "verify-base.log":
+            return dataclasses.replace(res, timed_out=True, exit_code=None, passed=False)
+        return res
+
+    monkeypatch.setattr(R.verify, "run", run_)
+    for _ in range(2):  # the second review reads the cached base timeout
+        out = run(change)
+        assert (out.verdict, out.tag) == ("request_changes", "broke")
+        assert out.tests.status == "failed"
+    _no_scratch_left(change)
+
+
+def test_check_1_base_scratch_is_removed_when_its_run_raises(make_pr, run, monkeypatch):
+    blame.BASE_RUNS.clear()
+    change = make_pr(GOOD, base={**BASE_FILES, **ENV_BROKEN})
+    seen: list[Path] = []
+    real = R.verify.run
+
+    def run_(cmd, cwd, *a, **kw):
+        if Path(kw.get("output_path", "")).name == "verify-base.log":
+            seen.append(Path(cwd))
+            raise RuntimeError("sandbox-exec died")
+        return real(cmd, cwd, *a, **kw)
+
+    monkeypatch.setattr(R.verify, "run", run_)
+    out = run(change)
+    assert seen and seen[0].name.endswith("-vbase")
+    assert not seen[0].exists()  # removed at once, not only at cleanup
+    assert (out.verdict, out.tag) == ("request_changes", "broke")  # could not tell
+    _no_scratch_left(change)
+
+
+def test_check_1_judge_is_skipped_when_the_budget_cannot_fit_a_full_run(tmp_path):
+    now = [0.0]
+    change = SimpleNamespace(base_sha="b" * 40, mirror=SimpleNamespace(repo="acme/x"))
+    run_state = R._Run(clock=lambda: now[0], timeout=1000.0, cancel=None, change=change)
+    try:
+        cmd = R.verify.VerifyCommand.of([sys.executable, "-m", "pytest"], "python")
+        judge = run_state.tests_judge(tmp_path, cmd, deadline=10.0)
+        now[0] = 4.0  # 6 s left, the first run took 8 s: a confirmation would not fit
+        res = R.verify.VerifyResult(False, 2, 1, tmp_path / "v.log", 1, False, 8.0, "pytest")
+        assert judge(res) is None  # not eligible (no named failures): stays broke
+        assert run_state.scratches == []  # no base worktree was made
+        # an eligible failure (plain pytest, exit 1, named) hands over instead
+        (tmp_path / "v.log").write_text(
+            "FAILED tests/test_env.py::test_ps - PermissionError: ps\n"
+            "===== 1 failed, 1 passed in 8.00s =====\n"
+        )
+        verdict = judge(res)
+        assert verdict.timed_out and not verdict.cleared
+        assert run_state.scratches == []
+    finally:
+        run_state.cleanup()
+
+
+def test_slow_eligible_suite_hands_over_slow_ineligible_stays_broke(tmp_path):
+    repo = tmp_path / "r"
+    (repo / "tests").mkdir(parents=True)
+    (repo / "tests" / "test_env.py").write_text(ENV_BROKEN["tests/test_env.py"])
+    (repo / "tests" / "test_ok.py").write_text("def test_ok():\n    pass\n")
+    cmd = R.verify.VerifyCommand.of(
+        [sys.executable, "-m", "pytest", "-pno:cacheprovider"], "python"
+    )
+    change = SimpleNamespace(base_sha="b" * 40, mirror=SimpleNamespace(repo="acme/x"))
+    for eligible in (True, False):
+        run_state = R._Run(clock=lambda: 0.0, timeout=1000.0, cancel=None, change=change)
+        try:
+            # deadline 0: no budget is left for a confirmation run
+            judge = run_state.tests_judge(repo, cmd if eligible else cmd_x(cmd), 0.0, [])
+            c = cmd if eligible else cmd_x(cmd)
+            check = C.check_tests(repo, c, timeout=60, output_path=tmp_path / "v.log", judge=judge)
+            assert check.status == ("timed_out" if eligible else "failed"), eligible
+            assert run_state.scratches == []
+        finally:
+            run_state.cleanup()
+
+
+def cmd_x(cmd):
+    """The same command with ``-x``: never eligible for judging."""
+    return R.verify.VerifyCommand.of([*cmd.argv, "-x"], "python")
+
+
+def test_check_1_judge_gets_the_change_files(tmp_path, monkeypatch):
+    seen = {}
+    monkeypatch.setattr(R.blame, "judge", lambda *a, **kw: seen.update(kw))
+    change = SimpleNamespace(base_sha="b" * 40, mirror=SimpleNamespace(repo="acme/x"))
+    run_state = R._Run(clock=lambda: 0.0, timeout=1000.0, cancel=None, change=change)
+    try:
+        cmd = R.verify.VerifyCommand.of([sys.executable, "-m", "pytest"], "python")
+        judge = run_state.tests_judge(tmp_path, cmd, 100.0, ["calc/ops.py", "conftest.py"])
+        res = R.verify.VerifyResult(False, 2, 1, tmp_path / "v.log", 1, False, 1.0, "pytest")
+        judge(res)
+        assert seen["changed_files"] == ["calc/ops.py", "conftest.py"]
+    finally:
+        run_state.cleanup()
+
+
+def test_check_1_judge_error_leaves_the_failure_standing(tmp_path):
+    repo = tmp_path / "r"
+    (repo / "tests").mkdir(parents=True)
+    (repo / "tests" / "test_env.py").write_text(ENV_BROKEN["tests/test_env.py"])
+    called = []
+    cmd = R.verify.VerifyCommand.of([sys.executable, "-m", "pytest", "-q"], "python")
+
+    def judge(res):
+        called.append(res)
+        raise RuntimeError("judge broke")  # an error in it never passes the check
+
+    check = C.check_tests(repo, cmd, timeout=60, output_path=tmp_path / "v.log", judge=judge)
+    assert check.status == "failed" and len(called) == 1
 
 
 def test_coverage_unknown_when_target_env_lacks_coverage(make_pr, run, models):
