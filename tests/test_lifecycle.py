@@ -470,6 +470,37 @@ def test_label_reapplied_after_drop_starts_a_new_ticket(env: Driver):
     assert cols == ["dropped", "todo"]
 
 
+def test_label_removed_and_reapplied_between_polls_restarts_the_ticket(env: Driver):
+    env.gh.apply_label(REPO, 1, "agent", by=ME)
+    env.poll()
+    env.handle(AttemptStarted(env.ticket().id))
+    first = env.ticket().id
+    env.gh.remove_label_as(REPO, 1, "agent", by=ME)
+    env.gh.apply_label(REPO, 1, "agent", by=ME)  # back on before the next poll
+    assert kinds(env.poll()) == ["AgentLabelRemoved", "TicketRequested"]
+    tickets = env.store.tickets_for_issue(REPO, 1)
+    assert [t.column for t in tickets] == ["dropped", "todo"]
+    assert tickets[0].id == first and tickets[1].id != first
+    assert env.poll() == []  # the new labeled event is recorded: no third ticket
+
+
+def test_label_reapplied_by_a_stranger_between_polls_changes_nothing(env: Driver):
+    env.gh.apply_label(REPO, 1, "agent", by=ME)
+    env.poll()
+    env.gh.remove_label_as(REPO, 1, "agent", by=STRANGER)
+    env.gh.apply_label(REPO, 1, "agent", by=STRANGER)
+    assert env.poll() == []
+    assert [t.column for t in env.store.tickets_for_issue(REPO, 1)] == ["todo"]
+
+
+def test_another_label_on_an_open_ticket_does_not_restart_it(env: Driver):
+    env.gh.apply_label(REPO, 1, "agent", by=ME)
+    env.poll()
+    env.gh.apply_label(REPO, 1, "bug", by=ME)  # the issue changed, the request did not
+    assert "AgentLabelRemoved" not in kinds(env.poll())
+    assert [t.column for t in env.store.tickets_for_issue(REPO, 1)] == ["todo"]
+
+
 def test_issue_edited_after_ticket_created(env: Driver):
     env.gh.apply_label(REPO, 1, "agent", by=ME)
     env.poll()

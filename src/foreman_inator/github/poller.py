@@ -98,6 +98,10 @@ Edge cases (decisions, todo #11)
 * ``agent`` re-applied after the ticket was dropped or done → a new ticket, because the
   labeled event id differs from ``agent:<n>``. Reopening an issue without re-labeling
   does not start a new ticket (same labeled event).
+* ``agent`` removed and re-applied by an allowed user while the ticket is open, both
+  between two polls (so the label never looked gone) → ``AgentLabelRemoved`` for the
+  open ticket, then ``TicketRequested`` from the new labeled event: the same as when a
+  poll had fallen in the gap. Not for one side of an ``ab:pair``.
 * Issue edited after the ticket was created → ``IssueEdited`` (the next attempt uses the
   new text; a running attempt is not interrupted).
 * Review on a commit that is not the PR head → ``ReviewSubmitted(on_head=False)``, which
@@ -514,8 +518,33 @@ class Poller:
                     out.append(AgentLabelRemoved(repo, n, ticket_id=t.id, removed_by=remover or ""))
                     return
             applied = _applied_labels(events, issue.labels)
+            if self._relabeled(repo, t, issue, applied):
+                # Removed and applied again between two polls: the label never looked
+                # gone, but it is a new request. Drop this ticket and start a new one,
+                # as the two polls would have if one had fallen in the gap.
+                by = applied[self.agent_label.lower()].actor or ""
+                out.append(AgentLabelRemoved(repo, n, ticket_id=t.id, removed_by=by))
+                self._maybe_request(api, repo, issue, out)
+                return
         self._side_events(api, repo, t, pr, issue, events, applied, out)
         self._pair_label_added(repo, t, pair, applied, out)
+
+    def _relabeled(
+        self, repo: str, t: Ticket, issue: Issue, applied: dict[str, IssueEvent]
+    ) -> bool:
+        """An allowed user applied ``agent`` again while this ticket was open: the label is
+        on, from a labeled event other than the one the ticket was created from
+        (``agent:<n>``). Never for a ticket with no recorded labeled event, a closed
+        issue, or a label someone else applied."""
+        label_ev = applied.get(self.agent_label.lower())
+        made_from = self.store.get_cursor(repo, agent_cursor(t.issue_number))
+        return (
+            label_ev is not None
+            and made_from is not None
+            and str(label_ev.id) != made_from
+            and issue.state == "open"
+            and self._allowed(label_ev.actor)
+        )
 
     def _pair_label_added(
         self,
