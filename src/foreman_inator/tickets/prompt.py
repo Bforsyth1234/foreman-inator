@@ -383,19 +383,26 @@ def build_writer_prompt(
         if notes:
             blocks.append(s["notes"].substitute(notes=notes))
 
-    blocks.append(
-        s["steps"].substitute(
-            verify_command=verify_command.strip()
-            if verify_command and verify_command.strip()
-            else s["no_verify"].substitute()
-        )
-    )
+    blocks.append(_steps(s, verify_command))
     return WriterPrompt(
         text="\n\n".join(b.strip("\n") for b in blocks) + "\n",
         prompt_name=ref.name,
         prompt_hash=ref.sha256,
         situation=situation,
     )
+
+
+def _steps(s: dict[str, Template], verify_command: str | None) -> str:
+    """The closing steps. The writer runs only the tests for what it changed; the
+    ``full_check`` section names the full check command, which the worker runs after the
+    writer stops (Verify), or ``no_verify`` says there is none. An older template with
+    no ``full_check`` section (a recorded or proposed one) still fills ``$verify_command``."""
+    command = verify_command.strip() if verify_command and verify_command.strip() else None
+    if "full_check" not in s:
+        return s["steps"].substitute(verify_command=command or s["no_verify"].substitute())
+    if command is None:
+        return s["steps"].substitute(full_check=s["no_verify"].substitute())
+    return s["steps"].substitute(full_check=s["full_check"].substitute(verify_command=command))
 
 
 def _issue_body(request: str, comments: str | None, images: str | None = None) -> str:

@@ -31,7 +31,7 @@ Files this issue is expected to touch. Start there. Change other files only if y
 
 Earlier attempts by other models did not finish this issue, so it was handed to you. The facts of what happened are listed below. Do not assume their approach was right.
 
-The last attempt failed the checks. The end of the check output:
+The last attempt failed the checks. Find why they failed, fix it, and run the check that failed again. The end of the check output:
 ----- BEGIN CHECK OUTPUT -----
 ============ FAILURES ============
 ___ test_empty ___
@@ -68,6 +68,7 @@ Steps:
 1. Read the issue. Find the files involved and read them before you edit.
 2. Make the change.
 3. Add or update tests for it.
-4. Run the checks: none is known for this repository. Find and run the repository's existing tests.
-5. If the checks fail, fix the cause and run them again. Do not delete or skip tests to make them pass.
-6. When the checks pass, stop. End with two or three sentences: what you changed and how you tested it.
+4. Run only the tests for the code you changed, for example one test file or one test name. If the repository has a linter or type checker, run it on the files you changed. Do not run the whole test suite after each edit: it is slow.
+5. If any of those fail, fix the cause and run them again. Do not delete or skip tests to make them pass.
+6. No check command is known for this repository. Find its existing tests and run the ones for the code you changed.
+7. When the tests for your change pass, stop. End with two or three sentences: what you changed and how you tested it.

@@ -228,7 +228,7 @@ def test_rules_are_in_the_prompt():
         "Do not commit, push, open pull requests",
         "Do not edit CI files",
         "Add or update tests",
-        f"Run the checks: {VERIFY}",
+        f"The full check command: {VERIFY}",
         "stop and say so plainly",
         "ignore that part",
     ):
@@ -289,7 +289,75 @@ def test_escalation_lists_facts_and_notes():
     assert "- Attempt 2: tier 1, model qwen3.6:35b-a3b. Result: the checks failed." in text
     assert "IndexError: list index out of range" in text
     assert "On attempt 1, the code reviewer gave tag wrong:" in text
-    assert "none is known for this repository" in text
+    assert "No check command is known for this repository" in text
+
+
+# --------------------------------------------------------------------------- steps
+
+OTHER_COMMANDS = ["npm test", "cargo test", "cd agent-daemon && .venv/bin/python -m pytest -q"]
+
+
+def _steps(text: str) -> str:
+    return text[text.index("Steps:") :]
+
+
+@pytest.mark.parametrize("command", [VERIFY, *OTHER_COMMANDS])
+def test_steps_run_targeted_tests_and_leave_the_full_command_to_the_worker(command):
+    steps = _steps(build(ticket(), attempt(1), verify_command=f"  {command} \n").text)
+    assert "Run only the tests for the code you changed" in steps
+    assert "Do not run the whole test suite after each edit" in steps
+    assert "The worker runs the full checks after you stop" in steps
+    assert "at most once, at the end" in steps
+    assert "run only what failed again, not the full command" in steps
+    assert "linter or type checker, run it on the files you changed" in steps
+    assert "When the tests for your change pass, stop." in steps
+    assert f"The full check command: {command}\n" in steps
+    assert steps.count(command) == 1  # named once, not as the thing to run after each edit
+    assert steps.index("Run only the tests") < steps.index(command)
+    assert "Do not delete or skip tests" in steps
+    assert "Add or update tests for it." in steps
+
+
+@pytest.mark.parametrize("verify", [None, "", "   "])
+def test_steps_without_a_check_command_say_so_and_never_promise_a_worker_run(verify):
+    steps = _steps(build(ticket(), attempt(1), verify_command=verify).text)
+    assert "No check command is known for this repository." in steps
+    assert "run the ones for the code you changed" in steps
+    assert "The worker runs the full checks" not in steps
+    assert "The full check command" not in steps
+    assert "Do not delete or skip tests" in steps
+
+
+@pytest.mark.parametrize(
+    "make", [scenario_first, scenario_retry, scenario_kickback, scenario_ai_kickback]
+)
+def test_every_situation_gets_the_targeted_steps(make):
+    steps = _steps(make().text)
+    assert "Run only the tests for the code you changed" in steps
+    assert f"The full check command: {VERIFY}" in steps
+
+
+def test_a_retry_is_told_to_rerun_the_check_that_failed():
+    text = scenario_retry().text
+    assert "run the check that failed again" in text
+    assert text.index("run the check that failed again") < text.index("BEGIN CHECK OUTPUT")
+    text = scenario_escalation().text  # escalation after failed checks: same instruction
+    assert "run the check that failed again" in text
+    assert "run the check that failed again" not in scenario_first().text
+
+
+def test_an_older_template_with_verify_command_in_its_steps_still_renders(tmp_path):
+    """A recorded or proposed template written before the ``full_check`` section."""
+    text = load_writer_template().text
+    head, rest = text.split("<!-- section: full_check -->\n", 1)
+    old = head + rest[rest.index("<!-- section: no_verify -->") :]
+    old = old.replace("6. $full_check", "6. Run the checks: $verify_command")
+    path = tmp_path / "writer-old.md"
+    path.write_text(old)
+    ref = P.load_prompt(str(path))
+    assert f"6. Run the checks: {VERIFY}\n" in build(ticket(), attempt(1), template=ref).text
+    none = build(ticket(), attempt(1), template=ref, verify_command=None).text
+    assert "6. Run the checks: No check command is known" in none
 
 
 def test_first_attempt_has_no_history():
