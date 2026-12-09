@@ -75,10 +75,13 @@ Step by step:
 4. **Write.** The worker makes a git worktree on `fman/issue-<n>/a<attempt>`,
    builds the writer prompt (the issue, the repo's `AGENTS.md` or `CLAUDE.md`,
    earlier notes and check output), and starts one `opencode serve` for the
-   attempt. OpenCode runs under the sandbox and reaches models only through
-   the worker's proxy. Once the attempt has used 70% of its per-attempt
-   budget, the proxy adds a short note after the conversation on each of its
-   model calls, telling it to finish the change, remove temporary code, run
+   attempt. The prompt tells the writer to run only the tests (and any linter
+   or type checker) for the code it changed. Running the full check command is
+   optional, at most once at the end, since the worker runs it in Verify.
+   OpenCode runs under the sandbox and reaches models only through the
+   worker's proxy. Once the attempt has used 70% of its per-attempt budget,
+   the proxy adds a short note after the conversation on each of its model
+   calls, telling it to finish the change, remove temporary code, run
    only the tests for the files it changed and stop; OpenCode's own
    conversation never holds the note. When one of its model calls is refused
    at the per-attempt budget, the worker ends the writer then, as it does at

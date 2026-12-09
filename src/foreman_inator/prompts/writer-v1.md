@@ -44,7 +44,7 @@ $owned_files
 This is the first attempt at this issue.
 
 <!-- section: retry -->
-A previous attempt at this issue failed the checks. Find why the checks failed and fix it. The end of the check output:
+A previous attempt at this issue failed the checks. Find why they failed, fix it, and run the check that failed again. The end of the check output:
 ----- BEGIN CHECK OUTPUT -----
 $failure_output
 ----- END CHECK OUTPUT -----
@@ -80,7 +80,7 @@ This issue's change was already written and passed its checks, but the base bran
 Earlier attempts by other models did not finish this issue, so it was handed to you. The facts of what happened are listed below. Do not assume their approach was right.
 
 <!-- section: escalation_failure -->
-The last attempt failed the checks. The end of the check output:
+The last attempt failed the checks. Find why they failed, fix it, and run the check that failed again. The end of the check output:
 ----- BEGIN CHECK OUTPUT -----
 $failure_output
 ----- END CHECK OUTPUT -----
@@ -122,12 +122,16 @@ Steps:
 1. Read the issue. Find the files involved and read them before you edit.
 2. Make the change.
 3. Add or update tests for it.
-4. Run the checks: $verify_command
-5. If the checks fail, fix the cause and run them again. Do not delete or skip tests to make them pass.
-6. When the checks pass, stop. End with two or three sentences: what you changed and how you tested it.
+4. Run only the tests for the code you changed, for example one test file or one test name. If the repository has a linter or type checker, run it on the files you changed. Do not run the whole test suite after each edit: it is slow.
+5. If any of those fail, fix the cause and run them again. Do not delete or skip tests to make them pass.
+6. $full_check
+7. When the tests for your change pass, stop. End with two or three sentences: what you changed and how you tested it.
+
+<!-- section: full_check -->
+The worker runs the full checks after you stop, so run them yourself at most once, at the end, and only if they are quick or your change touches many files. If that run fails, fix the cause and run only what failed again, not the full command. The full check command: $verify_command
 
 <!-- section: no_verify -->
-none is known for this repository. Find and run the repository's existing tests.
+No check command is known for this repository. Find its existing tests and run the ones for the code you changed.
 
 <!-- section: by_user -->
 the repository owner
