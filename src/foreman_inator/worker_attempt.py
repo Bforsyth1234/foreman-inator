@@ -130,6 +130,14 @@ class _Cancelled(Exception):
     pass
 
 
+class _Stalled(_Cancelled):
+    """The writer's session ended on a model reply that stalled (no output at all,
+    ``ModelProxy.last_call_stalled``). The attempt is set aside (``superseded``) like one
+    cut short by a crash: the policy re-runs it on the same model, at most
+    ``MAX_INTERRUPTED`` times per ticket, and it never counts against the model or moves
+    the ticket up the ladder."""
+
+
 class AttemptSteps:
     # Provided by Worker.
     store: Any
@@ -365,6 +373,15 @@ class AttemptSteps:
             att, passed, vr, diff = self._run_attempt(
                 ticket, att, wt, endpoint, cmd, cancel, conflicted=conflicted, template=template
             )
+        except _Stalled:
+            log.warning(
+                "ticket %d: attempt %d ended on a %s reply that stalled (no output); set "
+                "aside, to re-run on the same model",
+                ticket.id,
+                att.id,
+                att.model,
+            )
+            return None
         except _Cancelled:
             log.info("ticket %d: attempt %d cancelled; marked superseded", ticket.id, att.id)
             return None
@@ -539,6 +556,12 @@ class AttemptSteps:
                 raise
             if cancel.is_set() or getattr(result, "cancelled", False):
                 self._supersede(att, rec)
+            if result.finished and self._stalled(att.id):
+                self.store.finish_attempt(att.id, "superseded")
+                span.set_attribute("attempt.outcome", "superseded")
+                span.set_attribute("attempt.stopped_reason", "model_stalled")
+                rec.close("superseded", stopped_reason="model_stalled")
+                raise _Stalled
             head = wt.commit_all(
                 f"foreman-inator: issue #{ticket.issue_number}, attempt {att.id}\n\n"
                 f"Model {endpoint.name} (tier {att.tier}). Refs #{ticket.issue_number}."
@@ -725,6 +748,11 @@ class AttemptSteps:
         usage adds to the row)."""
         a = self.store.get_attempt(attempt_id)
         return int(a.tokens_in or 0) + int(a.tokens_out or 0)
+
+    def _stalled(self, attempt_id: int) -> bool:
+        """The proxy saw the attempt's last writer call stall (``_Stalled``)."""
+        check = getattr(self.proxy, "last_call_stalled", None)
+        return bool(check(attempt_id)) if check is not None else False
 
     def _supersede(self, att: Attempt, rec: Any) -> None:
         self.store.finish_attempt(att.id, "superseded")

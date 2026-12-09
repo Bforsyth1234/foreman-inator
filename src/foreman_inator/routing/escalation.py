@@ -317,7 +317,8 @@ def next_step(
         cut = sum(a.outcome == "superseded" for a in attempts)
         if cut > MAX_INTERRUPTED:
             return HandToUser(
-                f"{FLAG_INTERRUPTED}: {cut} attempts were cut short by a crash or shutdown"
+                f"{FLAG_INTERRUPTED}: {cut} attempts were cut short by a crash, a shutdown "
+                "or a model reply that stalled"
             )
         return Retry(last.trigger, here.tier, "re-run after an interrupted attempt", here.model)
 

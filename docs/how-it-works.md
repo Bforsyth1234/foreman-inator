@@ -128,6 +128,9 @@ The rules, counted per rung:
 - Up from the last rung: hand-over. The PR is marked ready if its last change
   passed its checks and CI; otherwise it stays a draft.
 - An attempt cut short by a crash or restart is rerun, at most 3 times per ticket.
+  So is one whose session ended on a model reply that stalled with no output at all
+  (the response stream was cut off before a single token): it is set aside on the same
+  model, does not count against that model, and does not move the ticket up a tier.
 
 Every configured writer model is a rung. With the default config the ladder is
 Inkling 2 Mini, GLM, Claude Opus, Claude Fable (tier 2 is GLM, an open-weights

@@ -950,6 +950,9 @@ class ModelProxy:
         self.fallback = fallback
         self.chat_local_wait_seconds = float(chat_local_wait_seconds)
         self._wait_lock = threading.Lock()
+        # Attempt id -> whether its latest writer call stalled (see `last_call_stalled`).
+        self._stalled: dict[int, bool] = {}
+        self._stalled_lock = threading.Lock()
         self._client: httpx.AsyncClient | None = None
         self._server: uvicorn.Server | None = None
         self._thread: threading.Thread | None = None
@@ -1087,6 +1090,19 @@ class ModelProxy:
     def url(self) -> str:
         """``http://127.0.0.1:<port>`` (the real port once started)."""
         return f"http://{self.host}:{self.port}"
+
+    def last_call_stalled(self, attempt_id: int) -> bool:
+        """Whether the attempt's latest writer call stalled: its response stream ended
+        before it was complete (the client gave up waiting or the upstream dropped it)
+        with no output at all: no text, no tool call, 0 output tokens. Seen live with GLM
+        (issue 123, attempts 156 and 157): OpenCode then ends the session as if the model
+        were done, and the attempt looks like a writer that changed nothing."""
+        with self._stalled_lock:
+            return self._stalled.get(attempt_id, False)
+
+    def _note_call(self, attempt_id: int, *, stalled: bool) -> None:
+        with self._stalled_lock:
+            self._stalled[attempt_id] = stalled
 
     def base_url(self, attempt_id: int, *, bucket: Bucket = "live") -> str:
         """The OpenAI base URL (ends in ``/v1``) for a writer attempt."""
@@ -1799,6 +1815,10 @@ class _Call:
                 log.warning(
                     "proxy: usage for attempt %s not stored: %s", ctx.attempt_id, exc.__class__
                 )
+
+        if ctx.counts_toward_attempt and self.rest != "embeddings":
+            stalled = not complete and tokens_out == 0 and not text and not tee.calls()
+            self.proxy._note_call(ctx.attempt_id, stalled=stalled)  # type: ignore[arg-type]
 
         record = CallUsage(
             context=ctx,

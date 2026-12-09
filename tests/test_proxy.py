@@ -474,6 +474,35 @@ def test_start_stop_and_disconnect_mid_stream(fake, spans, tmp_path, caplog):
     assert errors == [], [r.getMessage() for r in errors]
 
 
+def _abandon_after_first_chunk(base: str) -> None:
+    with (
+        httpx.Client(timeout=5) as c,
+        c.stream("POST", f"{base}/chat/completions", json=chat(stream=True)) as r,
+    ):
+        next(r.iter_raw())
+
+
+def test_last_call_stalled_is_a_cut_off_reply_with_no_output(fake, spans):
+    """Seen live (issue 123): GLM sent nothing for minutes, OpenCode gave up on the
+    stream and ended the session as if the model were done. The proxy says so; a
+    finished reply or another attempt's call does not."""
+    fake.hold_stream = threading.Event()
+    proxy = ModelProxy(MODELS, transport=fake.transport, port=0)
+    with proxy:
+        base = proxy.base_url(21)
+        assert proxy.last_call_stalled(21) is False  # no call yet
+        fake.queue_reply("", tokens=(40, 0))
+        _abandon_after_first_chunk(base)
+        assert _wait_for(lambda: proxy.last_call_stalled(21)), "stall not seen"
+        assert proxy.last_call_stalled(22) is False
+        fake.hold_stream.set()
+        fake.hold_stream = None
+        fake.queue_reply("done", tokens=(5, 2))
+        with httpx.Client(timeout=5) as c:
+            c.post(f"{base}/chat/completions", json=chat()).raise_for_status()
+        assert _wait_for(lambda: not proxy.last_call_stalled(21)), "a finished reply resets it"
+
+
 def _partial_rows(rec) -> list[dict]:
     with rec.partial_path.open() as fh:
         return [json.loads(line) for line in fh if line.strip()]
