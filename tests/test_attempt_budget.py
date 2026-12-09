@@ -73,13 +73,15 @@ def handover_comments(env: Env, n: int) -> list[str]:
 
 
 def call(spend: Spend, store: Store, ep: ModelEndpoint, c: CallContext, cost: float,
-         tokens_in: int = 0) -> bool:  # fmt: skip
+         tokens_in: int = 0, tokens_cached: int = 0) -> bool:  # fmt: skip
     """One call as the proxy makes it: estimate, then usage on the attempt row, then the
     actual (estimate == actual cost)."""
     if not spend.hook(ep, cost, c, phase="estimate"):
         return False
     if c.review_id is None:
-        store.add_attempt_usage(c.attempt_id, tokens_in=tokens_in, cost_usd=cost)
+        store.add_attempt_usage(
+            c.attempt_id, tokens_in=tokens_in, cost_usd=cost, tokens_cached=tokens_cached
+        )
     spend.hook(ep, cost, c, phase="actual")
     return True
 
@@ -127,9 +129,30 @@ def test_local_attempt_stops_at_its_input_token_limit(store):
     got = [call(spend, store, LOCAL, ctx(aid), 0.0, tokens_in=100_000) for _ in range(4)]
     assert got == [True, True, True, False]  # 300,000 >= 250,000 before the 4th call
     stop = spend.budget_stop(aid)
-    assert stop is not None and stop.detail == "sent 300,000 input tokens of 250,000"
+    assert stop is not None and stop.detail == "sent 300,000 uncached input tokens of 250,000"
     assert stop.flag_reason.startswith(FLAG_ATTEMPT_BUDGET)
     assert store.spend_total("live", since=SINCE) == 0  # local writes no ledger row
+
+
+def test_cached_input_does_not_count_toward_the_input_token_limit(store):
+    """A writer re-sends its whole conversation on every call. The part the provider
+    reads from its prompt cache is the same text again, so only the rest is counted: 20
+    calls of 180,000 tokens (3.6M sent) with 10,000 new each stay under a 250,000 limit
+    that the total passed on the second call."""
+    spend = Spend(store, Config(), attempt_max_input_tokens_cloud=250_000)
+    aid = attempt(store)
+    sent = [
+        call(spend, store, CLOUD, ctx(aid), 0.0, tokens_in=180_000, tokens_cached=170_000)
+        for _ in range(20)
+    ]
+    assert all(sent) and spend.budget_stop(aid) is None
+    a = store.get_attempt(aid)
+    assert (a.tokens_in, a.tokens_cached) == (3_600_000, 3_400_000)  # the row keeps both
+    # The uncached part is still limited: 200,000 so far, and one cache miss passes it.
+    assert call(spend, store, CLOUD, ctx(aid), 0.0, tokens_in=180_000, tokens_cached=64)
+    assert not call(spend, store, CLOUD, ctx(aid), 0.0, tokens_in=180_000, tokens_cached=170_000)
+    stop = spend.budget_stop(aid)
+    assert stop is not None and stop.detail == "sent 379,936 uncached input tokens of 250,000"
 
 
 def test_limits_are_off_by_default_and_the_day_cap_still_pauses(store):
@@ -257,11 +280,16 @@ def test_local_writer_stops_at_the_input_token_limit(tmp_path: Path):
         e.once(keeps_answering())
         (a,) = e.attempts(n)
         assert (a.tier, a.outcome, a.end_reason) == (1, "failed_checks", "budget")
-        assert a.tokens_in == 300_000 and a.end_detail == "sent 300,000 input tokens of 250,000"
+        assert (
+            a.tokens_in == 300_000
+            and a.end_detail == "sent 300,000 uncached input tokens of 250,000"
+        )
         e.once(keeps_answering())
         e.once(keeps_answering())
         assert len(e.attempts(n)) == 1
-        assert e.ticket(n).flag_reason.startswith("attempt_budget: sent 300,000 input tokens")
+        assert e.ticket(n).flag_reason.startswith(
+            "attempt_budget: sent 300,000 uncached input tokens"
+        )
         assert len(handover_comments(e, n)) == 1
     finally:
         e.close()
@@ -344,13 +372,16 @@ def test_a_budget_stopped_writer_whose_change_passes_is_not_handed_over(tmp_path
         e.once(refused)
         (a,) = e.attempts(n)
         assert a.tests_passed and a.outcome != "failed_checks"
-        assert (a.end_reason, a.end_detail) == ("budget", "sent 300,000 input tokens of 250,000")
+        assert (a.end_reason, a.end_detail) == (
+            "budget",
+            "sent 300,000 uncached input tokens of 250,000",
+        )
         t = e.ticket(n)
         assert t.flag_reason is None and handover_comments(e, n) == []
         assert t.pr_number is not None and e.review_calls == 1
         body = pr_body(e, n)
         assert (
-            "stopped by the per-attempt budget (sent 300,000 input tokens of 250,000) "
+            "stopped by the per-attempt budget (sent 300,000 uncached input tokens of 250,000) "
             + CUT_OFF_LINE
         ) in body
     finally:
@@ -428,7 +459,7 @@ def aborts(e: Env) -> list[str]:
     return [c["path"] for c in e.oc.calls() if c["path"].endswith("/abort")]
 
 
-DETAIL = "sent 300,000 input tokens of 250,000"
+DETAIL = "sent 300,000 uncached input tokens of 250,000"
 
 
 def test_a_writer_ended_at_its_budget_with_a_passing_change_goes_on_to_review(tmp_path):
@@ -603,7 +634,7 @@ def test_a_writer_past_70_percent_of_its_budget_is_told_to_wrap_up(tmp_path):
                   if r.json["messages"][0]["content"] == "x" * 300_000]  # fmt: skip
         assert [len(m) for m in writer] == [1, 1, 1, 2]
         assert writer[3][1] == {"role": "user", "content": NOTICE.format(
-            usage="300,000 of 400,000 input tokens, 75%")}  # fmt: skip
+            usage="300,000 of 400,000 uncached input tokens, 75%")}  # fmt: skip
         others = [r for r in e.models.requests if r.json["messages"] not in writer]
         assert others and all("foreman-inator worker" not in str(r.json) for r in others)
     finally:
