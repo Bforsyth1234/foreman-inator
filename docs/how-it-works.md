@@ -173,8 +173,32 @@ handed to you unreviewed. The five checks, cheapest first:
 1. Run the tests and build in the worktree. A failure sends the change back
    tagged `broke`; the rest are skipped.
 2. Measure test coverage of the changed lines (with `coverage` in the target
-   repo's environment) and flag new functions no test runs. When coverage
-   cannot be measured it is recorded as unknown, not guessed.
+   repo's environment) and flag new functions no test runs. The test suite
+   runs once more under coverage with the reviewer's own coverage config, which
+   also measures Python processes the tests start (pytest-xdist workers and
+   `multiprocessing` pools included; this needs coverage 7.10 or later) and keeps
+   every data file out of the worktree. The target's own exclusions, `omit`,
+   `include` and `concurrency` settings still apply (when the change edits a
+   coverage config file, `omit` and `include` are read from the base commit);
+   a new function in a file `omit`/`include` leave out is reported as advisory.
+   pytest-cov is turned off for this run unless the target already disables it.
+   Tests that check 1 set aside because they also fail at the base are left out
+   of it; if fewer tests then run than check 1 ran less those, untested-function
+   findings become advisory. The run gets what is left of the review minus a
+   reserve for checks 3 to 5 (twice the time of check 1's first test run plus 2
+   minutes); if it runs out, only check 2 is `timed_out`. When coverage cannot
+   be measured it is recorded as unknown, not guessed: coverage not installed,
+   the tests failing under coverage, or no test seen running under coverage
+   (every test file the change touched, or at least one test when it touched
+   none). A changed file no test imported from the worktree (`docs/conf.py`, a
+   script, or a package the tests import from an installed copy) is left out of
+   the figure and named; if that leaves nothing, the figure is unknown. New
+   functions with nothing to test (`@abstractmethod`, `@overload`, a body of only
+   `pass`, `...`, a docstring or `raise NotImplementedError`) are not flagged. A
+   new function that an executed test line calls or passes (by a name imported
+   from its module, or as an attribute of that module or of one of its classes)
+   but that coverage did not see run is only advisory: a child process killed
+   before it saved its data.
 3. Revert the source change in a scratch worktree, keep the new tests, and run
    them. Tests that still pass prove nothing (they are vacuous).
 4. Run the change when it can run on its own (a console script or `__main__`

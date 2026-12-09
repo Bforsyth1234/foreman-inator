@@ -57,6 +57,7 @@ fman = "foreman_inator.cli:app"
 
 [dependency-groups]
 dev = [
+    "coverage>=7.18.0",
     "pytest>=8",
     "pytest-timeout>=2.3",
     "pytest-xdist>=3.8.0",
