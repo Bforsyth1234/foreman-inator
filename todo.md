@@ -434,7 +434,7 @@ Deviations:
 
 ### Unscheduled (chat, 2026-11-26)
 
-#86 — Chat echoes the user's message back as a "model" reply before the real answer [ ] · Added: 2026-11-26 · Source: user (screenshot of `/chat/<id>`: "hello" → MODEL "hello" → MODEL "Hello! How can I help you today?"; "test" → MODEL "test") · GH #93
+#86 — Chat echoes the user's message back as a "model" reply before the real answer [~] live · fixed 2026-12-09 · Added: 2026-11-26 · Source: user (screenshot of `/chat/<id>`: "hello" → MODEL "hello" → MODEL "Hello! How can I help you today?"; "test" → MODEL "test") · GH #93
 Why: OpenCode publishes `message.part.updated` for the text part of the *user* message too. `runner/opencode.py` `parse_event` (~line 641) turns every non-synthetic text part into a `TextEvent` without looking at which message it belongs to, and `chat.py` `_on_event` (~line 1352) emits it as model `text`. The page then opens a "model" block holding the user's own words, and the real reply follows in a second block. The same echo likely lands in the turn's recording and reloaded transcript.
 DECISIONS (assistant, 2026-11-26):
 1. Fix in the chat engine, not the page: track message roles from `MessageEvent` (`message.updated` carries `role`) per session and drop `TextEvent`s whose `message_id` belongs to a `user` message. If a part can arrive before its `message.updated`, hold it until the role is known (drop it if the role is `user`).
@@ -446,7 +446,10 @@ Verify:
 ⚬ reloaded transcript (`GET /chat/<id>` after the turn) shows no echoed "model" block.
 ⚬ Non-vacuous: remove the role filter, the first test fails. pytest + ruff gate (rule 8).
 Live (user): send "hello" in a chat session; exactly one model block appears.
+Results (2026-12-09, GH #93): fixed in the chat engine as decided (`chat.py` `_on_event`): `_Live.roles` remembers each OpenCode message's role from its `message.updated` for the session; a text part of a `user` message is dropped, and one that arrives before its role is held (`_Turn.held`) until the role comes. Tests: `tests/test_chat_page.py` runs the real `ChatServer` on the fake `opencode` binary under the real `ChatManager` and page: "hello" gives one `user` event and one `text` event holding only the model's answer, and exactly one model block live and on the reloaded page, with the user's part after and before its `message.updated` (`Script(part_before_role=True)`, new in `tests/fakes/opencode.py`); `tests/test_chat_engine.py` covers both orders, the role remembered across turns, and that the hold loses no model text; `tests/test_opencode_driver.py` pins the writer's side (the attempt's final text is never the prompt, from the stored session or from the stream; its recording holds the prompt once, as `user`). Non-vacuous: with the role filter removed from `_on_event`, the four echo tests fail (`text "hello"` ahead of the answer). The terminal `fman chat` reads the same events, so it no longer echoes either.
 Deviations:
+⚬ The recording never had the echo: a chat recording's `llm` rows are written by the proxy (the model's real answers) and the driver writes no text rows. The echo lived in the event buffer alone (the live stream and the page on reload). So `runner/opencode.py` is unchanged: its role tracking (`handle_event`, `final_text` by role) already kept the prompt out of an attempt's final text, and a new test pins that.
+⚬ A held part whose role never arrives is shown at the turn's end, not dropped: only a part known to belong to a `user` message is dropped, because a dropped event stream can lose the model's `message.updated` too, and the page shows streamed `text` events, not `TurnResult.final_message`.
 
 ### Unscheduled (GLM Coding Plan quota, 2026-11-25)
 

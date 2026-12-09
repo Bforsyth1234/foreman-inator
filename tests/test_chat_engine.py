@@ -37,6 +37,7 @@ from foreman_inator.pr.publisher import body_ticket_id
 from foreman_inator.proxy.server import LocalSlots, ModelProxy
 from foreman_inator.runner.opencode import (
     ErrorEvent,
+    MessageEvent,
     TextEvent,
     ToolEvent,
     TurnResult,
@@ -84,9 +85,11 @@ def git(*args: str, cwd: Path, check: bool = True) -> str:
 class FakeTurn:
     """One turn of the fake server: an iterator of DriverEvents, ``result`` at the end.
 
-    Steps: ("say", text[, part]), ("llm",) one model call through the proxy,
-    ("edit", path, content), ("hang",) until aborted, ("tool", name, input), ("wait", event)
-    until the event is set (an abort does not end it: a thread outliving shutdown)."""
+    Steps: ("say", text[, part]) the model's text part (after its message.updated, as
+    OpenCode sends it), ("llm",) one model call through the proxy, ("edit", path, content),
+    ("hang",) until aborted, ("tool", name, input), ("wait", event) until the event is set
+    (an abort does not end it: a thread outliving shutdown), ("role", message, role) one
+    message.updated, ("part", message, part, text) one bare text part."""
 
     def __init__(self, server: FakeServer, text: str, model_id: str, steps: list[tuple]):
         self.server, self.text, self.model_id, self.steps = server, text, model_id, steps
@@ -106,7 +109,12 @@ class FakeTurn:
                     break
                 op = step[0]
                 if op == "say":
+                    yield MessageEvent(sid, "msg1", "assistant", False)
                     yield TextEvent(sid, "msg1", step[2] if len(step) > 2 else "p1", step[1])
+                elif op == "role":
+                    yield MessageEvent(sid, step[1], step[2], False)
+                elif op == "part":
+                    yield TextEvent(sid, step[1], step[2], step[3])
                 elif op == "llm":
                     url = config_proxy_url(srv.config) + "/chat/completions"
                     body = {"model": self.model_id, "messages": [{"role": "user", "content": "go"}]}
@@ -425,6 +433,47 @@ def test_a_turn_streams_events_and_records_usage(h: Harness, spans):
     (call,) = [s for s in spans.get_finished_spans() if s.name == "llm.call"]
     assert call.attributes["chat.id"] == 1 and call.attributes["chat.turn"] == 1
     assert call.context.trace_id == span.context.trace_id
+
+
+ECHO = [("role", "msg_u", "user"), ("part", "msg_u", "prt_u", "hello")]
+
+
+@pytest.mark.parametrize("echo", [ECHO, ECHO[::-1]], ids=["role_first", "part_first"])
+def test_the_users_own_message_is_never_shown_as_model_text(h: Harness, echo: list[tuple]):
+    """GH #93 (#86): OpenCode publishes a text part for the *user* message too, right
+    after (or, on a reordered stream, before) its message.updated. It never becomes a
+    ``text`` event, in either order, and the role is remembered for the session."""
+    mgr = h.manager()
+    mgr.start(REPO)
+    turn = h.run(mgr, 1, "hello", *echo, ("say", "Hello! How can I help you today?"))
+    assert turn.status == "finished"
+    assert of(mgr, 1, "user") == [{"text": "hello", "turn": 1}]
+    assert of(mgr, 1, "text") == [
+        {"part": "p1", "mode": "append", "text": "Hello! How can I help you today?"}
+    ]
+    later = h.run(mgr, 1, "test", ("part", "msg_u", "prt_u", "hello"), ("say", "Yes?"))
+    assert (later.seq, later.status) == (2, "finished")
+    assert [e["text"] for e in of(mgr, 1, "text")] == ["Hello! How can I help you today?", "Yes?"]
+
+
+def test_a_part_held_for_its_role_loses_no_model_text(h: Harness):
+    """The hold of #86: a part that arrives before its message's role is shown once the
+    role turns out to be the model's, in order; one whose role never comes is shown at
+    the turn's end (nothing says it is the user's)."""
+    mgr = h.manager()
+    mgr.start(REPO)
+    turn = h.run(
+        mgr, 1, "hi",
+        ("part", "msg_a", "p1", "Hel"), ("role", "msg_a", "assistant"),
+        ("part", "msg_a", "p1", "Hello"), ("part", "msg_b", "p2", "there"),
+    )  # fmt: skip
+    assert turn.status == "finished"
+    assert types(mgr, 1)[2:] == ["user", "status", "text", "text", "text", "status", "cost"]
+    assert of(mgr, 1, "text") == [
+        {"part": "p1", "mode": "append", "text": "Hel"},
+        {"part": "p1", "mode": "append", "text": "lo"},
+        {"part": "p2", "mode": "append", "text": "there"},
+    ]
 
 
 def test_a_second_message_while_busy_is_refused_and_abort_ends_the_turn(h: Harness):

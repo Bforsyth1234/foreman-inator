@@ -34,6 +34,7 @@ from foreman_inator.config import Config, ModelEndpoint, key_ref
 from foreman_inator.db.store import NotFoundError, Store
 from foreman_inator.metrics import chat_page, forms
 from foreman_inator.metrics.web import LoopbackHostOnly
+from foreman_inator.runner import opencode as oc
 from foreman_inator.tracing.recorder import chat_recording_path
 
 BASE = "http://127.0.0.1:8642"
@@ -548,3 +549,53 @@ def test_real_manager_streams_in_order_tier_change_applies_next_message_and_cost
     turns = h.store.list_chat_turns(1)
     assert [(t.tier, t.model) for t in turns] == [(1, "qwen-small"), (3, "claude")]
     assert h.store.get_chat_session(1).state == "discarded"
+
+
+@pytest.mark.parametrize("part_first", [False, True], ids=["role_first", "part_first"])
+def test_real_server_the_users_message_is_not_echoed_as_a_model_block(
+    h: Any, tmp_path: Path, part_first: bool
+):
+    """GH #93 (todo #86), its "done when": OpenCode publishes the user message's text part
+    too. Through the real ``ChatServer`` on the fake ``opencode`` binary, "hello" shows
+    exactly one model block, live (the event stream) and after a reload (the page),
+    whether the part follows or precedes its ``message.updated``."""
+    from fakes.opencode import FakeOpenCode, Script, say
+    from test_chat_engine import REPO as ENGINE_REPO
+
+    answer = "Hello! How can I help you today?"
+    fake = FakeOpenCode(tmp_path / "oc", Script([say(answer)], part_before_role=part_first))
+
+    def real_server(**kw: Any) -> Any:
+        return oc.ChatServer(
+            kw["worktree_path"],
+            chat_id=kw["session_id"],
+            config=kw["config"],
+            state_dir=kw["state_dir"],
+            shared_dir=tmp_path / "shared",
+            opencode_bin=fake.bin,
+            startup_timeout=20.0,
+            turn_timeout=20.0,
+        )
+
+    mgr = h.manager(server_factory=real_server)
+    c = make_client(h.tmp / "fman.db", lambda: mgr, heartbeat=0.05)
+    assert post(c, "/chat/start", {"repo": ENGINE_REPO, "base": "", "tier": ""}).status_code == 303
+    assert post(c, "/chat/1/send", {"text": "hello"}).status_code == 303
+    turn = mgr.wait_turn(1, 60)
+    assert turn is not None and turn.status == "finished"
+    spoken = [("user", "hello"), ("text", answer)]
+    live = [
+        (e.type, e.data.get("text")) for e in mgr.events(1, timeout=0) if e.type in ("user", "text")
+    ]
+    assert live == spoken
+    page = c.get("/chat/1").text
+    assert page.count('<div class="msg you">') == 1
+    assert page.count('<div class="msg reply">') == 1
+    assert re.findall(r'<pre class="part">(.*?)</pre>', page) == [answer]
+    assert post(c, "/chat/1/discard", {"confirm": "yes"}).status_code == 303
+    stream = [
+        (f["event"], f["data"].get("text"))
+        for f in frames(c.get("/chat/1/events").text)
+        if f["event"] in ("user", "text")
+    ]
+    assert stream == spoken
