@@ -263,6 +263,7 @@ async def test_streamed_cache_counts_store_all_input_and_price_each_kind(
     assert r.status_code == 200
     got = store.get_attempt(attempt.id)
     assert got.tokens_in == 12_000  # input + cache reads + cache writes
+    assert got.tokens_cached == 9_000  # the cache reads: outside the input-token limit
     assert got.tokens_out == 500
     assert got.cost_usd == pytest.approx(hand_cost(model, 500))
     # and below the same token count at the uncached rate

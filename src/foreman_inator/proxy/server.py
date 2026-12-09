@@ -1809,7 +1809,11 @@ class _Call:
         if store is not None and ctx.counts_toward_attempt and (tokens_in or tokens_out or cost):
             try:
                 store.add_attempt_usage(
-                    ctx.attempt_id, tokens_in=tokens_in, tokens_out=tokens_out, cost_usd=cost
+                    ctx.attempt_id,
+                    tokens_in=tokens_in,
+                    tokens_out=tokens_out,
+                    cost_usd=cost,
+                    tokens_cached=cache_read,
                 )
             except Exception as exc:
                 log.warning(

@@ -226,7 +226,7 @@ async def test_chat_completions_writer_past_70_percent_of_its_tokens_gets_the_no
     expect_openai(
         {**body, "model": "claude-sonnet-5-5"},
         models.requests[-1].json,
-        notice("1,400,000 of 2,000,000 input tokens, 70%"),
+        notice("1,400,000 of 2,000,000 uncached input tokens, 70%"),
     )
     # The next call says where the attempt is now (the reply above counted 200,000).
     r = await post_openai(proxy, aid, body)
@@ -234,7 +234,7 @@ async def test_chat_completions_writer_past_70_percent_of_its_tokens_gets_the_no
     expect_openai(
         {**body, "model": "claude-sonnet-5-5"},
         models.requests[-1].json,
-        notice("1,600,000 of 2,000,000 input tokens, 80%"),
+        notice("1,600,000 of 2,000,000 uncached input tokens, 80%"),
     )
 
 
@@ -247,11 +247,15 @@ async def test_messages_writer_past_70_percent_of_its_tokens_gets_the_notice(sto
     anth.queue_reply("editing", usage={"input_tokens": 100, "cache_read_input_tokens": 99_900})
     assert (await post_messages(proxy, aid, raw)).status_code == 200
     expect_anthropic(
-        raw, anth.requests[-1].json, notice("1,430,000 of 2,000,000 input tokens, 71%")
+        raw, anth.requests[-1].json, notice("1,430,000 of 2,000,000 uncached input tokens, 71%")
     )
+    # The reply above sent 100,000 input tokens, 99,900 of them read from the prompt
+    # cache: the row keeps all of them, and only the other 100 count toward the limit.
+    a = store.get_attempt(aid)
+    assert (a.tokens_in, a.tokens_cached) == (1_530_000, 99_900)
     assert (await post_messages(proxy, aid, raw)).status_code == 200
     expect_anthropic(
-        raw, anth.requests[-1].json, notice("1,530,000 of 2,000,000 input tokens, 76%")
+        raw, anth.requests[-1].json, notice("1,430,100 of 2,000,000 uncached input tokens, 71%")
     )
 
 
@@ -270,7 +274,7 @@ async def test_the_messages_route_keeps_the_model_id_rewrite_and_streams_unchang
     expect_anthropic(
         json.dumps({**sent, "model": "claude-opus-5-5"}).encode(),
         up,
-        notice("1,500,000 of 2,000,000 input tokens, 75%"),
+        notice("1,500,000 of 2,000,000 uncached input tokens, 75%"),
     )
     (s,) = llm_spans(spans)
     assert s.attributes["llm.budget_notice"] is True
@@ -396,7 +400,7 @@ async def test_a_refused_parameter_resend_keeps_the_notice(store, spans):
     r = await post_openai(proxy, aid, body)
     assert r.status_code == 200 and r.headers["x-fman-dropped-params"] == "temperature"
     first, resent = models.requests
-    want = notice("1,500,000 of 2,000,000 input tokens, 75%")
+    want = notice("1,500,000 of 2,000,000 uncached input tokens, 75%")
     assert first.json["messages"][-1]["content"] == want
     expect_openai(
         {k: v for k, v in body.items() if k != "temperature"} | {"model": "claude-sonnet-5-5"},
