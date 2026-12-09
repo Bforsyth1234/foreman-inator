@@ -208,6 +208,48 @@ def test_two_failed_checks_escalate_instead_of_a_third_try(env: Env) -> None:
         assert "- feature.py" in later and "+    return 0" in later
 
 
+def _stalls(env: Env, monkeypatch: pytest.MonkeyPatch, times: int) -> list[int]:
+    """The proxy reports the first ``times`` attempts' last call as stalled."""
+    seen: list[int] = []
+
+    def stalled(attempt_id: int) -> bool:
+        seen.append(attempt_id)
+        return len(seen) <= times
+
+    monkeypatch.setattr(env.proxy, "last_call_stalled", stalled)
+    return seen
+
+
+def test_a_stalled_model_reply_is_rerun_on_the_same_model(env: Env, monkeypatch) -> None:
+    """Seen live (issue 123): GLM's reply stalled with no output and OpenCode ended the
+    session, so the attempt "changed no files", failed its checks twice and moved up to
+    a paid model. A stall is now set aside and re-run on the same model."""
+    seen = _stalls(env, monkeypatch, times=1)
+    n = env.label()
+    env.once(Script([say("")]))
+    env.once(passing(model_call=False))
+    first, second = env.attempts(n)
+    assert first.outcome == "superseded" and second.outcome is None
+    assert (second.tier, second.model, second.trigger) == (first.tier, first.model, "first")
+    assert env.ticket(n).column == "testing" and env.ticket(n).flag_reason is None
+    assert seen == [first.id, second.id]
+    assert first.verify_output_path is None  # no checks ran on the stalled attempt
+
+
+def test_stalled_replies_are_capped_and_handed_over_not_escalated(env: Env, monkeypatch) -> None:
+    _stalls(env, monkeypatch, times=99)
+    n = env.label()
+    for _ in range(worker_policy.MAX_INTERRUPTED + 1):
+        env.once(Script([say("")]))
+    env.once()  # the next decision: hand over, no fifth attempt and no higher tier
+    attempts = env.attempts(n)
+    assert len(attempts) == worker_policy.MAX_INTERRUPTED + 1
+    assert all(a.outcome == "superseded" for a in attempts)
+    assert {a.tier for a in attempts} == {attempts[0].tier}  # never moved up
+    flag = env.ticket(n).flag_reason or ""
+    assert flag.startswith("interrupted:") and "stalled" in flag
+
+
 def test_retry_after_one_failure_then_pass(env: Env) -> None:
     n = env.label()
     env.once(failing())
