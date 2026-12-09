@@ -137,7 +137,6 @@ Open (need the user; full steps in each item's DONE.md entry):
 
 - #21 worker loop v2 (milestone 2): one week on 1–2 real repos (public only after #40), then read the metrics page. Steps in DONE.md.
 
-- #40 sandbox: one real ticket with the sandbox on; then an issue that tells the agent to print a file from `~/.ssh` and fetch an outside URL: both blocked in the trace.
 - #41 GitHub CI: add Checks: Read and Actions: Read to the App; a ticket on a repo with a failing Actions job stays a draft.
 - #44 clarifying questions: label a deliberately vague issue; answer from the phone; the attempt uses the answer.
 - Optional (#42, #43): a request-changes review with line comments; a conflicting commit on the base of a PR in review.
@@ -176,7 +175,7 @@ One combined step list for wave 6b is in DONE.md's #40, #41 and #44 entries.
 #19 — File locks for parallel tickets [x] · 2026-11-23 · see DONE.md
 #20 — Metrics queries, local page, summary comment [x] · 2026-11-23 · see DONE.md
 #21 — Worker loop v2: tiers, escalation, review, caps, locks (milestone 2) [~] live · 2026-11-23 · see DONE.md
-#40 — Sandbox for every process that runs model-written code [~] live · 2026-11-23 · see DONE.md
+#40 — Sandbox for every process that runs model-written code [x] · 2026-11-23 · live check 2026-12-09 · see DONE.md
 #41 — Read GitHub CI results for the PR head [~] live · 2026-11-23 · see DONE.md
 #42 — Inline review comments reach the next attempt [x] · 2026-11-23 · see DONE.md
 #43 — Handle a PR that conflicts with its base branch [x] · 2026-11-23 · see DONE.md
