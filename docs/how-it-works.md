@@ -94,6 +94,22 @@ Step by step:
    unless it was stopped by the writer timeout or the per-attempt budget and
    left a change: that change is checked the same way, and if it passes it goes
    on, its PR saying the change may be incomplete.
+   A failure is left uncharged only when a full run proves it. When the
+   command is plain pytest (no `-x`, `--maxfail`, `--ff`, `--lf`, `--nf` or
+   `--sw`, there or in the pytest config), exited with code 1, and named every
+   failing test (at most 50), those tests' files run at the base commit in a
+   scratch worktree; a test that fails there with the same message is already
+   broken. Then the full checks run once more, leaving out only those tests.
+   Only if that run passes and its test counts add up is the failure set
+   aside: the left-out tests as failing at the base, the others as failing
+   once (never when the change touched `conftest.py`, the pytest config or
+   that test's own file). Both runs use the same
+   sandbox and timeout, happen at most once per Verify, and a retry at the
+   same base reuses the base result. The saved output and the PR description
+   name the tests set aside and why. Otherwise the failure stands, and the
+   next attempt's output lists the change's failures first, then the ones that
+   also fail at the base. Any other command, or an extra run that errors or
+   times out, sets nothing aside. The AI reviewer's test check does the same.
 6. **Draft PR.** The change is force-pushed to the ticket's PR branch
    (`fman/issue-<n>/a1`; one PR per ticket) and a draft PR is opened or
    updated. Its description says "Closes #n" and gives the model, tier, cost,
@@ -125,7 +141,9 @@ Step by step:
 The rules, counted per rung:
 
 - Checks fail (locally or in CI): one retry on the same rung with the error
-  output, then up one rung.
+  output, then up one rung. Local failures set aside by the Verify step (the
+  full checks passed without them) and CI jobs also red on the base branch do
+  not count.
 - You kick it back once: one retry on the same rung with your note.
 - You kick it back twice, or tag it `wrong`: up one rung.
 - The AI reviewer kicks it back once: same rung; twice: up one rung.

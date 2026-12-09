@@ -101,7 +101,7 @@ from foreman_inator.config import Config, ModelEndpoint
 from foreman_inator.db.store import TAGS, Kickback, Review, Store
 from foreman_inator.proxy import pricing
 from foreman_inator.proxy.server import scrub_secrets, upstream_error_message
-from foreman_inator.runner import verify
+from foreman_inator.runner import blame, verify
 from foreman_inator.runner.worktree import RepoMirror, Worktree, _git
 from foreman_inator.tickets import conventions as conv
 from foreman_inator.tickets.prompt import clip_head, defuse
@@ -960,6 +960,64 @@ class _Run:
         self.scratches.append(wt)
         return wt
 
+    def tests_judge(
+        self,
+        head: Path,
+        command: verify.VerifyCommand | None,
+        deadline: float,
+        changed: Sequence[str] | None = None,
+    ) -> Callable[[verify.VerifyResult], blame.Verdict | None] | None:
+        """Check 1's ``judge``: ``runner.blame.judge`` on this change, with the extra runs
+        inside check 1's own time budget (``deadline``), under the review's sandbox, and
+        the base tree a scratch worktree at the base that ``cleanup`` also removes. The
+        base result is shared with the worker's Verify (``blame.BASE_RUNS``)."""
+        if command is None:
+            return None
+
+        def run(c: verify.VerifyCommand, cwd: Path, label: str) -> verify.VerifyResult:
+            if self.cancel is not None and self.cancel.is_set():
+                raise RuntimeError("cancelled")  # check_tests reports it as cancelled
+            left = min(deadline, self.deadline) - self.clock()
+            if left < 1.0:
+                raise TimeoutError("check 1's time budget is used up")
+            return verify.run(
+                c, cwd, timeout=left, output_path=self.work / f"verify-{label}.log",
+                cancel=self.cancel, sandbox=C._policy(None, cwd),
+            )  # fmt: skip
+
+        @contextlib.contextmanager
+        def base_tree() -> Iterator[Path]:
+            wt = self.change.mirror.scratch(self.change.base_sha, f"review-{self.token}-vbase")
+            self.scratches.append(wt)
+            try:
+                yield wt.path
+            finally:
+                with contextlib.suppress(Exception):
+                    wt.remove(delete_branch=False)
+
+        def judge(res: verify.VerifyResult) -> blame.Verdict | None:
+            # The confirmation is a full run: it must fit in what is left of the budget.
+            # A failure that could have been judged then hands over (the check ran out of
+            # time); one that could not stays the change's, as without any judgement.
+            if deadline - self.clock() < res.seconds:
+                if blame.judgeable(res, command, head) is None:
+                    return None
+                return blame.Verdict(
+                    ("the failures could not be checked in check 1's time budget",),
+                    (),
+                    ("the full checks would not fit in what is left of check 1's budget",),
+                    self.change.base_sha,
+                    timed_out=True,
+                )
+            return blame.judge(
+                res, command, worktree=head, base_sha=self.change.base_sha,
+                repo=self.change.mirror.repo, run=run, base_tree=base_tree,
+                cancelled=lambda: self.cancel is not None and self.cancel.is_set(),
+                changed_files=changed,
+            )  # fmt: skip
+
+        return judge
+
     def cleanup(self) -> None:
         for wt in self.scratches:
             with contextlib.suppress(Exception):
@@ -1034,12 +1092,14 @@ class _Run:
                 self.reused(s, names[0], self.tests)
             else:
                 command = verify.detect(head.path, self.verify_override, python=self.python)
+                budget = self.budget(names[0])
                 self.tests = C.check_tests(
                     head.path,
                     command,
-                    timeout=self.budget(names[0]),
+                    timeout=budget,
                     output_path=self.work / "verify.log",
                     cancel=self.cancel,
+                    judge=self.tests_judge(head.path, command, self.clock() + budget, changed),
                 )
                 self.report(s, names[0], self.tests)
         if self.tests.status == "timed_out":

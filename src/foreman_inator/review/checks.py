@@ -3,6 +3,9 @@
 SPEC "AI review", cheapest and most objective first:
 
 1. ``check_tests``: rerun the repo's verify command in a scratch worktree at the change.
+   A failure may be judged by ``runner.blame`` (``judge=``): failures that also happen at
+   the base commit, or that do not recur when the full checks run again, are set aside
+   only when that full run exits 0 (``TestsCheck.set_aside`` names them).
 2. ``check_coverage``: changed-line coverage for Python via the TARGET repo's ``coverage``
    (never this project's); ``percent=None`` (unknown) when it is not available. New
    functions none of whose lines any test executes are listed in ``uncovered_functions``.
@@ -43,7 +46,7 @@ import re
 import shutil
 import tempfile
 import tomllib
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from threading import Event
@@ -51,12 +54,16 @@ from typing import Literal
 
 from foreman_inator.runner import sandbox as sandbox_mod
 from foreman_inator.runner import verify
+from foreman_inator.runner.blame import Verdict
 from foreman_inator.runner.sandbox import Policy
-from foreman_inator.runner.verify import VerifyCommand, VerifyResult
+from foreman_inator.runner.verify import SetAside, VerifyCommand, VerifyResult
 from foreman_inator.runner.worktree import _git
 
 Status = Literal["passed", "failed", "unknown", "skipped", "timed_out"]
 RanApp = Literal["yes", "no", "not_runnable"]
+
+MAX_SET_ASIDE = 10
+"""Set-aside failures named in check 1's summary."""
 
 OUTPUT_TAIL_CHARS = 1_500
 """Characters of command output kept in a check result (the end says what failed)."""
@@ -89,11 +96,22 @@ class TestsCheck:
     tests_failed: int | None = None
     output_tail: str = ""
     reason: str = ""
+    set_aside: tuple[SetAside, ...] = ()  # failures not charged to the change (blame)
 
     def summary(self) -> str:
         if self.status == "passed":
             counts = f" ({self.tests_run} tests)" if self.tests_run is not None else ""
-            return f"Tests and build: passed{counts} with `{self.command}`."
+            text = f"Tests and build: passed{counts} with `{self.command}`."
+            if self.set_aside:
+                shown = [f"`{s.name}` ({s.reason})" for s in self.set_aside[:MAX_SET_ASIDE]]
+                more = len(self.set_aside) - len(shown)
+                text += (
+                    " Failures set aside, not caused by this change: "
+                    + ", ".join(shown)
+                    + (f", and {more} more" if more > 0 else "")
+                    + "."
+                )
+            return text
         if self.status == "failed":
             n = f" ({self.tests_failed} failing)" if self.tests_failed else ""
             return f"Tests and build: FAILED{n} with `{self.command}`."
@@ -369,8 +387,16 @@ def check_tests(
     output_path: Path,
     cancel: Event | None = None,
     sandbox: Policy | None = None,
+    judge: Callable[[VerifyResult], Verdict | None] | None = None,
 ) -> TestsCheck:
-    """Check 1: run ``command`` (from ``verify.detect``) in ``worktree``."""
+    """Check 1: run ``command`` (from ``verify.detect``) in ``worktree``.
+
+    ``judge`` (``runner.blame.judge`` bound to the change): called on a failure that did
+    not time out. When it clears the failure (a full run without the set-aside tests
+    exited 0), the check passes and ``set_aside`` names them. A cancel during it, or a
+    judgement that ran out of time, is ``timed_out`` (the review is handed over, as for
+    a run that did not finish); anything else, including an error in it, leaves the
+    failure standing."""
     if command is None:
         return TestsCheck("unknown", None, reason="no verify command for this repo")
     res = verify.run(
@@ -385,6 +411,31 @@ def check_tests(
     if res.timed_out or res.exit_code is None:
         why = f"timed out after {timeout:.0f}s" if res.timed_out else "cancelled"
         return TestsCheck("timed_out", None, res.command, output_tail=tail, reason=why)
+    if not res.passed and judge is not None:
+        try:
+            verdict = judge(res)
+        except Exception:  # noqa: BLE001 - never worse than before: the failure stands
+            verdict = None
+        if cancel is not None and cancel.is_set():  # as a cancelled run, before judging
+            return TestsCheck("timed_out", None, res.command, output_tail=tail, reason="cancelled")
+        if verdict is not None and not verdict.cleared and verdict.timed_out:
+            return TestsCheck(
+                "timed_out",
+                None,
+                res.command,
+                output_tail=tail,
+                reason="checking whether the failures are the change's ran out of time",
+            )
+        if verdict is not None and verdict.cleared:
+            return TestsCheck(
+                "passed",
+                True,
+                res.command,
+                res.tests_run,
+                res.tests_failed,
+                tail,
+                set_aside=verdict.set_aside,
+            )
     return TestsCheck(
         "passed" if res.passed else "failed",
         res.passed,

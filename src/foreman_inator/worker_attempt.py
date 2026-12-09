@@ -59,9 +59,10 @@ attempt is set aside (uncounted, like a spend pause) and the ticket is flagged o
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import threading
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -79,7 +80,7 @@ from foreman_inator.pr.publisher import pr_head_branch
 from foreman_inator.resources import memory
 from foreman_inator.routing import escalation as esc
 from foreman_inator.routing import profile as prof
-from foreman_inator.runner import sandbox
+from foreman_inator.runner import blame, sandbox
 from foreman_inator.runner import verify as verify_mod
 from foreman_inator.runner.worktree import RepoMirror, Worktree, WorktreeError
 from foreman_inator.tickets import conventions as conventions_mod
@@ -202,6 +203,61 @@ class AttemptSteps:
             return verify_mod.run(cmd, cwd, sandbox=policy, **kw)
         finally:
             self._drop_scratch(policy)  # type: ignore[attr-defined]
+
+    def _judge_failures(
+        self,
+        ticket: Ticket,
+        att: Attempt,
+        wt: Worktree,
+        cmd: verify_mod.VerifyCommand,
+        vr: verify_mod.VerifyResult,
+        cancel: threading.Event,
+    ) -> verify_mod.VerifyResult:
+        """A failed Verify, judged by ``runner.blame``: the failing tests run at the base
+        commit in a scratch worktree (already broken there?), then the full checks run
+        once more in the attempt's worktree without those; only if that run exits 0 is
+        the failure set aside. Both runs go through ``_launch_verify`` (the attempt's
+        sandbox) with the Verify timeout. The verdict is appended to the saved output;
+        when cleared the result passes, with ``set_aside`` naming the failures and why.
+        Anything going wrong here leaves the original failure standing."""
+        out = vr.output_path
+
+        def run(c: verify_mod.VerifyCommand, cwd: Path, label: str) -> verify_mod.VerifyResult:
+            return self._launch_verify(
+                c, cwd, ticket=ticket, attempt_id=att.id, timeout=self.verify_timeout,
+                output_path=out.with_name(f"{out.stem}-{label}.log"), cancel=cancel,
+            )  # fmt: skip
+
+        @contextlib.contextmanager
+        def base_tree() -> Iterator[Path]:
+            scratch = wt.mirror.scratch(wt.base_sha, f"verify-a{att.id}")
+            try:
+                yield scratch.path
+            finally:
+                try:
+                    scratch.remove()
+                except WorktreeError as exc:
+                    log.warning("attempt %d: could not remove the base worktree: %s", att.id, exc)
+
+        try:
+            verdict = blame.judge(
+                vr, cmd, worktree=wt.path, base_sha=wt.base_sha, repo=ticket.repo, run=run,
+                base_tree=base_tree, cancelled=cancel.is_set, changed_files=wt.changed_files(),
+            )  # fmt: skip
+        except Exception:  # never worse than before: the failure stands
+            log.exception("ticket %d: attempt %d: comparing the failures failed", ticket.id, att.id)
+            return vr
+        if verdict is None:
+            return vr
+        _write(out, f"{_read(out)}\n\n{verdict.report()}")
+        log.info(
+            "ticket %d: attempt %d: failures judged (%s): %d charged, %d not the change's",
+            ticket.id, att.id, "cleared" if verdict.cleared else "they stand",
+            len(verdict.charged), len(verdict.set_aside),
+        )  # fmt: skip
+        if verdict.cleared:
+            return replace(vr, passed=True, set_aside=verdict.set_aside)
+        return vr
 
     # ------------------------------------------------------------------ attempt
 
@@ -612,6 +668,11 @@ class AttemptSteps:
                         tests_failed=vr.tests_failed,
                         output=None if vr.passed else vr.output_tail(4000),
                     )
+                    if not vr.passed and not cancel.is_set():
+                        vr = self._judge_failures(ticket, att, wt, cmd, vr, cancel)
+                        if vr.set_aside:
+                            vspan.set_attribute("verify.set_aside", len(vr.set_aside))
+                            vspan.set_attribute("verify.passed", vr.passed)
                 if cancel.is_set():
                     self._supersede(att, rec)
                 passed = vr.passed
@@ -624,7 +685,8 @@ class AttemptSteps:
                 tests_passed=passed,
                 diff_files=diff.diff_files,
                 diff_lines=diff.diff_lines,
-                verify_output_path=None if passed else str(out_path),
+                # A pass with failures set aside keeps its output: it says which and why.
+                verify_output_path=None if passed and not _set_aside(vr) else str(out_path),
             )
             span.set_attribute("attempt.outcome", outcome or "checks_passed")
             span.set_attribute("attempt.diff_lines", diff.diff_lines)
@@ -807,6 +869,11 @@ def _budget_stop(spend: Any, attempt_id: int) -> Any:
 def _budget_detail(stop: Any, row: Attempt) -> str:
     """What a budget-stopped attempt used: the row's final totals, not the refused call's."""
     return replace(stop, spent_usd=row.cost_usd, tokens_in=row.tokens_in).detail
+
+
+def _set_aside(vr: Any) -> bool:
+    """The Verify result passed only because failures were set aside (``runner.blame``)."""
+    return bool(getattr(vr, "set_aside", ()))
 
 
 def _after(first: str | None, text: str) -> str:

@@ -84,10 +84,23 @@ class VerifyCommand:
 
 
 @dataclass(frozen=True)
+class SetAside:
+    """A failure the worker did not charge to the change (``runner.blame``): ``name`` is a
+    test id, or the check command itself when no test could be named; ``reason`` says why
+    (flaky, or it also fails at the base commit)."""
+
+    name: str
+    reason: str
+
+
+@dataclass(frozen=True)
 class VerifyResult:
     """Outcome of one verify run.
 
-    ``passed`` is true only for exit code 0 without a timeout. ``tests_run`` and
+    ``passed`` is true only for exit code 0 without a timeout, or when every failure was
+    set aside by ``runner.blame`` (flaky, or also failing at the base commit): then
+    ``set_aside`` names them and ``exit_code`` / ``tests_failed`` still say what the run
+    itself did. ``tests_run`` and
     ``tests_failed`` are parsed from pytest, unittest, jest, vitest or XCTest /
     Swift Testing summaries and are ``None`` when no summary was recognised.
     ``tests_run`` counts executed tests (passed + failed + errors, xfail/xpass
@@ -103,6 +116,7 @@ class VerifyResult:
     timed_out: bool
     seconds: float
     command: str
+    set_aside: tuple[SetAside, ...] = ()
 
     def output_tail(self, max_chars: int = 8000) -> str:
         """The last ``max_chars`` characters of the saved output (for prompts)."""

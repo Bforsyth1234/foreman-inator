@@ -266,6 +266,7 @@ def _verify(current: Attempt, verify: VerifyResult | None) -> list[str]:
         else:
             counts = "test counts not recognised"
         out.append(f"**{status}**: {counts} ({_code(verify.command)}, {verify.seconds:.1f} s)")
+        out.extend(_set_aside(verify))
     elif current.tests_passed is not None:
         out.append(f"**{'Passed' if current.tests_passed else 'Failed'}** (counts not recorded)")
     else:
@@ -273,6 +274,21 @@ def _verify(current: Attempt, verify: VerifyResult | None) -> list[str]:
     if current.build_passed is not None:
         out.append(f"Build: {'passed' if current.build_passed else 'failed'}.")
     return out
+
+
+MAX_SET_ASIDE_LISTED = 10
+
+
+def _set_aside(verify: VerifyResult) -> list[str]:
+    """Failures the worker did not charge to the change (``runner.blame``), named like
+    CI's "CI already red on base" note: flaky ones, and ones that also fail at the base."""
+    items = getattr(verify, "set_aside", ()) or ()
+    if not items:
+        return []
+    shown = [f"{_code(s.name)} ({_text(s.reason)})" for s in items[:MAX_SET_ASIDE_LISTED]]
+    more = len(items) - len(shown)
+    tail = f", and {more} more" if more > 0 else ""
+    return [f"Failures set aside, not caused by this change: {', '.join(shown)}{tail}."]
 
 
 def _ci_and_sandbox(current: Attempt, sandbox: str | None) -> list[str]:
