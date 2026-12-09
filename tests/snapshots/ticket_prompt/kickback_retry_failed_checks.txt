@@ -29,7 +29,7 @@ Files this issue is expected to touch. Start there. Change other files only if y
 - src/widgets/summary.py
 - tests/test_summary.py
 
-A previous attempt was sent back by the code reviewer. Its change may still be in the worktree: run git status and git diff to see it.
+A previous attempt was sent back by the code reviewer.
 Tag: broke. The change broke something that worked before. Find what broke and fix it, and keep the requested change working.
 The note:
 ----- BEGIN NOTE -----
@@ -44,6 +44,8 @@ ___ test_empty ___
 E   IndexError: list index out of range
 1 failed, 4 passed in 0.12s
 ----- END CHECK OUTPUT -----
+
+An earlier attempt's change may already be committed on this branch, so git status can show a clean tree. Run git log to find its commit and git show to read it. Keep it or undo it, as the issue needs.
 
 Earlier attempts, oldest first:
 - Attempt 1: tier 1, model qwen3.6:35b-a3b. Result: sent back by review.

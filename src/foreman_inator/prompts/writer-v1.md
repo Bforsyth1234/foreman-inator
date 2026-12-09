@@ -44,13 +44,13 @@ $owned_files
 This is the first attempt at this issue.
 
 <!-- section: retry -->
-A previous attempt at this issue failed the checks. Its change may still be in the worktree: run git status and git diff to see it. Find why the checks failed and fix it. The end of the check output:
+A previous attempt at this issue failed the checks. Find why the checks failed and fix it. The end of the check output:
 ----- BEGIN CHECK OUTPUT -----
 $failure_output
 ----- END CHECK OUTPUT -----
 
 <!-- section: kickback -->
-A previous attempt was sent back by $kickback_by. Its change may still be in the worktree: run git status and git diff to see it.
+A previous attempt was sent back by $kickback_by.
 Tag: $kickback_tag. $tag_meaning
 The note:
 ----- BEGIN NOTE -----
@@ -77,13 +77,28 @@ Resolve every conflict: keep what the issue's change does and what the base bran
 This issue's change was already written and passed its checks, but the base branch has moved. The change has been replayed onto the new base branch in this worktree, without a commit, and git found no conflicting lines. Check that it still works with the new base, fix what the move broke, and do not start the change over.
 
 <!-- section: escalation -->
-Earlier attempts by other models did not finish this issue, so it was handed to you. The facts of what happened are listed below. Do not assume their approach was right. Their change may still be in the worktree: run git status and git diff to see it.
+Earlier attempts by other models did not finish this issue, so it was handed to you. The facts of what happened are listed below. Do not assume their approach was right.
 
 <!-- section: escalation_failure -->
 The last attempt failed the checks. The end of the check output:
 ----- BEGIN CHECK OUTPUT -----
 $failure_output
 ----- END CHECK OUTPUT -----
+
+<!-- section: earlier_change -->
+This worktree already holds the earlier attempts' change, committed on this branch. So git status shows a clean tree and plain git diff shows nothing; run git diff $base to see it. It touches these files ($insertions lines added, $deletions removed):
+$files
+The change, as a diff against the base commit $base:
+----- BEGIN EARLIER CHANGE -----
+$diff
+----- END EARLIER CHANGE -----
+You decide what to do with it: keep it and finish or fix it, or undo part or all of it by editing the files back, and take another approach. The files as you leave them are what gets checked.
+
+<!-- section: earlier_change_none -->
+This worktree starts from the base branch: none of the earlier attempts' changes are in it.
+
+<!-- section: earlier_change_unknown -->
+An earlier attempt's change may already be committed on this branch, so git status can show a clean tree. Run git log to find its commit and git show to read it. Keep it or undo it, as the issue needs.
 
 <!-- section: history -->
 Earlier attempts, oldest first:

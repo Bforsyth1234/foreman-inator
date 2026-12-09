@@ -88,6 +88,7 @@ from foreman_inator.tickets import lifecycle
 from foreman_inator.tickets.lifecycle import AttemptStarted, ChecksFailed, clarify_qa_cursor
 from foreman_inator.tickets.prompt import (
     WRITER_PROMPT_NAME,
+    EarlierChange,
     build_writer_prompt,
     fetch_issue_comments,
     load_history,
@@ -474,10 +475,11 @@ class AttemptSteps:
             wt.path, ticket.owned_files, rules_file=_rules_file(self.config, ticket.repo)
         )
         qa = self.store.get_cursor(ticket.repo, clarify_qa_cursor(ticket.id))
+        history = load_history(self.store, ticket.id, before=att.id)
         prompt = build_writer_prompt(  # ``writer_prompt_for`` with the champion's template
             ticket,
             att,
-            load_history(self.store, ticket.id, before=att.id),
+            history,
             verify_command=cmd.display,
             conventions=conv,
             template=template,
@@ -487,6 +489,7 @@ class AttemptSteps:
                 self.api, ticket, is_allowed=self.config.is_allowed_user, clarification=qa
             ),
             images=self.ticket_images(ticket),  # #78: described attachments
+            earlier_change=_earlier_change(wt, att) if history else None,
         )
         variant = variants.register(self.store, "writer", endpoint.name, template).id
         att = self.store.update_attempt(att.id, variant_id=variant)
@@ -817,6 +820,27 @@ def _branch_exists(mirror: RepoMirror, ref: str) -> bool:
     except WorktreeError:
         return False
     return True
+
+
+def _earlier_change(wt: Worktree, att: Attempt) -> EarlierChange | None:
+    """What the worktree holds before the writer runs: the earlier attempts' committed
+    work that ``_start_point`` built on, as a diff against the base commit. A rebase
+    attempt gets its own conflict prompt instead. None when git cannot say."""
+    if att.trigger == "rebase":
+        return None
+    try:
+        stats = wt.diff_stats()
+        diff = wt.diff_text() if stats.files else ""
+    except WorktreeError as exc:
+        log.warning("attempt %d: could not read the change it starts with: %s", att.id, exc)
+        return None
+    return EarlierChange(
+        base_commit=wt.base_sha,
+        files=stats.files,
+        insertions=stats.insertions,
+        deletions=stats.deletions,
+        diff=diff,
+    )
 
 
 def _start_point(mirror: RepoMirror, ticket: Ticket, attempts: list[Attempt]) -> str | None:

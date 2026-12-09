@@ -29,7 +29,7 @@ Files this issue is expected to touch. Start there. Change other files only if y
 - src/widgets/summary.py
 - tests/test_summary.py
 
-A previous attempt was sent back by the repository owner. Its change may still be in the worktree: run git status and git diff to see it.
+A previous attempt was sent back by the repository owner.
 Tag: incomplete. Part of the issue is not done. Find what is missing and finish it.
 The note:
 ----- BEGIN NOTE -----
@@ -52,6 +52,8 @@ tests/test_summary.py:3
 This test asserts nothing.
 ----- END LINE COMMENTS -----
 Handle each of these comments.
+
+An earlier attempt's change may already be committed on this branch, so git status can show a clean tree. Run git log to find its commit and git show to read it. Keep it or undo it, as the issue needs.
 
 Earlier attempts, oldest first:
 - Attempt 1: tier 1, model qwen3.6:35b-a3b. Result: sent back by review.

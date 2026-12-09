@@ -200,6 +200,12 @@ def test_two_failed_checks_escalate_instead_of_a_third_try(env: Env) -> None:
     # The retry was told why: the check output is in its prompt.
     assert "CHECK OUTPUT" in env.driver.prompts[1] and "fail" in env.driver.prompts[1]
     assert len(env.driver.prompts) == 3
+    # The first attempt sees no earlier change; the retry and the escalation build on the
+    # committed earlier work, and their prompts show it (git status alone shows nothing).
+    assert "EARLIER CHANGE" not in env.driver.prompts[0]
+    for later in env.driver.prompts[1:]:
+        assert "----- BEGIN EARLIER CHANGE -----" in later
+        assert "- feature.py" in later and "+    return 0" in later
 
 
 def test_retry_after_one_failure_then_pass(env: Env) -> None:
