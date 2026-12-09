@@ -13,6 +13,10 @@ Rule 12 (read 2026-11-25):
   ``@ai-sdk/anthropic`` model posts to ``{baseURL}/messages``.
 * https://opencode.ai/docs/providers documents a newer ``providers``/``package`` schema;
   1.18.7 still takes the ``provider``/``npm``/``options`` one pinned below.
+* Compaction (read 2026-12-09 from the 1.18.7 binary, and run against a real
+  ``opencode serve`` with a fake local model): auto compaction fires once a call's tokens
+  reach ``limit.context - min(limit.output, 32000)``, and never when the model has no
+  ``limit`` (``context`` 0), which is what every attempt had before.
 """
 
 from __future__ import annotations
@@ -20,21 +24,35 @@ from __future__ import annotations
 from pathlib import Path
 
 from foreman_inator.config import OLLAMA_URL, ModelEndpoint, default_models, key_ref
-from foreman_inator.runner.opencode import PERMISSIONS, build_config, server_env
+from foreman_inator.runner.opencode import (
+    COMPACT_AT_TOKENS,
+    PERMISSIONS,
+    build_chat_config,
+    build_config,
+    server_env,
+)
 
 PROXY = "http://127.0.0.1:4100/a/9/v1"
 
 
-def snapshot(npm: str, model: str, name: str) -> dict:
+RULES = Path("/state/attempts/a9-abc123-rules/foreman-inator-writer-rules.md")
+
+
+def snapshot(npm: str, model: str, name: str, *, rules: Path | None = RULES) -> dict:
+    """``build_config``'s output: with a rules file, the compaction limit and the file
+    under ``instructions``; without one, compaction off and no limit."""
     ref = f"fman/{model}"
-    return {
+    entry: dict = {"name": name, "tool_call": True}
+    if rules is not None:
+        entry["limit"] = {"context": 112_000, "output": 32_000}
+    out = {
         "$schema": "https://opencode.ai/config.json",
         "provider": {
             "fman": {
                 "npm": npm,
                 "name": "foreman-inator proxy",
                 "options": {"baseURL": PROXY, "apiKey": "fman-proxy"},
-                "models": {model: {"name": name, "tool_call": True}},
+                "models": {model: entry},
             }
         },
         "model": ref,
@@ -45,8 +63,12 @@ def snapshot(npm: str, model: str, name: str) -> dict:
         "snapshot": False,
         "lsp": False,
         "formatter": False,
+        "compaction": {"auto": True} if rules is not None else {"auto": False},
         "permission": PERMISSIONS,
     }
+    if rules is not None:
+        out["instructions"] = [str(rules)]
+    return out
 
 
 def test_local_and_glm_configs_are_unchanged():
@@ -54,25 +76,32 @@ def test_local_and_glm_configs_are_unchanged():
     glm = ModelEndpoint(
         "glm", 3, "cloud", "glm-5.3", "https://api.z.ai/api/coding/paas/v4", "glm", key_ref("glm")
     )
-    assert build_config(local, PROXY) == snapshot(
+    assert build_config(local, PROXY, rules_file=RULES) == snapshot(
         "@ai-sdk/openai-compatible", "qwen3.8:27b", "qwen"
     )
-    assert build_config(glm, PROXY) == snapshot("@ai-sdk/openai-compatible", "glm-5.3", "glm")
+    assert build_config(glm, PROXY, rules_file=RULES) == snapshot(
+        "@ai-sdk/openai-compatible", "glm-5.3", "glm"
+    )
+    assert build_config(glm, PROXY) == snapshot(
+        "@ai-sdk/openai-compatible", "glm-5.3", "glm", rules=None
+    )
 
 
 def test_anthropic_wire_uses_the_anthropic_provider_at_the_proxy():
     opus = next(m for m in default_models() if m.name == "claude-opus")
     assert opus.wire == "anthropic"
-    cfg = build_config(opus, PROXY + "/")
+    cfg = build_config(opus, PROXY + "/", rules_file=RULES)
     assert cfg == snapshot("@ai-sdk/anthropic", "claude-opus-5-5", "claude-opus")
     # @ai-sdk/anthropic posts to {baseURL}/messages: the proxy's Messages route
     assert cfg["provider"]["fman"]["options"]["baseURL"] + "/messages" == PROXY + "/messages"
 
 
 def test_opencode_never_loads_instruction_files_itself(tmp_path: Path):
-    """#64: our prompt is the only source of AGENTS.md / CLAUDE.md for the writer."""
+    """#64: our prompt is the only source of AGENTS.md / CLAUDE.md for the writer; the
+    one ``instructions`` entry is the worker's own rules file."""
     for ep in default_models():
         assert "instructions" not in build_config(ep, PROXY)
+        assert build_config(ep, PROXY, rules_file=RULES)["instructions"] == [str(RULES)]
     env = server_env(
         {"HOME": str(tmp_path), "PATH": "/usr/bin", "OPENCODE_DISABLE_PROJECT_CONFIG": "0"},
         config_file=tmp_path / "opencode.json",
@@ -86,3 +115,41 @@ def test_opencode_never_loads_instruction_files_itself(tmp_path: Path):
     assert env["OPENCODE_DISABLE_CLAUDE_CODE"] == "1"  # every CLAUDE.md
     # the global <config>/opencode/AGENTS.md lives in the driver's own config dir
     assert env["XDG_CONFIG_HOME"] == str(tmp_path / "config")
+
+
+def _usable_window(model: dict) -> int:
+    """OpenCode 1.18.7's own rule (``SessionCompaction`` ``Is``/``vl``, no ``limit.input``):
+    0 when the context is unknown, else context minus the call's output cap."""
+    limit = model.get("limit") or {"context": 0, "output": 0}
+    if limit["context"] == 0:
+        return 0  # OpenCode never compacts
+    return limit["context"] - (min(limit["output"], 32_000) or 32_000)
+
+
+def test_attempts_compact_once_the_context_reaches_the_threshold():
+    """Ticket 46 attempt 160: 47 calls re-sending up to 229K tokens. Every attempt model
+    now has a ``limit`` from which OpenCode's usable window is ``COMPACT_AT_TOKENS``, with
+    auto compaction on; the output cap stays OpenCode's default, so ``max_tokens`` is the
+    32000 the recorded requests already sent."""
+    assert COMPACT_AT_TOKENS == 80_000
+    for ep in default_models():
+        off = build_config(ep, PROXY)  # no rules file: never compacts
+        assert off["compaction"] == {"auto": False}
+        assert _usable_window(off["provider"]["fman"]["models"][ep.model]) == 0
+        cfg = build_config(ep, PROXY, rules_file=RULES)
+        assert cfg["compaction"] == {"auto": True}
+        model = cfg["provider"]["fman"]["models"][ep.model]
+        assert _usable_window(model) == COMPACT_AT_TOKENS
+        assert min(model["limit"]["output"], 32_000) == 32_000
+        assert "input" not in model["limit"]  # would switch OpenCode to the other rule
+
+
+def test_chats_never_compact_or_prune():
+    """An auto summary would show up in the chat as the model's reply (so no model
+    limit), and pruning breaks the provider's cache for longer than a chat repays it."""
+    ladder = [ep for ep in default_models() if ep.name in ("glm", "claude-opus")]
+    cfg = build_chat_config(ladder, ladder[0], PROXY)
+    assert "compaction" not in cfg
+    for prov in cfg["provider"].values():
+        for model in prov["models"].values():
+            assert _usable_window(model) == 0

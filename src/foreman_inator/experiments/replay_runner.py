@@ -1202,6 +1202,7 @@ def _writer_side(ctx: _SideCtx) -> CaseResult:
                     attempt_id=run_id,
                     worktree=wt,
                     prompt=prompt.text,
+                    writer_rules=prompt.rules,  # the variant's own Rules and Steps
                     endpoint=variant.endpoint,
                     proxy_base_url=pctx.base_url,
                     timeout=settings.writer_timeout_s,

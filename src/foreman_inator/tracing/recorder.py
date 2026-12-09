@@ -230,10 +230,13 @@ class Recorder:
         prompt_version: str | None = None,
         cache_read_tokens: int = 0,
         cache_write_tokens: int = 0,
+        compaction: bool = False,
     ) -> dict[str, Any] | None:
         """One model response, as the proxy saw it. `tool_calls` items: {id, name, input}.
         `cache_read_tokens` / `cache_write_tokens` (#52): input tokens read from / written
-        to the provider's prompt cache (Anthropic route; 0 elsewhere).
+        to the provider's prompt cache (Anthropic route; 0 elsewhere). `compaction`:
+        OpenCode's summary call (``proxy.budget_notice.is_compaction_request``), not a
+        turn of the writer's own; the row gets ``"compaction": true``.
         Returns the row written (its `output_file` is set when `text` was spilled to a
         file), or None if the recorder is already closed."""
         calls = [
@@ -248,24 +251,25 @@ class Recorder:
             if self._closed:
                 return self._write({"kind": "llm"})
             self._turns += 1
-            return self._write(
-                {
-                    "kind": "llm",
-                    "turn": self._turns,
-                    "actor": "model",
-                    "text": text,
-                    "stop_reason": stop_reason,
-                    "tool_calls": calls,
-                    "raw_content": raw_content,
-                    "usage": _usage(tokens_in, tokens_out, cache_read_tokens, cache_write_tokens),
-                    "model": model,
-                    "request": request,
-                    "latency_ms": latency_ms,
-                    "cost_usd": cost_usd,
-                    "prompt_version": prompt_version,
-                    "output_file": self._spill(text, "llm"),
-                }
-            )
+            row = {
+                "kind": "llm",
+                "turn": self._turns,
+                "actor": "model",
+                "text": text,
+                "stop_reason": stop_reason,
+                "tool_calls": calls,
+                "raw_content": raw_content,
+                "usage": _usage(tokens_in, tokens_out, cache_read_tokens, cache_write_tokens),
+                "model": model,
+                "request": request,
+                "latency_ms": latency_ms,
+                "cost_usd": cost_usd,
+                "prompt_version": prompt_version,
+                "output_file": self._spill(text, "llm"),
+            }
+            if compaction:
+                row["compaction"] = True
+            return self._write(row)
 
     def tool(
         self,

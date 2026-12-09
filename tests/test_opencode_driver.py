@@ -489,10 +489,12 @@ def test_parse_event_shapes_from_opencode_1_18_7():
     }
     ev = parse_event({"type": "message.part.updated", "properties": {"part": part, "time": 1}})
     assert ev == ToolEvent(
-        "call_1", "bash", {"command": "false"}, "exit 1", True, "ses_1", 1000, 2000
+        "call_1", "bash", {"command": "false"}, "exit 1", True, "ses_1", 1000, 2000, "msg_1"
     )
     part["state"] = {"status": "running", "input": {}, "time": {"start": 1}}
-    assert parse_event({"type": "message.part.updated", "properties": {"part": part}}) is None
+    assert parse_event({"type": "message.part.updated", "properties": {"part": part}}) == (
+        oc.ToolStartedEvent("call_1", "msg_1", "ses_1")
+    )
     err = parse_event(
         {
             "type": "session.error",
@@ -540,8 +542,291 @@ def test_the_users_message_part_never_becomes_the_attempts_model_text():
     assert oc.run_final_text(api, answered) == "Hello"
 
 
+class _StoredMessages(OpenCodeSession):
+    """An ``OpenCodeSession`` that serves a fixed ``GET /session/{id}/message`` list."""
+
+    def __init__(self, stored: list[dict]):
+        self.stored = stored
+
+    def messages(self) -> list[dict]:
+        return self.stored
+
+
+def _msg(role: str, *texts: str, **info) -> dict:
+    parts = [{"type": "step-start"}] + [{"type": "text", "text": t} for t in texts]
+    return {"info": {"role": role, **info}, "parts": parts}
+
+
+def test_a_compaction_summary_is_never_the_attempts_final_text():
+    """Shapes from the real 1.18.7 server after an auto compaction (2026-12-09): a user
+    message with a ``compaction`` part, the summary as an assistant message with
+    ``summary: true`` / ``mode: "compaction"``, then a synthetic "Continue" user message.
+    A run stopped right there (budget, timeout) ends on the summary; its final text is
+    the writer's last own words, from the stored session and from the event stream."""
+    work = _msg("assistant", "Reading the tests first.", mode="build")
+    summary = _msg("assistant", "## Objective\n- fix it", mode="compaction", summary=True)
+    api = _StoredMessages([_msg("user", "Fix it."), work, summary])
+    assert api.final_text() == "Reading the tests first."
+
+    ev = parse_event(
+        {
+            "type": "message.updated",
+            "properties": {"info": {"id": "msg_s", "sessionID": "ses_1", "role": "assistant",
+                                    "summary": True, "mode": "compaction", "time": {},
+                                    "finish": "stop"}},
+        }
+    )  # fmt: skip
+    assert isinstance(ev, oc.MessageEvent) and ev.summary is True and ev.finish == "stop"
+    run = oc._Run(session_id="ses_1")
+    for e in [
+        oc.MessageEvent("ses_1", "msg_a", "assistant", True),
+        TextEvent("ses_1", "msg_a", "prt_a", "Reading the tests first."),
+        ev,
+        TextEvent("ses_1", "msg_s", "prt_s", "## Objective"),
+    ]:
+        oc.handle_event(e, run, api, lambda tool_ev: None)
+    assert oc.run_final_text(_NoStoredSession(), run) == "Reading the tests first."
+
+
 def test_iter_sse():
     lines = iter(
         [": keepalive", 'data: {"type": "a"}', "", "event: x", 'data: {"type":', 'data: "b"}', ""]
     )
     assert list(iter_sse(lines)) == [{"type": "a"}, {"type": "b"}]
+
+
+def _sandbox_on(tmp_path: Path, worktree, monkeypatch):
+    """A sandbox policy with mode "on" whose launch is not wrapped in sandbox-exec (the
+    fake runs on any OS; the real profile is tested on its own): what the driver decides
+    from "the writer is sandboxed"."""
+    from foreman_inator.runner import sandbox as sb
+
+    monkeypatch.setattr(oc.sandbox_mod, "wrap", lambda argv, policy: list(argv))
+    scratch = tmp_path / "sandbox-scratch"
+    scratch.mkdir(exist_ok=True)
+    return sb.Policy.create(worktree.path, scratch, mode="on")
+
+
+def test_the_writer_rules_go_to_a_read_only_file_outside_the_writers_reach(
+    tmp_path: Path, worktree, monkeypatch
+):
+    """Review of the compaction change: after a compaction the user prompt is gone, so
+    the trusted Rules and Steps (``WriterPrompt.rules``, plus ``RULES_FILE_NOTE``) go in a
+    file the config lists under ``instructions``, which OpenCode keeps in the system
+    prompt of every call. It sits beside the attempt's state dir, not in it (the writer's
+    sandbox may write the state dir), read-only on disk, and goes with the state."""
+    from foreman_inator.tickets.prompt import build_writer_prompt
+    from test_ticket_prompt import attempt, ticket
+
+    wp = build_writer_prompt(ticket(), attempt(1), verify_command="make test")
+    policy = _sandbox_on(tmp_path, worktree, monkeypatch)
+    fake = FakeOpenCode(tmp_path / "oc", Script([say("Done.")]))
+    fake.driver(keep_state=True).run(
+        attempt_id=7, worktree=worktree, prompt=wp.text, endpoint=ENDPOINT,
+        proxy_base_url=PROXY, timeout=20.0, writer_rules=wp.rules, sandbox=policy,
+    )  # fmt: skip
+    (launch,) = fake.launches()
+    assert launch["config"]["compaction"] == {"auto": True}
+    (rules,) = launch["config"]["instructions"]
+    path = Path(rules)
+    state = Path(launch["env"]["OPENCODE_CONFIG"]).parent
+    assert path.is_absolute() and path.name == oc.WRITER_RULES_FILE
+    assert path.parent == oc.rules_dir_for(state) and path.parent.parent == state.parent
+    assert state not in path.parents and worktree.path.resolve() not in path.parents
+    assert path.read_text() == f"{wp.rules.rstrip()}\n\n{oc.RULES_FILE_NOTE}\n"
+    assert path.stat().st_mode & 0o777 == 0o444
+    assert path.parent.stat().st_mode & 0o777 == 0o555
+    oc.remove_rules_dir(path.parent)
+    assert not path.parent.exists()
+
+    # Without keep_state the rules go with the state dir.
+    gone = FakeOpenCode(tmp_path / "oc3", Script([say("Done.")]))
+    gone.driver().run(
+        attempt_id=8, worktree=worktree, prompt=wp.text, endpoint=ENDPOINT,
+        proxy_base_url=PROXY, timeout=20.0, writer_rules=wp.rules, sandbox=policy,
+    )  # fmt: skip
+    (launch,) = gone.launches()
+    assert not Path(launch["config"]["instructions"][0]).parent.exists()
+
+
+def test_without_a_rules_file_the_attempt_never_compacts(tmp_path: Path, worktree, monkeypatch):
+    """No Rules and Steps to keep (a prompt not built from a writer template), or the
+    file cannot be written: the attempt still runs, with compaction off, rather than
+    compact and go on from a summary's paraphrase of its rules."""
+    plain = FakeOpenCode(tmp_path / "oc", Script([say("Done.")]))
+    assert run(plain, worktree).status == "finished"
+    (launch,) = plain.launches()
+    assert "instructions" not in launch["config"]
+    assert launch["config"]["compaction"] == {"auto": False}
+
+    def disk_full(*a, **k):
+        raise OSError(28, "No space left on device")
+
+    policy = _sandbox_on(tmp_path, worktree, monkeypatch)
+    monkeypatch.setattr(oc, "write_rules_file", disk_full)
+    broken = FakeOpenCode(tmp_path / "oc2", Script([say("Done.")]))
+    result = broken.driver().run(
+        attempt_id=7, worktree=worktree, prompt="x", endpoint=ENDPOINT,
+        proxy_base_url=PROXY, timeout=20.0, writer_rules="Rules.\n", sandbox=policy,
+    )  # fmt: skip
+    assert result.status == "finished"
+    (launch,) = broken.launches()
+    assert "instructions" not in launch["config"]
+    assert launch["config"]["compaction"] == {"auto": False}
+
+
+def test_an_unsandboxed_attempt_never_compacts(tmp_path: Path, worktree):
+    """Without a sandbox (none, or mode "off") the writer could chmod and rewrite its own
+    rules file, which OpenCode re-reads into every system prompt: no file is written,
+    and the attempt runs without compaction."""
+    from foreman_inator.runner import sandbox as sb
+
+    off = sb.Policy(worktree=worktree.path, scratch=tmp_path, mode="off")
+    for i, policy in enumerate((None, off)):
+        fake = FakeOpenCode(tmp_path / f"oc{i}", Script([say("Done.")]))
+        fake.driver(keep_state=True).run(
+            attempt_id=7, worktree=worktree, prompt="x", endpoint=ENDPOINT,
+            proxy_base_url=PROXY, timeout=20.0, writer_rules="Rules.\n", sandbox=policy,
+        )  # fmt: skip
+        (launch,) = fake.launches()
+        assert "instructions" not in launch["config"]
+        assert launch["config"]["compaction"] == {"auto": False}
+        assert not list((tmp_path / f"oc{i}" / "state" / "attempts").glob("*-rules"))
+
+
+def test_the_rules_dir_is_removed_when_the_launch_fails_before_the_server(
+    tmp_path: Path, worktree, monkeypatch
+):
+    """An error between writing the rules and starting the server (building the server,
+    the recorder's prompt row) still removes the rules dir."""
+    policy = _sandbox_on(tmp_path, worktree, monkeypatch)
+
+    class Boom(RuntimeError):
+        pass
+
+    def broken_server(*a, **k):
+        raise Boom("no server")
+
+    monkeypatch.setattr(oc, "OpenCodeServer", broken_server)
+    fake = FakeOpenCode(tmp_path / "oc", Script([say("Done.")]))
+    with pytest.raises(Boom):
+        fake.driver().run(
+            attempt_id=7, worktree=worktree, prompt="x", endpoint=ENDPOINT,
+            proxy_base_url=PROXY, timeout=20.0, writer_rules="Rules.\n", sandbox=policy,
+        )  # fmt: skip
+    attempts = tmp_path / "oc" / "state" / "attempts"
+    assert not list(attempts.glob("*-rules")) if attempts.exists() else True
+
+
+def test_the_sandbox_lets_the_server_read_the_rules_but_never_write_them(tmp_path: Path):
+    """The writer's tools run in the server's sandbox: the rules dir is in its reads
+    only, while the state dir beside it stays writable."""
+    from foreman_inator.runner import sandbox as sb
+
+    wt, scratch = tmp_path / "wt", tmp_path / "scratch"
+    wt.mkdir(), scratch.mkdir()
+    state = tmp_path / "state" / "attempts" / "a7-abc123"
+    rules = oc.rules_dir_for(state)
+    rules.mkdir(parents=True)
+    policy = sb.Policy.create(wt, scratch, mode="on", home=tmp_path / "home")
+    server = OpenCodeServer(
+        wt, config={}, attempt_dir=state, shared_dir=tmp_path / "shared", sandbox=policy,
+        reads=(rules,),
+    )  # fmt: skip
+    import re
+
+    profile = sb.render_profile(server.sandbox_policy())
+    writes = [ln for ln in profile.splitlines() if ln.startswith("(allow file-write")]
+    reads = [ln for ln in profile.splitlines() if ln.startswith("(allow file-read*")]
+    writable = [
+        Path(p) for ln in writes for p in re.findall(r'\((?:subpath|literal) "([^"]+)"\)', ln)
+    ]
+    r = rules.resolve()
+    assert any(str(r) in ln for ln in reads)
+    assert not any(r == w or w in r.parents for w in writable), "rules dir is writable"
+    assert state.resolve() in writable
+
+
+class _AbortCounter(_NoStoredSession):
+    def __init__(self) -> None:
+        self.aborts = 0
+
+    def abort(self, timeout: float = 10.0) -> bool:
+        self.aborts += 1
+        return True
+
+
+def _msg_ev(mid: str, role: str, completed: bool = False, finish=None, summary=False):
+    return oc.MessageEvent("ses_1", mid, role, completed, finish=finish, summary=summary)
+
+
+def test_a_final_answer_over_the_limit_ends_the_run_before_the_compaction():
+    """Event order from the real 1.18.7 server (2026-12-09) when the call that gives the
+    final answer ends over the compaction limit: the answer completes with ``stop``, then
+    a new user message (the compaction marker) appears, then the summary, "Continue" and
+    one more turn. The run ends at that user message and the session is aborted, so the
+    writer's last words stay its answer."""
+    api, run = _AbortCounter(), oc._Run(session_id="ses_1")
+    before = [
+        _msg_ev("u1", "user"),
+        _msg_ev("a1", "assistant"),
+        _msg_ev("a1", "assistant", True, "tool-calls"),
+        _msg_ev("a2", "assistant"),
+        _msg_ev("a2", "assistant", True, "stop"),
+        _msg_ev("a2", "assistant", True, "stop"),  # repeated updates change nothing
+    ]
+    assert [oc.handle_event(e, run, api, lambda t: None) for e in before] == [False] * 6
+    assert oc.handle_event(_msg_ev("u2", "user"), run, api, lambda t: None) is True
+    assert run.answered_early and api.aborts == 1
+
+
+def test_a_compaction_in_the_middle_of_the_work_does_not_end_the_run():
+    """Over the limit after a tool call: the compaction marker follows ``tool-calls``, and
+    the "Continue" message follows the summary; neither ends the run."""
+    api, run = _AbortCounter(), oc._Run(session_id="ses_1")
+    events = [
+        _msg_ev("u1", "user"),
+        _msg_ev("a1", "assistant", True, "tool-calls"),
+        _msg_ev("u2", "user"),  # compaction marker
+        _msg_ev("s1", "assistant", True, "stop", summary=True),
+        _msg_ev("u3", "user"),  # "Continue if you have next steps"
+        _msg_ev("a2", "assistant"),
+    ]
+    assert [oc.handle_event(e, run, api, lambda t: None) for e in events] == [False] * 6
+    assert not run.answered_early and api.aborts == 0
+
+
+def test_a_compaction_summary_is_not_counted_as_an_assistant_message():
+    run = oc._Run(session_id="ses_1")
+    for e in [
+        _msg_ev("a1", "assistant", True, "tool-calls"),
+        _msg_ev("s1", "assistant", True, "stop", summary=True),
+        _msg_ev("a2", "assistant", True, "stop"),
+    ]:
+        oc.handle_event(e, run, _AbortCounter(), lambda t: None)
+    result = OpenCodeDriver()._result(
+        _NoStoredSession(), run, "ses_1", False, 60.0, time.monotonic()
+    )
+    assert result.assistant_messages == 2
+
+
+def test_an_answer_whose_message_made_tool_calls_never_ends_the_run():
+    """Belt and braces for the early end: a message that says ``stop`` but made tool
+    calls is still working, whether those calls are running or have finished."""
+    api, run = _AbortCounter(), oc._Run(session_id="ses_1")
+    started = oc.ToolStartedEvent("call_9", "a1", "ses_1")
+    for e in [_msg_ev("u1", "user"), _msg_ev("a1", "assistant"), started,
+              _msg_ev("a1", "assistant", True, "stop")]:  # fmt: skip
+        assert oc.handle_event(e, run, api, lambda t: None) is False
+    assert oc.handle_event(_msg_ev("u2", "user"), run, api, lambda t: None) is False
+    done = ToolEvent("call_9", "bash", {}, "ok", False, "ses_1", 1, 2, message_id="a1")
+    assert oc.handle_event(done, run, api, lambda t: None) is False
+    assert oc.handle_event(_msg_ev("u3", "user"), run, api, lambda t: None) is False
+    # a finished tool event alone (no running state seen) marks its message too
+    run2 = oc._Run(session_id="ses_1")
+    for e in [_msg_ev("a2", "assistant"),
+              ToolEvent("call_8", "read", {}, "x", False, "ses_1", 1, 2, message_id="a2"),
+              _msg_ev("a2", "assistant", True, "stop")]:  # fmt: skip
+        oc.handle_event(e, run2, api, lambda t: None)
+    assert oc.handle_event(_msg_ev("u4", "user"), run2, api, lambda t: None) is False
+    assert api.aborts == 0

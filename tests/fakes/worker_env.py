@@ -172,6 +172,7 @@ class RecordingDriver:
     def __init__(self, inner: Any) -> None:
         self.inner = inner
         self.prompts: list[str] = []
+        self.rules: list[str | None] = []  # the writer_rules each run was given
         self.endpoints: list[str] = []
         self.crash_next = False
         self.in_flight = 0
@@ -182,6 +183,7 @@ class RecordingDriver:
 
     def run(self, **kw: Any) -> Any:
         self.prompts.append(kw["prompt"])
+        self.rules.append(kw.get("writer_rules"))
         self.endpoints.append(kw["endpoint"].name)
         if self.crash_next:
             self.crash_next = False

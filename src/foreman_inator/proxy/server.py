@@ -91,6 +91,9 @@ message of the request it forwards (``chat/completions`` and ``messages``; shape
 of any other shape untouched. The client's response is unchanged; the span's
 ``input.value`` and the recorder's ``request`` keep the client's body; the span gets
 ``llm.budget_notice = True``. The notice's tokens are billed and counted like any others.
+OpenCode's compaction call (``budget_notice.is_compaction_request``) never gets the
+notice, its span gets ``llm.compaction = True``, and it is never the "stalled" call
+(`last_call_stalled`): the driver may abort it on purpose, once the writer has answered.
 
 Usage: with ``store=``, each finished call in an attempt context (``/a/``, ``/x/``, or
 ``/c/`` with ``attempt_id`` and no ``review_id``) runs ``store.add_attempt_usage``. Pass
@@ -198,7 +201,7 @@ from foreman_inator import tracing
 from foreman_inator.config import Config, ConfigError, ModelEndpoint
 
 from . import pricing, zai_quota
-from .budget_notice import BudgetUse, with_notice
+from .budget_notice import BudgetUse, is_compaction_request, with_notice
 
 log = logging.getLogger(__name__)
 
@@ -1330,7 +1333,8 @@ class ModelProxy:
             return error_response(r.status, r.code, r.message, r.type, anthropic=anthropic)
 
         call = _Call(self, ctx, ep, rest, body, t0_ns)
-        if use is not None and use.near:
+        call.compaction = rest != "embeddings" and is_compaction_request(body)
+        if use is not None and use.near and not call.compaction:
             # Near its attempt budget: the wrap-up notice goes after the conversation in
             # what is forwarded only; `call.body` (span, recording) keeps the client's.
             noticed = with_notice(body, rest, use.text())
@@ -1703,6 +1707,7 @@ class _Call:
         self.release: Callable[[], None] | None = None  # gives the local slot back
         self.fallback_note: str | None = None  # decision 2: "local slot busy, used <model>"
         self.budget_notice = False  # the wrap-up notice was added upstream (budget_notice)
+        self.compaction = False  # OpenCode's compaction (summary) call
 
     def release_slot(self) -> None:
         """Give the local slot back (once). Safe to call when none is held."""
@@ -1806,6 +1811,7 @@ class _Call:
                     "llm.local_fallback": self.fallback_note,
                     "llm.fallback_from": ctx.fallback_from,
                     "llm.budget_notice": self.budget_notice or None,
+                    "llm.compaction": self.compaction or None,
                 },
             )
 
@@ -1844,6 +1850,7 @@ class _Call:
                         cost_usd=cost,
                         prompt_version=ctx.prompt_version,
                         **_recorder_cache_kwargs(rec, cache_read, cache_write),
+                        **({"compaction": True} if self.compaction else {}),
                     )
                 except Exception as exc:
                     log.warning("proxy: recorder row failed: %s", type(exc).__name__)
@@ -1863,7 +1870,9 @@ class _Call:
                     "proxy: usage for attempt %s not stored: %s", ctx.attempt_id, exc.__class__
                 )
 
-        if ctx.counts_toward_attempt and self.rest != "embeddings":
+        # A compaction call is not the writer's own turn, and the driver aborts one that
+        # follows the writer's final answer (runner.opencode.handle_event).
+        if ctx.counts_toward_attempt and self.rest != "embeddings" and not self.compaction:
             stalled = not complete and tokens_out == 0 and not text and not tee.calls()
             self.proxy._note_call(ctx.attempt_id, stalled=stalled)  # type: ignore[arg-type]
 

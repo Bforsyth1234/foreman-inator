@@ -503,6 +503,48 @@ def test_last_call_stalled_is_a_cut_off_reply_with_no_output(fake, spans):
         assert _wait_for(lambda: not proxy.last_call_stalled(21)), "a finished reply resets it"
 
 
+def test_a_cut_off_compaction_call_is_never_the_stalled_call(fake, spans):
+    """The OpenCode driver aborts the session when OpenCode starts compacting after the
+    writer's final answer, which cuts OpenCode's summary call off with no output. That
+    is not a stalled writer: the attempt keeps its result."""
+    from foreman_inator.proxy.budget_notice import COMPACTION_PROMPTS
+
+    fake.hold_stream = threading.Event()
+    proxy = ModelProxy(MODELS, transport=fake.transport, port=0)
+    with proxy:
+        base = proxy.base_url(23)
+        fake.queue_reply("", tokens=(40, 0))
+        summary = chat(stream=True)
+        summary["messages"] = [{"role": "user", "content": COMPACTION_PROMPTS[0]}]
+        with (
+            httpx.Client(timeout=5) as c,
+            c.stream("POST", f"{base}/chat/completions", json=summary) as r,
+        ):
+            next(r.iter_raw())
+        assert _wait_for(lambda: any(s.name == "llm.call" for s in spans.get_finished_spans()))
+        assert proxy.last_call_stalled(23) is False
+        fake.hold_stream.set()
+        fake.hold_stream = None
+
+
+async def test_the_compaction_call_is_marked_in_the_recording(fake, spans, tmp_path):
+    """Trace views can tell OpenCode's summary call from the writer's own turns."""
+    from foreman_inator.proxy.budget_notice import COMPACTION_PROMPTS
+
+    proxy = make_proxy(fake)
+    summary = chat()
+    summary["messages"] = [{"role": "user", "content": COMPACTION_PROMPTS[0]}]
+    with tracing.Recorder(tmp_path / "rec", 7, 43) as rec:
+        async with client_for(proxy) as c:
+            fake.queue_reply("editing", tokens=(10, 2))
+            assert (await c.post("/a/43/v1/chat/completions", json=chat())).status_code == 200
+            fake.queue_reply("## Objective", tokens=(10, 2))
+            assert (await c.post("/a/43/v1/chat/completions", json=summary)).status_code == 200
+    rows = [r for r in _raw_rows(rec.path) if r["kind"] == "llm"]
+    assert [r.get("compaction") for r in rows] == [None, True]
+    tracing.load_recording(rec.path)  # fde-kit still reads it
+
+
 def _partial_rows(rec) -> list[dict]:
     with rec.partial_path.open() as fh:
         return [json.loads(line) for line in fh if line.strip()]

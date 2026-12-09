@@ -86,7 +86,20 @@ Step by step:
    only the tests for the files it changed and stop; OpenCode's own
    conversation never holds the note. When one of its model calls is refused
    at the per-attempt budget, the worker ends the writer then, as it does at
-   the writer timeout, instead of letting OpenCode retry the refused call. The
+   the writer timeout, instead of letting OpenCode retry the refused call.
+   Once the conversation reaches 80K tokens, OpenCode compacts it: one extra
+   model call (counted and recorded with the attempt's others, and never given
+   the wrap-up note) writes a summary, and the writer goes on from that summary
+   and its last few steps instead of re-sending every file it has read on each
+   call. The prompt's rules and steps are also in OpenCode's system prompt (from
+   a read-only file the writer's sandbox cannot change), so they stay word for
+   word after a summary. An attempt whose rules cannot be kept that way runs
+   without compaction, and so does every attempt in a repo with the sandbox
+   off, where the writer could change that file. For a runaway attempt this halves
+   the cost; a writer that stays under 80K, as most clean tickets do, is
+   unchanged (across 78 recorded GLM attempts, 84 to 92% of the cost before).
+   If the writer's final answer is what crosses 80K, the worker ends the run
+   there rather than let OpenCode summarise and ask for another turn. The
    worker commits what it wrote.
 5. **Verify.** The worker runs the repo's check command (detected, or saved
    with `fman repo set-verify`) under the sandbox. A ticket with no command is
