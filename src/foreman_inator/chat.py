@@ -392,6 +392,7 @@ class _Turn:
     answered_by: str | None = None  # the last model that answered a call
     fallback: str | None = None  # decision 2: the cloud model used while local was busy
     parts: dict[str, str] = field(default_factory=dict)  # part id -> text so far
+    held: list[Any] = field(default_factory=list)
     tool_calls: int = 0
     refused: bool = False
     done: threading.Event = field(default_factory=threading.Event)
@@ -423,6 +424,7 @@ class _Live:
     first_message: str | None = None
     refused_text: str | None = None
     warned: frozenset[tuple[int, tuple[str, ...]]] = frozenset()
+    roles: dict[str, str] = field(default_factory=dict)
 
 
 def _iso(value: Any) -> str | None:
@@ -1349,13 +1351,23 @@ class ChatManager:
             self._finish_turn(live, turn, result, error)
 
     def _on_event(self, live: _Live, turn: _Turn, ev: Any) -> None:
+        """One OpenCode event -> chat events. Only the model's own text becomes ``text``
+        (#86, GH #93): OpenCode publishes a text part for the *user* message too, so
+        ``live.roles`` remembers each message's role from its ``message.updated``; a
+        part of a ``user`` message is dropped, and one that arrives before its role is
+        held until then."""
         sid = live.id
         if isinstance(ev, oc.TextEvent):
-            new = self.scrub(ev.text)
-            mode, text = text_delta(turn.parts.get(ev.part_id, ""), new)
-            turn.parts[ev.part_id] = new
-            if text or mode == "replace":
-                self._emit(sid, "text", {"part": ev.part_id, "mode": mode, "text": text})
+            role = live.roles.get(ev.message_id)
+            if role == "user":
+                return
+            if role is None:
+                turn.held.append(ev)
+            else:
+                self._text(live, turn, ev)
+        elif isinstance(ev, oc.MessageEvent):
+            live.roles[ev.message_id] = ev.role
+            self._settle(live, turn, ev.message_id)
         elif isinstance(ev, oc.ToolEvent):
             turn.tool_calls += 1
             self._emit(
@@ -1373,10 +1385,32 @@ class ChatManager:
         elif isinstance(ev, oc.StatusEvent) and ev.status == "retry":
             self._emit(sid, "status", {"state": "retry", "turn": turn.seq})
 
+    def _text(self, live: _Live, turn: _Turn, ev: Any) -> None:
+        """One model text part (the whole text so far) -> a ``text`` append or replace."""
+        new = self.scrub(ev.text)
+        mode, text = text_delta(turn.parts.get(ev.part_id, ""), new)
+        turn.parts[ev.part_id] = new
+        if text or mode == "replace":
+            self._emit(live.id, "text", {"part": ev.part_id, "mode": mode, "text": text})
+
+    def _settle(self, live: _Live, turn: _Turn, message_id: str | None) -> None:
+        """The held text parts of ``message_id`` (every held part when None, at the turn's
+        end): dropped for a ``user`` message, shown otherwise. A part whose role never
+        came is shown: nothing says it is the user's, and a dropped event stream can lose
+        the model's ``message.updated`` too."""
+        kept: list[Any] = []
+        for ev in turn.held:
+            if message_id is not None and ev.message_id != message_id:
+                kept.append(ev)
+            elif live.roles.get(ev.message_id) != "user":
+                self._text(live, turn, ev)
+        turn.held = kept
+
     def _finish_turn(
         self, live: _Live, turn: _Turn, result: Any, error: BaseException | None
     ) -> None:
         sid = live.id
+        self._settle(live, turn, None)
         refusal = self.spend.refusal_for_chat(sid)
         if refusal is not None:
             status = "refused"

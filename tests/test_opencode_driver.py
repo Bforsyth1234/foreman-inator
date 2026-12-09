@@ -181,7 +181,8 @@ def test_scripted_edit_yields_tool_spans_rows_and_diff(tmp_path: Path, worktree:
     assert not any(s.name == "llm.call" for s in spans)  # those come from the proxy (#9)
 
     rows = read_rows(rec_path)
-    assert [r["kind"] for r in rows if r["kind"] in ("user", "tool")] == ["user"] + ["tool"] * 5
+    spoken = [r["kind"] for r in rows if r["kind"] in ("user", "llm", "tool")]
+    assert spoken == ["user"] + ["tool"] * 5
     assert rows[1]["text"].startswith("Change hello()")
     tool_rows = [r for r in rows if r["kind"] == "tool"]
     assert tool_rows[2]["name"] == "edit" and tool_rows[2]["is_error"] is False
@@ -503,6 +504,40 @@ def test_parse_event_shapes_from_opencode_1_18_7():
     )
     assert err == oc.ErrorEvent("ses_1", "MessageAbortedError", "MessageAbortedError: aborted")
     assert parse_event({"type": "lsp.updated", "properties": {}}) is None
+
+
+class _NoStoredSession:
+    """An ``OpenCodeSession`` whose ``GET /session/{id}/message`` fails."""
+
+    def final_text(self) -> None:
+        raise OpenCodeError("GET /session/ses_1/message: 500")
+
+
+def test_the_users_message_part_never_becomes_the_attempts_model_text():
+    """#86 (GH #93), the writer's side: OpenCode publishes a text part for the *user*
+    message too (the fake server does as well). The attempt's final text is the assistant
+    message's, also when the stored session cannot be read and it comes from the parts
+    seen on the event stream; a turn that ended before the model said anything has no
+    final text, never the prompt."""
+    api = _NoStoredSession()
+    user = [
+        oc.MessageEvent("ses_1", "msg_u", "user", True),
+        TextEvent("ses_1", "msg_u", "prt_u", "Change hello() to return 'hello'."),
+    ]
+    model = [
+        oc.MessageEvent("ses_1", "msg_a", "assistant", False),
+        TextEvent("ses_1", "msg_a", "prt_a", "Hel"),
+        TextEvent("ses_1", "msg_a", "prt_a", "Hello"),
+    ]
+    cut_off, answered = oc._Run(session_id="ses_1"), oc._Run(session_id="ses_1")
+    for ev in user:
+        assert oc.handle_event(ev, cut_off, api, lambda tool_ev: None) is False
+    for ev in user + model:
+        assert oc.handle_event(ev, answered, api, lambda tool_ev: None) is False
+    assert cut_off.user_messages == {"msg_u"} and cut_off.assistant == {}
+    assert oc.run_final_text(api, cut_off) == ""
+    assert list(answered.assistant) == ["msg_a"]
+    assert oc.run_final_text(api, answered) == "Hello"
 
 
 def test_iter_sse():

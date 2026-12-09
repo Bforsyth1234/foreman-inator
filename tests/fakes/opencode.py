@@ -41,6 +41,12 @@ Setup failures (#53), as `Script` fields rather than steps (they happen before a
 makes `POST /session/<id>/prompt_async` fail, `startup_exit=4` makes the fake binary exit
 before it listens; `fail_launches=N` limits any of them to the first N server launches
 (0: every launch), so a test can fail once and then succeed.
+
+The user's message (#86, GH #93): as the real server does, a prompt first publishes the
+*user* message's `message.updated` (role "user") and then its text part (the prompt
+itself) over `message.part.updated`, before the assistant message's. A `Script` with
+`part_before_role=True` swaps those two, for a consumer that holds a part until its
+message's role is known.
 """
 
 from __future__ import annotations
@@ -128,6 +134,7 @@ class Script:
     prompt_status: int = 0  # #53: POST /session/<id>/prompt_async answers this status
     startup_exit: int | None = None  # #53: the binary exits with this code before listening
     fail_launches: int = 0  # #53: the failures above only on the first N launches (0: all)
+    part_before_role: bool = False
 
     def to_json(self) -> str:
         return json.dumps(asdict(self))
@@ -310,7 +317,9 @@ class FakeOpenCodeServer:
 
     # ------------------------------------------------------------------ the scripted run
 
-    def _message(self, s: _Session, role: str, **extra: Any) -> dict[str, Any]:
+    def _message(
+        self, s: _Session, role: str, announce: bool = True, **extra: Any
+    ) -> dict[str, Any]:
         info = {
             "id": _id("msg"),
             "sessionID": s.id,
@@ -320,7 +329,8 @@ class FakeOpenCodeServer:
         }
         msg = {"info": info, "parts": []}
         s.messages.append(msg)
-        self.emit("message.updated", {"sessionID": s.id, "info": info})
+        if announce:
+            self.emit("message.updated", {"sessionID": s.id, "info": info})
         return msg
 
     def _part(self, s: _Session, msg: dict[str, Any], part: dict[str, Any]) -> None:
@@ -371,8 +381,13 @@ class FakeOpenCodeServer:
 
     def _run(self, s: _Session, prompt_text: str, body: dict[str, Any]) -> None:
         s.busy = True
-        user = self._message(s, "user", agent=body.get("agent"), model=body.get("model"))
+        late = self.script.part_before_role
+        user = self._message(
+            s, "user", announce=not late, agent=body.get("agent"), model=body.get("model")
+        )
         self._part(s, user, {"id": _id("prt"), "type": "text", "text": prompt_text})
+        if late:
+            self.emit("message.updated", {"sessionID": s.id, "info": user["info"]})
         self.emit("session.status", {"sessionID": s.id, "status": {"type": "busy"}})
         model = body.get("model") or {}
         asst = self._message(
