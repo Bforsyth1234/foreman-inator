@@ -380,9 +380,12 @@ replay against the current champion (at least `min_cases` cases scored on both
 sides; "wins" needs at least as many passes, no higher cost per pass, and
 strictly better on one). A reviewer must also hold up live: over at least
 `live_min_sample` (30) shadowed PRs that you decided, its agreement with you is
-not lower and its cost per review not higher than the champion's. There is no
-live check for writers yet, so a writer is promoted only with `--replay-only`,
-and the history notes that.
+not lower and its cost per review not higher than the champion's. A writer
+must hold up in a traffic split (`fman experiment split start`): over at least
+`live_min_sample` decided first attempts on each side, its accept rate is not
+lower and its cost per accepted ticket not higher than the champion's. With no
+split, or too few decided attempts, a writer is promoted only with
+`--replay-only`, and the history notes that.
 
 Also built (SPEC milestone 5): seeded-bug reviewer tests (`fman experiment run
 --mode seeded`), a traffic split between two writers (`fman experiment split`),
