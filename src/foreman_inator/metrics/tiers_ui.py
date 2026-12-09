@@ -179,14 +179,17 @@ def _find(cfg: Config, name: str) -> ModelEndpoint:
     raise _Fail(f"no endpoint named {name!r}")
 
 
-def endpoint_from_form(form: Mapping[str, str]) -> ModelEndpoint:
-    """The endpoint the form describes (``api_key_ref`` from ``key_name``). Raises
-    ``ConfigError``/``_Fail`` on a malformed field; the rest is ``validated``'s job."""
+def endpoint_from_form(form: Mapping[str, str], base: ModelEndpoint | None = None) -> ModelEndpoint:
+    """The endpoint the form describes (``api_key_ref`` from ``key_name``). ``base``:
+    the endpoint being edited, whose fields the form does not show (``plan_usd_month``,
+    ``plan_tier``, ``attempt_budget_usd``) are kept; a new endpoint gets their defaults.
+    Raises ``ConfigError``/``_Fail`` on a malformed field; the rest is ``validated``'s
+    job."""
     tier_text = form.get("tier", "").strip()
     if not tier_text.isdigit():
         raise _Fail("tier must be 1, 2 or 3")
     key_name = form.get("key_name", "").strip()
-    return ModelEndpoint(
+    shown = dict(
         name=form.get("name", "").strip(),
         tier=int(tier_text),
         kind=form.get("kind", "").strip(),  # type: ignore[arg-type]
@@ -197,6 +200,9 @@ def endpoint_from_form(form: Mapping[str, str]) -> ModelEndpoint:
         wire=form.get("wire", "openai").strip() or "openai",  # type: ignore[arg-type]
         vision=form.get("vision") == "1",
     )
+    if base is None:
+        return ModelEndpoint(**shown)  # type: ignore[arg-type]
+    return replace(base, **shown)  # type: ignore[arg-type]
 
 
 def put_endpoint(cfg: Config, ep: ModelEndpoint, original: str = "") -> Config:
@@ -614,8 +620,9 @@ def routes(
     def put(request: Request, form: dict[str, str]) -> tuple[Config, str]:
         cfg = load()
         original = form.get("original", "").strip()
+        base = _find(cfg, original) if original else None
         try:
-            ep = endpoint_from_form(form)
+            ep = endpoint_from_form(form, base)
         except ConfigError as exc:
             raise _Fail(str(exc)) from None
         key = form.get("api_key", "").strip()

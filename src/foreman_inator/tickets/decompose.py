@@ -373,12 +373,15 @@ def budget_refusal(
 ) -> str | None:
     """#58's per-attempt budget applied to this one call, before it is sent, on the
     proxy's own estimate (``ModelProxy._estimate``: request bytes / 3 tokens in,
-    ``max_tokens`` out). None when it fits; ``None`` limits are off."""
+    ``max_tokens`` out). The budget is ``ep``'s own ``attempt_budget_usd`` when it has
+    one, else ``attempt_budget_usd``. None when it fits; ``None`` limits are off."""
     raw = json.dumps(body).encode()
     tokens_in = pricing.estimate_tokens(raw)
     limit = max_input_tokens_cloud if ep.is_cloud else max_input_tokens_local
     if limit is not None and tokens_in > int(limit):
         return f"about {tokens_in} input tokens, over the per-attempt limit of {int(limit)}"
+    if ep.is_cloud and attempt_budget_usd is not None and ep.attempt_budget_usd is not None:
+        attempt_budget_usd = ep.attempt_budget_usd
     if ep.is_cloud and attempt_budget_usd is not None:
         cost = pricing.cost_usd(ep, tokens_in, int(body.get("max_tokens") or MAX_TOKENS))
         if cost > float(attempt_budget_usd) + 1e-9:

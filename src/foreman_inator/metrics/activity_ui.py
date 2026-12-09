@@ -348,7 +348,7 @@ def _columns(
     waiters = [w for repo in sorted({t.repo for t in tickets}) for w in locks.waiting(repo)]
     waits = {w.ticket_id: w.blockers for w in waiters}  # () when only a chat holds the files
     chat_waits = {w.ticket_id: w.chats for w in waiters if w.chats}
-    budget = config.attempt_budget_usd if config is not None else None
+    budget = config.attempt_budget_for if config is not None else None
     models = config.models if config is not None else ()
     plan_models = frozenset(m.name for m in models if m.plan_usd_month is not None)
     cap = int(config.max_open_prs_per_repo) if config is not None else None

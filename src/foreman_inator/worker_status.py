@@ -28,7 +28,7 @@ from collections.abc import Sequence
 
 import httpx
 
-from foreman_inator.config import Config
+from foreman_inator.config import AttemptBudget, Config, attempt_budget_of
 from foreman_inator.db.store import COLUMNS, Attempt, Pair, PlanSpend, Store, Ticket
 from foreman_inator.experiments import variants
 from foreman_inator.locks import Locks
@@ -60,7 +60,7 @@ def _usd(value: float) -> str:
 
 def _attempt_text(
     attempts: Sequence[Attempt],
-    budget_usd: float | None = None,
+    budget_usd: AttemptBudget = None,
     plan_models: frozenset[str] = frozenset(),
     plan: PlanSpend | None = None,
 ) -> str:
@@ -83,8 +83,9 @@ def _attempt_text(
         cost = f", {_usd(a.cost_usd)}"
         # #58: the attempt's spend against its budget. A flat-fee plan model's calls skip
         # the USD budget (their cost is list price only), so no "of $budget" for them.
-        if budget_usd is not None and a.model not in plan_models:
-            cost += f" of {_usd(budget_usd)}"
+        limit = attempt_budget_of(budget_usd, a.model)  # the model's own, when it has one
+        if limit is not None and a.model not in plan_models:
+            cost += f" of {_usd(limit)}"
     return f"attempt {len(attempts)} ({a.trigger}, {a.model}, tier {a.tier}{cost}): {state}"
 
 
@@ -101,7 +102,7 @@ def _line(
     attempts: Sequence[Attempt],
     waits: dict[int, tuple[int, ...]] | None = None,
     store: Store | None = None,
-    budget_usd: float | None = None,
+    budget_usd: AttemptBudget = None,
     open_pr_cap: int | None = None,
     chat_waits: dict[int, tuple[int, ...]] | None = None,
     spend: Spend | None = None,
@@ -289,7 +290,7 @@ def render_status(
     waiters = [w for repo in sorted({t.repo for t in tickets}) for w in locks.waiting(repo)]
     waits = {w.ticket_id: w.blockers for w in waiters}  # () when only a chat holds the files
     chat_waits = {w.ticket_id: w.chats for w in waiters if w.chats}
-    budget = config.attempt_budget_usd if config is not None else None
+    budget = config.attempt_budget_for if config is not None else None
     models = config.models if config is not None else ()
     plans = frozenset(m.name for m in models if m.plan_usd_month is not None)
     cap = int(config.max_open_prs_per_repo) if config is not None else None

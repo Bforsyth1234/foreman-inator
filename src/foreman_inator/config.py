@@ -87,6 +87,8 @@ Layout (every key optional; missing keys take the defaults below)::
     #                    # per week; `fman status` shows estimated credits against them
     # wire = "openai"    # openai | anthropic: how OpenCode talks to it through the proxy
     #                    # (#52). "anthropic": the native Messages route, with prompt caching.
+    # attempt_budget_usd = 3.0  # one attempt's cloud spend on this model (default: the
+    #                    # global attempt_budget_usd); for a pricier model that needs room
 
 Unknown keys are an error, and so is anything that looks like a plain-text key.
 """
@@ -95,7 +97,7 @@ import ipaddress
 import math
 import re
 import tomllib
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 from typing import Any, Literal
@@ -130,6 +132,16 @@ DEFAULT_CHAT_MONTHLY_USD = 20.0
 DEFAULT_RETENTION_DAYS = 90.0
 #: A flat-fee plan's highest believable ``plan_usd_month``; above it is a typo.
 PLAN_USD_MONTH_MAX = 1000.0
+
+#: A per-attempt USD budget as display code takes it: one amount for every attempt, or a
+#: lookup by the attempt's model name (``Config.attempt_budget_for``); None: not shown.
+AttemptBudget = float | Callable[[str], float] | None
+
+
+def attempt_budget_of(budget: AttemptBudget, model: str) -> float | None:
+    """The amount ``budget`` gives an attempt on ``model`` (see ``AttemptBudget``)."""
+    return budget(model) if callable(budget) else budget
+
 
 Kind = Literal["local", "cloud"]
 #: #52: the API shape a writer's OpenCode provider speaks to the proxy for this model.
@@ -233,6 +245,11 @@ class ModelEndpoint:
     #: #85: the Coding Plan tier ("lite", "pro", "max"), which sets the credit limits per
     #: 5 hours and per week (``proxy.pricing.PLAN_LIMITS``). Needs ``plan_usd_month``.
     plan_tier: str | None = None
+    #: One writer attempt's cloud spend on this model, in USD; None: the global
+    #: ``attempt_budget_usd``. A pricier model can be given more room (or a cheap one less)
+    #: without moving the budget of every other model. Ignored for local and plan models,
+    #: whose calls have no per-attempt USD budget.
+    attempt_budget_usd: float | None = None
 
     @property
     def is_cloud(self) -> bool:
@@ -417,7 +434,8 @@ class Config:
     install_refill_cache: bool = True
     #: #58: one attempt may spend at most this on cloud models, and send at most the
     #: token limits below (by the endpoint's kind). Over either, the attempt ends with
-    #: ``end_reason = 'budget'`` and the ticket is handed to the user (no retry).
+    #: ``end_reason = 'budget'`` and the ticket is handed to the user (no retry). A
+    #: ``[[models]]`` entry's own ``attempt_budget_usd`` replaces the USD one for it.
     attempt_budget_usd: float = DEFAULT_ATTEMPT_BUDGET_USD
     attempt_max_input_tokens_cloud: int = DEFAULT_ATTEMPT_MAX_INPUT_TOKENS_CLOUD
     attempt_max_input_tokens_local: int = DEFAULT_ATTEMPT_MAX_INPUT_TOKENS_LOCAL
@@ -479,6 +497,15 @@ class Config:
     chat_turn_budget_usd: float | None = None
     chat_idle_minutes: float = 30.0  # an idle session ends (worktree kept) after this
     chat_max_sessions: int = 1  # open chat sessions at once
+
+    def attempt_budget_for(self, model: str | None) -> float:
+        """The per-attempt USD budget of an attempt on ``model`` (a ``[[models]]`` entry
+        name, as on the attempt row): that entry's own ``attempt_budget_usd``, else the
+        global one (also for a name not configured). ``Spend`` applies the same rule."""
+        for m in self.models:
+            if m.name == model and m.attempt_budget_usd is not None:
+                return m.attempt_budget_usd
+        return self.attempt_budget_usd
 
     @property
     def chat_turn_budget(self) -> float:
@@ -795,6 +822,10 @@ def _validate_model(m: ModelEndpoint) -> None:
             raise ConfigError(f"{where}: a cloud model needs api_key_ref. {_set_key_hint(m.name)}")
     if m.api_key_ref is not None:
         parse_key_ref(m.api_key_ref)
+    if m.attempt_budget_usd is not None and not (
+        math.isfinite(m.attempt_budget_usd) and m.attempt_budget_usd > 0
+    ):
+        raise ConfigError(f"{where}: attempt_budget_usd must be > 0")
 
 
 def plan_tiers() -> tuple[str, ...]:
@@ -903,7 +934,14 @@ def _model_from_dict(raw: Any, where: str) -> ModelEndpoint:
     _typed(raw, dict, where)
     allowed = {f.name for f in fields(ModelEndpoint)}
     _check_keys(raw, allowed, where)
-    optional = {"api_key_ref", "wire", "vision", "plan_usd_month", "plan_tier"}
+    optional = {
+        "api_key_ref",
+        "wire",
+        "vision",
+        "plan_usd_month",
+        "plan_tier",
+        "attempt_budget_usd",
+    }
     missing = sorted(allowed - optional - set(raw))
     if missing:
         raise ConfigError(f"{where}: missing key(s) {', '.join(missing)}")
@@ -919,6 +957,9 @@ def _model_from_dict(raw: Any, where: str) -> ModelEndpoint:
         vision=_typed(raw.get("vision", False), bool, f"{where}.vision"),
         plan_usd_month=_plan_fee(raw.get("plan_usd_month"), f"{where}.plan_usd_month"),
         plan_tier=_typed(raw.get("plan_tier"), (str, type(None)), f"{where}.plan_tier"),
+        attempt_budget_usd=_usd_or_none(
+            raw.get("attempt_budget_usd"), f"{where}.attempt_budget_usd"
+        ),
     )
 
 
@@ -928,6 +969,9 @@ def _plan_fee(value: Any, where: str) -> float | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ConfigError(f"{where}: must be a number of USD")
     return float(value)
+
+
+_usd_or_none = _plan_fee  # an optional USD amount: None, or an int/float (not a bool)
 
 
 def from_dict(data: Mapping[str, Any]) -> Config:
@@ -1162,6 +1206,8 @@ def save(cfg: Config, path: Path | None = None) -> Path:
 
 __all__ = [
     "KEYCHAIN_SERVICE",
+    "AttemptBudget",
+    "attempt_budget_of",
     "KEY_REF_PREFIX",
     "REPOS_WARN_THRESHOLD",
     "Config",
