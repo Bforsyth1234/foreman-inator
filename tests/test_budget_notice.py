@@ -22,7 +22,7 @@ from foreman_inator import tracing
 from foreman_inator.config import Config, ModelEndpoint, key_ref
 from foreman_inator.db.store import Store
 from foreman_inator.proxy import ModelProxy
-from foreman_inator.proxy.budget_notice import NOTICE
+from foreman_inator.proxy.budget_notice import COMPACTION_PROMPTS, NOTICE, is_compaction_request
 from foreman_inator.spend import Spend
 
 pytestmark = pytest.mark.anyio
@@ -409,3 +409,69 @@ async def test_a_refused_parameter_resend_keeps_the_notice(store, spans):
     )
     (s,) = llm_spans(spans)
     assert s.attributes["llm.budget_notice"] is True and s.attributes["llm.resends"] == 1
+
+
+# --------------------------------------------------------------------------- compaction
+
+#: OpenCode 1.18.7's compaction call, as a real ``opencode serve`` sent it (2026-12-09):
+#: the history, then this user text, and no tools.
+SUMMARY_ASK = COMPACTION_PROMPTS[0] + "\n\nOutput exactly the Markdown structure ..."
+
+
+async def test_opencodes_compaction_call_never_gets_the_notice_and_is_marked(store, spans):
+    """The summary the writer goes on from must not be told to stop exploring and be
+    short. Detected by its own prompt and no tools, on both wires; any other call past
+    70% (a title call has no tools either) still gets the notice."""
+    models, anth = FakeModels(), FakeAnthropic()
+    proxy = proxy_for(store, models.transport, **TOKENS)
+    aid = attempt(store, "claude", tokens_in=1_800_000)
+    summary = openai_body({"role": "user", "content": SUMMARY_ASK})
+    models.queue_reply("## Objective", tokens=(50, 5))
+    assert (await post_openai(proxy, aid, summary)).status_code == 200
+    assert models.requests[-1].json["messages"] == summary["messages"]
+    title = openai_body({"role": "user", "content": "Generate a title for this conversation"})
+    models.queue_reply("A title", tokens=(50, 5))
+    assert (await post_openai(proxy, aid, title)).status_code == 200
+    assert MARK in models.requests[-1].json["messages"][-1]["content"]
+    with_tools = {**summary, "tools": [{"type": "function", "function": {"name": "read"}}]}
+    models.queue_reply("ok", tokens=(50, 5))
+    assert (await post_openai(proxy, aid, with_tools)).status_code == 200
+    assert MARK in models.requests[-1].json["messages"][-1]["content"]
+
+    aproxy = proxy_for(store, anth.transport, **TOKENS)
+    oid = attempt(store, "opus", tokens_in=1_800_000)
+    raw = anthropic_body({"role": "user", "content": [{"type": "text", "text": SUMMARY_ASK}]})
+    anth.queue_reply("## Objective", usage={"input_tokens": 50})
+    assert (await post_messages(aproxy, oid, raw)).status_code == 200
+    assert anth.requests[-1].json["messages"] == json.loads(raw)["messages"]
+
+    marks = [s.attributes.get("llm.compaction") for s in llm_spans(spans)]
+    assert marks == [True, None, None, True]
+
+
+def test_is_compaction_request_shapes():
+    ask = {"role": "user", "content": SUMMARY_ASK}
+    assert is_compaction_request({"messages": [ask]})
+    assert is_compaction_request(
+        {"messages": [{"role": "user", "content": " " + COMPACTION_PROMPTS[1] + " <prev>"}]}
+    )
+    assert not is_compaction_request({"messages": [ask], "tools": [{"name": "read"}]})
+    assert not is_compaction_request({"messages": [{"role": "assistant", "content": SUMMARY_ASK}]})
+    assert not is_compaction_request(
+        {"messages": [{"role": "user", "content": "x " + SUMMARY_ASK}]}
+    )
+    # Anthropic wire: the converter merges consecutive user messages, so the summary
+    # prompt can be the last text block after a tool result and other text.
+    merged = {
+        "role": "user",
+        "content": [
+            {"type": "tool_result", "tool_use_id": "tu_1", "content": "x = 1"},
+            {"type": "text", "text": "Continue if you have next steps."},
+            {"type": "text", "text": SUMMARY_ASK},
+        ],
+    }
+    assert is_compaction_request({"messages": [merged]})
+    first_only = {**merged, "content": [*merged["content"][1:][::-1]]}  # prompt not last
+    assert not is_compaction_request({"messages": [first_only]})
+    assert not is_compaction_request({"messages": []})
+    assert not is_compaction_request({})

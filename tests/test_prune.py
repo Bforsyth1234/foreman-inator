@@ -265,3 +265,23 @@ def test_caches_of_removed_repos_go(store, home):
     prune.run(store, home, repos=("You/Project",))
     assert kept.exists() and busy.exists()
     assert not orphan.exists() and not (cache / "someone").exists()
+
+
+def test_a_left_over_read_only_rules_dir_is_swept_with_its_attempt(store, home):
+    """The OpenCode driver's rules dir (``runner.opencode.rules_dir_for``: a read-only
+    sibling of the attempt's state dir) is left behind if the worker dies mid-attempt;
+    the stale-state sweep removes it like the state dir."""
+    from foreman_inator.runner.opencode import WRITER_RULES_FILE, rules_dir_for
+
+    ended = _attempt(store, _ticket(store, 9, column="dropped").id)
+    state = home / "opencode" / "attempts" / f"a{ended.id}-3f9a1c"
+    rules = rules_dir_for(state)
+    old = T0 - timedelta(days=3)
+    _dir(state, old)
+    f = _file(rules / WRITER_RULES_FILE, old)
+    os.chmod(f, 0o444)
+    os.chmod(rules, 0o555)
+    _touch(rules, old)
+    report = prune.run(store, home)
+    assert report.errors == []
+    assert not state.exists() and not rules.exists()

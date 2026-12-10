@@ -603,6 +603,7 @@ class AttemptSteps:
                     attempt_id=att.id,
                     worktree=wt,
                     prompt=prompt.text,
+                    writer_rules=prompt.rules,  # kept through a compaction (any template)
                     endpoint=endpoint,
                     proxy_base_url=self.proxy.base_url(att.id),
                     timeout=self.attempt_timeout,

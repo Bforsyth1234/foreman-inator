@@ -62,9 +62,11 @@ class Capture:
     def __init__(self, inner: Any):
         self.inner = inner
         self.prompts: list[str] = []
+        self.rules: list[str | None] = []
 
     def run(self, **kw: Any) -> Any:
         self.prompts.append(kw["prompt"])
+        self.rules.append(kw.get("writer_rules"))
         return self.inner.run(**kw)
 
 
@@ -272,6 +274,12 @@ def test_a_prompt_template_rebuilds_the_writer_prompt(world: World) -> None:
     (prompt,) = w.driver.prompts
     assert "ORIGINAL PROMPT" not in prompt and "Bump x" in prompt
     assert "----- BEGIN EARLIER ATTEMPT -----" in prompt
+    # the rebuilt prompt's Rules and Steps go to the driver (the fork section, after
+    # the steps, is not part of them), so a compaction keeps them as in a live attempt
+    (rules,) = w.driver.rules
+    assert rules is not None and rules.startswith("You are a coding agent.")
+    assert prompt.startswith(rules.split("\n\n", 1)[0])
+    assert "EARLIER ATTEMPT" not in rules and "Bump x" not in rules
     assert res.prompt_name == "writer-v1"
     assert _rows(res.recording)[0]["fork_prompt"] == "writer-v1"
     with pytest.raises(fork.ForkError, match="no writer prompt"):

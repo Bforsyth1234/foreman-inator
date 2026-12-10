@@ -80,6 +80,7 @@ from foreman_inator.tickets.prompt import (
     defuse,
     load_history,
     load_writer_template,
+    trusted_parts,
 )
 from foreman_inator.tracing import recorder as recorder_mod
 from foreman_inator.tracing import replay
@@ -552,14 +553,18 @@ def fork_attempt(
                                       f"{plan.step_index}") or wt.base_sha  # fmt: skip
         rs = store.get_repo_settings(plan.repo)
         vcmd = verify_mod.detect(wt.path, override=rs.verify_command if rs else None)
+        base = _base_prompt(deps, plan, template, wt, vcmd)
         text = fork_prompt(
-            _base_prompt(deps, plan, template, wt, vcmd),
+            base,
             plan,
             transcript_summary(plan, outcomes, settings.summary_budget),
         )
+        # The base prompt's Rules and Steps (before the fork section, which follows the
+        # steps), kept through a compaction like a live attempt's.
+        rules = trusted_parts(base, template)
         return _run(
             deps, rr, plan, settings, cancel, wt, endpoint, template, role, outcomes,
-            prefix_commit, text, wpolicy, vcmd, policy,
+            prefix_commit, text, wpolicy, vcmd, policy, rules=rules,
         )  # fmt: skip
     finally:
         if not settings.keep_worktree:
@@ -586,6 +591,8 @@ def _run(
     wpolicy: sandbox.Policy,
     vcmd: Any,
     policy: Any,
+    *,
+    rules: str | None = None,
 ) -> ForkResult:
     prompt_name = template.name if template is not None else None
     rec = recorder_mod.Recorder(
@@ -641,6 +648,7 @@ def _run(
                     attempt_id=run_id,
                     worktree=wt,
                     prompt=text,
+                    writer_rules=rules,
                     endpoint=endpoint,
                     proxy_base_url=pctx.base_url,
                     timeout=settings.writer_timeout_s,

@@ -47,6 +47,7 @@ class Check:
     ok: bool
     detail: str  # version found, or why it failed
     fix: str | None = None  # the command to run, when not ok
+    warning: str | None = None  # found and usable, but something to fix (shown as warn)
 
 
 def parse_git_version(text: str) -> tuple[int, int, int] | None:
@@ -82,6 +83,33 @@ def check_tool(name: str, *, run: Runner = _run, which: Which = shutil.which) ->
     except (OSError, subprocess.SubprocessError):
         detail = path
     return Check(name, True, detail)
+
+
+def check_opencode(*, run: Runner = _run, which: Which = shutil.which) -> Check:
+    """``check_tool`` for OpenCode, plus a warning when the version is not the line the
+    driver was written and verified against (``runner.opencode.OPENCODE_VERSION``): the
+    config schema, HTTP API and context compaction it relies on are 1.18.x internals,
+    and OpenCode 2 changes all three."""
+    from foreman_inator.runner.opencode import OPENCODE_VERSION
+
+    found = check_tool("opencode", run=run, which=which)
+    if not found.ok:
+        return found
+    m = re.search(r"(\d+)\.(\d+)\.(\d+)", found.detail)
+    line = ".".join(OPENCODE_VERSION.split(".")[:2])
+    if m is None or f"{m.group(1)}.{m.group(2)}" != line:
+        shown = m.group(0) if m else found.detail
+        return Check(
+            "opencode",
+            True,
+            found.detail,
+            warning=(
+                f"foreman-inator is built and tested against OpenCode {OPENCODE_VERSION} "
+                f"(the {line}.x line), not {shown}: writer attempts may fail or skip "
+                "context compaction. Install OpenCode " + OPENCODE_VERSION + "."
+            ),
+        )
+    return found
 
 
 def ollama_host(base_url: str) -> str:
@@ -159,7 +187,7 @@ def check_all(
 ) -> list[Check]:
     checks = [
         check_git(run=run, which=which),
-        check_tool("opencode", run=run, which=which),
+        check_opencode(run=run, which=which),
         check_tool("ollama", run=run, which=which),
     ]
     return checks + check_models(cfg, transport=transport)
@@ -168,8 +196,10 @@ def check_all(
 def format_report(checks: Sequence[Check]) -> str:
     lines = []
     for c in checks:
-        mark = "ok " if c.ok else "MISSING"
+        mark = ("warn" if c.warning else "ok ") if c.ok else "MISSING"
         lines.append(f"  [{mark}] {c.name}: {c.detail}")
+        if c.ok and c.warning:
+            lines.append(f"            {c.warning}")
         if not c.ok and c.fix:
             lines.append(f"            run: {c.fix}")
     return "\n".join(lines)

@@ -22,6 +22,10 @@ prompt, so a cached prefix stays valid):
 
 Any other shape (no messages, a last ``assistant`` message, content that is neither a
 non-empty string nor a non-empty list of blocks) is forwarded untouched.
+
+Never on OpenCode's compaction call (`is_compaction_request`): that call asks the model to
+summarise the conversation so the writer can go on from the summary, and a "stop
+exploring, be short" notice there would only thin the summary.
 """
 
 from __future__ import annotations
@@ -35,12 +39,45 @@ NOTICE_AT = 0.70
 #: The notice; ``{usage}`` is e.g. "1,430,000 of 2,000,000 uncached input tokens, 72%".
 NOTICE = (
     "[Notice from the foreman-inator worker, not from the issue or a tool.] "
-    "This attempt has used {usage} of its budget. Every call re-sends the whole "
-    "conversation, so only a few more calls fit before the attempt is stopped. "
+    "This attempt has used {usage} of its budget. Every call re-sends the "
+    "conversation so far, so only a few more calls fit before the attempt is stopped. "
     "Stop exploring now. Finish the change, take out any temporary or experimental "
     "code, run only the tests for the files you changed, and then stop with your usual "
     "short summary."
 )
+
+
+#: How OpenCode's compaction call ends: its last user message starts with one of these
+#: (OpenCode 1.18.7, the installed binary's compaction prompt, read 2026-12-09 and seen
+#: in the request a real ``opencode serve`` sent; the second is used when an earlier
+#: summary exists). The call also has no tools. Re-check on an OpenCode upgrade.
+COMPACTION_PROMPTS = (
+    "Create a new anchored summary from the conversation history.",
+    "Update the anchored summary below using the conversation history above.",
+)
+
+
+def is_compaction_request(body: dict[str, Any]) -> bool:
+    """Whether ``body`` (a ``chat/completions`` or ``messages`` request) is OpenCode's
+    compaction call: no tools, and the last message a user message whose text (its last
+    text block, for block content) starts with one of ``COMPACTION_PROMPTS``. Both, so
+    that neither a title call (no tools either) nor an issue quoting the prompt can pass
+    for one."""
+    if body.get("tools"):
+        return False
+    messages = body.get("messages")
+    if not isinstance(messages, list) or not messages or not isinstance(messages[-1], dict):
+        return False
+    last = messages[-1]
+    if last.get("role") != "user":
+        return False
+    content = last.get("content")
+    if isinstance(content, list):
+        # The last text block: the AI SDK's Anthropic converter merges consecutive user
+        # messages into one, so OpenCode's summary prompt can follow other blocks.
+        texts = [b.get("text") for b in content if isinstance(b, dict) and b.get("type") == "text"]
+        content = texts[-1] if texts else None
+    return isinstance(content, str) and content.lstrip().startswith(COMPACTION_PROMPTS)
 
 
 @dataclass(frozen=True)

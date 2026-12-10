@@ -177,6 +177,10 @@ class WriterPrompt:
     prompt_name: str
     prompt_hash: str  # sha256 of the template file (fde-kit prompt_hash)
     situation: Situation
+    #: The trusted, static blocks of ``text``: its intro (the Rules) and its steps (the
+    #: Steps), as rendered here. The OpenCode driver keeps them in the system prompt so
+    #: they outlast a context compaction (``runner.opencode.write_rules_file``).
+    rules: str | None = None
 
     def variant_id(self, model: str) -> str:
         """``<model>/<prompt-name>@<hash[:8]>``, the format #24 uses for variants."""
@@ -296,7 +300,8 @@ def build_writer_prompt(
     numbers = {p.attempt.id: i for i, p in enumerate(history, start=1)}
     blocks: list[str] = []
 
-    blocks.append(s["intro"].substitute(repo=ticket.repo))
+    intro = s["intro"].substitute(repo=ticket.repo)
+    blocks.append(intro)
     blocks.append(
         s["issue"].substitute(
             issue_number=ticket.issue_number,
@@ -383,13 +388,81 @@ def build_writer_prompt(
         if notes:
             blocks.append(s["notes"].substitute(notes=notes))
 
-    blocks.append(_steps(s, verify_command))
+    steps = _steps(s, verify_command)
+    blocks.append(steps)
     return WriterPrompt(
         text="\n\n".join(b.strip("\n") for b in blocks) + "\n",
         prompt_name=ref.name,
         prompt_hash=ref.sha256,
         situation=situation,
+        rules=f"{intro.strip(chr(10))}\n\n{steps.strip(chr(10))}\n",
     )
+
+
+def trusted_parts(text: str, template: PromptRef | None = None) -> str | None:
+    """The trusted, static blocks of a rendered writer prompt: its ``intro`` (the Rules)
+    and its ``steps`` (the Steps, with the check command as rendered), exactly as
+    ``build_writer_prompt`` wrote them into ``text``, or None when ``text`` was not built
+    from ``template`` (default: the packaged writer prompt) or it has no such sections.
+
+    The OpenCode driver puts these in an instructions file, which OpenCode sends in the
+    system prompt of every call, so they outlast a context compaction (OpenCode 1.18.7
+    replaces the conversation, the user's prompt included, with a summary). Nothing from
+    the issue, notes, check output or repo instructions can come out of here: the intro
+    is matched at the very start of the prompt, the steps at its very end (the last
+    occurrence of their opening words), and every placeholder in them matches one line
+    at most, so untrusted text above the steps cannot be pulled in."""
+    ref = template or load_writer_template()
+    s = _sections(ref.text)
+    # A caller that names the template says the prompt was built from it: no match is
+    # then worth a warning (e.g. a check command with a line break in it).
+    say = log.warning if template is not None else log.info
+    if "intro" not in s or "steps" not in s:
+        say("writer prompt %s has no intro or steps section: no rules file", ref.name)
+        return None
+    intro = re.match(_section_regex(s["intro"]) + r"(?=\n\n|\n?\Z)", text)
+    steps_tpl = s["steps"]
+    fills: dict[str, str] = {}
+    if "full_check" in s:
+        fills["full_check"] = "(?:{}|{})".format(
+            _section_regex(s["full_check"]),
+            re.escape(s["no_verify"].substitute()) if "no_verify" in s else "(?!)",
+        )
+    head = _literal_head(steps_tpl)
+    start = text.rfind(head) if head else -1
+    if intro is None or start < 0:
+        say("the prompt does not %s as %s renders it: no rules file",
+            "start with the intro" if intro is None else "hold the steps", ref.name)  # fmt: skip
+        return None
+    steps = re.fullmatch(_section_regex(steps_tpl, fills) + r"\n?", text[start:])
+    if steps is None:
+        say("the prompt's steps do not match %s (a line break in the check command, or "
+            "text after the steps): no rules file", ref.name)  # fmt: skip
+        return None
+    return f"{intro.group(0)}\n\n{steps.group(0).rstrip(chr(10))}\n"
+
+
+def _section_regex(tpl: Template, fills: dict[str, str] | None = None) -> str:
+    """A regex for ``tpl`` as rendered: its literal text, each ``$name`` as ``fills``
+    gives it or else any one line."""
+    out: list[str] = []
+    pos = 0
+    for m in tpl.pattern.finditer(tpl.template):
+        out.append(re.escape(tpl.template[pos : m.start()]))
+        if m.group("escaped") is not None:
+            out.append(re.escape("$"))
+        else:
+            name = m.group("named") or m.group("braced")
+            out.append((fills or {}).get(name, r"[^\n]*"))
+        pos = m.end()
+    out.append(re.escape(tpl.template[pos:]))
+    return "".join(out)
+
+
+def _literal_head(tpl: Template) -> str:
+    """``tpl``'s text before its first placeholder (where the block starts)."""
+    m = tpl.pattern.search(tpl.template)
+    return tpl.template if m is None else tpl.template[: m.start()]
 
 
 def _steps(s: dict[str, Template], verify_command: str | None) -> str:
