@@ -404,7 +404,7 @@ ALTER TABLE spend_ledger ADD COLUMN chat_session_id INTEGER REFERENCES chat_sess
 
 Message text is not stored in SQLite (it is in the recording, which has a retention rule).
 
-## 13. Config keys (wiring adds them; module constants in `chat.py` are the defaults)
+## 13. Config keys (wiring adds them; module constants in `chat/data.py` are the defaults)
 
 | Key | Default | Meaning |
 |---|---|---|

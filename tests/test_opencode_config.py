@@ -21,6 +21,7 @@ Rule 12 (read 2026-11-25):
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 
 from foreman_inator.config import OLLAMA_URL, ModelEndpoint, default_models, key_ref
@@ -111,19 +112,21 @@ def test_opencode_never_loads_instruction_files_itself(tmp_path: Path):
         cache_home=tmp_path / "cache",
         password="pw",
     )
+    assert "OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX" not in env  # OpenCode's default
     assert env["OPENCODE_DISABLE_PROJECT_CONFIG"] == "1"  # project + nearby AGENTS.md
     assert env["OPENCODE_DISABLE_CLAUDE_CODE"] == "1"  # every CLAUDE.md
     # the global <config>/opencode/AGENTS.md lives in the driver's own config dir
     assert env["XDG_CONFIG_HOME"] == str(tmp_path / "config")
 
 
-def _usable_window(model: dict) -> int:
+def _usable_window(model: dict, cap: int = 32_000) -> int:
     """OpenCode 1.18.7's own rule (``SessionCompaction`` ``Is``/``vl``, no ``limit.input``):
-    0 when the context is unknown, else context minus the call's output cap."""
+    0 when the context is unknown, else context minus the call's output cap, ``cap``
+    being ``OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX`` (default 32,000)."""
     limit = model.get("limit") or {"context": 0, "output": 0}
     if limit["context"] == 0:
         return 0  # OpenCode never compacts
-    return limit["context"] - (min(limit["output"], 32_000) or 32_000)
+    return limit["context"] - (min(limit["output"], cap) or cap)
 
 
 def test_attempts_compact_once_the_context_reaches_the_threshold():
@@ -144,6 +147,19 @@ def test_attempts_compact_once_the_context_reaches_the_threshold():
         assert "input" not in model["limit"]  # would switch OpenCode to the other rule
 
 
+def test_compaction_keeps_a_models_raised_output_limit():
+    """A model's ``max_output_tokens`` reaches OpenCode as its cap (the env var); the
+    compaction ``limit.output`` must not lower it back to 32,000 (``max_tokens`` is
+    ``min(limit.output, cap)``), and the usable window stays ``COMPACT_AT_TOKENS``."""
+    for ep in default_models():
+        raised = replace(ep, max_output_tokens=64_000)
+        model = build_config(raised, PROXY, rules_file=RULES)["provider"]["fman"]["models"][
+            ep.model
+        ]
+        assert min(model["limit"]["output"], 64_000) == 64_000
+        assert _usable_window(model, cap=64_000) == COMPACT_AT_TOKENS
+
+
 def test_chats_never_compact_or_prune():
     """An auto summary would show up in the chat as the model's reply (so no model
     limit), and pruning breaks the provider's cache for longer than a chat repays it."""
@@ -153,3 +169,26 @@ def test_chats_never_compact_or_prune():
     for prov in cfg["provider"].values():
         for model in prov["models"].values():
             assert _usable_window(model) == 0
+
+
+def test_output_token_limit_is_passed_by_env_only_when_set(tmp_path: Path):
+    kw = dict(
+        config_file=tmp_path / "opencode.json",
+        config_home=tmp_path / "config",
+        data_home=tmp_path / "data",
+        state_home=tmp_path / "state",
+        cache_home=tmp_path / "cache",
+        password="pw",
+    )
+    env = server_env({"PATH": "/usr/bin"}, max_output_tokens=64_000, **kw)
+    assert env["OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX"] == "64000"
+    # only the model's setting counts: the user's own variable is dropped with the
+    # secrets (its name has TOKEN in it), so config.toml is the one place to set it
+    mine = {"PATH": "/usr/bin", "OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX": "48000"}
+    assert "OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX" not in server_env(mine, **kw)
+    with_model = server_env(mine, max_output_tokens=64_000, **kw)
+    assert with_model["OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX"] == "64000"
+    # a limit in opencode.json could only lower OpenCode's number, so none is written
+    # without compaction (with it, see test_compaction_keeps_a_models_raised_output_limit)
+    for ep in default_models():
+        assert "limit" not in build_config(ep, PROXY)["provider"]["fman"]["models"][ep.model]

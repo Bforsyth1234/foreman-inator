@@ -1813,7 +1813,7 @@ def _room(used: float, estimate: float, cap: float) -> bool:
 
 
 def _store_ts(at: datetime) -> str:
-    """The store's timestamp text (UTC ISO, as ``db.store._ts`` writes it)."""
+    """The store's timestamp text (UTC ISO, as ``db.convert._ts`` writes it)."""
     at = at if at.tzinfo else at.replace(tzinfo=UTC)
     return at.astimezone(UTC).isoformat(timespec="microseconds")
 

@@ -253,12 +253,27 @@ PROVIDER_PACKAGES = {"openai": "@ai-sdk/openai-compatible", "anthropic": "@ai-sd
 #: that two of the 58 KB files that attempt read (about 30K tokens) plus the ~7K-token
 #: system prompt fit after a summary without at once compacting again.
 COMPACT_AT_TOKENS = 80_000
-#: OpenCode's own cap on a call's output tokens (``ProviderTransform.OUTPUT_TOKEN_MAX``);
-#: ``min(limit.output, 32000) || 32000`` is the ``max_tokens`` every call sends, so
-#: setting it to the cap keeps requests exactly as they were (``max_tokens: 32000``).
+#: OpenCode's default cap on a call's output tokens (``ProviderTransform.OUTPUT_TOKEN_MAX``,
+#: raised by ``OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX``: see ``server_env``);
+#: ``min(limit.output, cap) || cap`` is the ``max_tokens`` every call sends, so setting
+#: ``limit.output`` to the cap keeps requests exactly as they were (``max_tokens: 32000``).
 OUTPUT_TOKEN_MAX = 32_000
-#: The ``limit`` of every attempt model entry: usable window = context - output.
-ATTEMPT_MODEL_LIMIT = {"context": COMPACT_AT_TOKENS + OUTPUT_TOKEN_MAX, "output": OUTPUT_TOKEN_MAX}
+
+
+def attempt_model_limit(max_output_tokens: int | None = None) -> dict[str, int]:
+    """The ``limit`` of an attempt model entry: usable window = context - output.
+
+    ``output`` is the model's own ``max_output_tokens`` when it has one, which the server
+    also gets as its cap (``server_env``): a ``limit.output`` of 32,000 would lower the
+    raised cap back to 32,000, and OpenCode subtracts the same number from the context
+    (``limit.context - min(limit.output, cap)``), so the usable window stays
+    ``COMPACT_AT_TOKENS`` either way."""
+    output = OUTPUT_TOKEN_MAX if max_output_tokens is None else int(max_output_tokens)
+    return {"context": COMPACT_AT_TOKENS + output, "output": output}
+
+
+#: The ``limit`` of an attempt model entry with OpenCode's default output cap.
+ATTEMPT_MODEL_LIMIT = attempt_model_limit()
 #: Attempts: compact on the limit above, and only when the attempt has a rules file
 #: (``build_config``), which it gets only under a sandbox (``OpenCodeDriver.run``:
 #: unsandboxed, the writer could chmod and rewrite the file). ``auto`` is already
@@ -286,7 +301,7 @@ def build_config(
     model_ref = f"{PROVIDER_ID}/{endpoint.model}"
     model: dict[str, Any] = {"name": endpoint.name, "tool_call": True}
     if rules_file is not None:
-        model["limit"] = dict(ATTEMPT_MODEL_LIMIT)
+        model["limit"] = attempt_model_limit(getattr(endpoint, "max_output_tokens", None))
     config: dict[str, Any] = {
         "$schema": "https://opencode.ai/config.json",
         "provider": {
@@ -471,6 +486,10 @@ _DROP_PREFIXES = ("OPENCODE_", "XDG_", "GIT_", "GH_", "GITHUB_", "FOREMAN_INATOR
 _DROP_NAMES = {"SSH_AUTH_SOCK", "SSH_ASKPASS", "SUDO_ASKPASS"}
 
 
+#: OpenCode's output-token limit for every model call of one server (see ``server_env``).
+OUTPUT_TOKEN_MAX_ENV = "OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX"
+
+
 def server_env(
     base: Mapping[str, str],
     *,
@@ -480,10 +499,20 @@ def server_env(
     state_home: Path,
     cache_home: Path,
     password: str,
+    max_output_tokens: int | None = None,
 ) -> dict[str, str]:
     """The `opencode serve` environment: the user's env minus credentials and minus the
     worker's own Python environment (#54: its venv on PATH, VIRTUAL_ENV and the other
     activation variables, sandboxed or not), plus isolation.
+
+    ``max_output_tokens`` (a model's own setting): OpenCode sends every model call with
+    ``max_tokens`` = ``Math.min(model.limit.output, flag) || flag``, where ``flag`` is
+    ``OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX`` and defaults to 32,000 (read in the 1.18.7
+    binary, 2026-12-10). A ``limit.output`` could only lower the number, so the env var is
+    the one way to raise it; an attempt with compaction on gets a ``limit.output`` equal to
+    this same number (``attempt_model_limit``), so it lowers nothing. None means
+    OpenCode's default: a value in the user's own environment never reaches the server,
+    because the variable's name matches the secret filter below.
 
     #64, instruction files: OpenCode loads ``AGENTS.md`` (else ``CLAUDE.md``, then
     ``CONTEXT.md``) found up from the project dir, the ``AGENTS.md`` next to a file the
@@ -519,6 +548,8 @@ def server_env(
             "GIT_TERMINAL_PROMPT": "0",
         }
     )
+    if max_output_tokens is not None:
+        env[OUTPUT_TOKEN_MAX_ENV] = str(int(max_output_tokens))
     return env
 
 
@@ -543,11 +574,13 @@ class OpenCodeServer:
         base_env: Mapping[str, str] | None = None,
         sandbox: Policy | None = None,
         reads: Iterable[Path] = (),
+        max_output_tokens: int | None = None,
     ):
         self.worktree_path = Path(worktree_path).resolve()
         self.sandbox = sandbox
         #: more paths the sandboxed server may read but not write (the rules dir)
         self.reads = tuple(Path(r) for r in reads)
+        self.max_output_tokens = max_output_tokens
         self.attempt_dir = Path(attempt_dir)
         self.shared_dir = Path(shared_dir)
         self.config = config
@@ -580,6 +613,7 @@ class OpenCodeServer:
             state_home=self.attempt_dir / "state",
             cache_home=self.shared_dir / "cache",
             password=self.password,
+            max_output_tokens=self.max_output_tokens,
         )
         argv = [self.opencode_bin, "serve", "--pure", "--hostname", "127.0.0.1", "--port", "0"]
         policy = self.sandbox_policy()
@@ -1380,6 +1414,7 @@ class OpenCodeDriver:
                 startup_timeout=self.startup_timeout,
                 base_env=self.base_env,
                 sandbox=_with_proxy_port(sandbox, proxy_base_url),
+                max_output_tokens=getattr(endpoint, "max_output_tokens", None),
             )
             rec = get_recorder(attempt_id)
             if rec is not None:
