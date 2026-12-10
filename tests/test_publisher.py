@@ -21,6 +21,7 @@ from foreman_inator.pr import (
     pr_head_branch,
     render_body,
 )
+from foreman_inator.pr.publisher import BODY_MARKER, body_ticket_id
 from foreman_inator.runner.verify import VerifyResult
 from foreman_inator.runner.worktree import DiffStats
 
@@ -226,6 +227,57 @@ def test_new_ticket_for_same_issue_ignores_earlier_tickets_closed_pr(gh, store, 
     r = pub.open_or_update_draft(t2, b1, verify=_verify(tmp_path), diff=DIFF)
     assert r.action == "created" and r.pr.number != old.number
     assert store.get_ticket(t2.id).pr_number == r.pr.number
+
+
+def test_new_ticket_takes_over_the_open_pr_a_dropped_ticket_left(gh, store, pub, tmp_path):
+    """Issue #159 (2026-12-10): ``agent`` removed and applied again dropped ticket 52 and
+    started ticket 54 on the same head branch. Ticket 52's PR stayed open, so ticket 54's
+    passing attempt was pushed onto it and then flagged ``publish_failed``."""
+    t1 = _ticket(gh, store)
+    a1 = _attempt(store, t1)
+    gh.push_branch(REPO, pr_head_branch(t1))
+    old = pub.open_or_update_draft(t1, a1, verify=_verify(tmp_path), diff=DIFF).pr
+    assert body_ticket_id(old.body) == t1.id
+    store.set_column(t1.id, "dropped")  # the label came off; nothing closes the PR
+    t2 = store.create_ticket(
+        repo=REPO, issue_number=t1.issue_number, title=t1.title, request="", base_branch="main"
+    )
+    b1 = _attempt(store, t2)
+    r = pub.open_or_update_draft(t2, b1, verify=_verify(tmp_path), diff=DIFF)
+    assert r.action == "updated" and r.pr.number == old.number  # no second PR
+    assert body_ticket_id(r.pr.body) == t2.id
+    assert store.get_ticket(t2.id).pr_number == old.number
+    assert pub.open_or_update_draft(t2, b1, verify=_verify(tmp_path), diff=DIFF).action == (
+        "unchanged"
+    )
+
+
+def test_an_open_pr_of_an_unknown_or_other_issues_ticket_is_never_taken(gh, store, pub, tmp_path):
+    t1 = _ticket(gh, store)
+    a1 = _attempt(store, t1)
+    gh.push_branch(REPO, pr_head_branch(t1))
+    old = pub.open_or_update_draft(t1, a1, verify=_verify(tmp_path), diff=DIFF).pr
+    store.set_column(t1.id, "dropped")
+    t2 = store.create_ticket(
+        repo=REPO, issue_number=t1.issue_number, title=t1.title, request="", base_branch="main"
+    )
+    b1 = _attempt(store, t2)
+    other = _ticket(gh, store, "Another issue")
+    item = gh.repos[REPO].items[old.number]
+
+    def refused(owner: int) -> None:
+        item.body = old.body.replace(
+            BODY_MARKER.format(ticket_id=t1.id), BODY_MARKER.format(ticket_id=owner)
+        )
+        assert body_ticket_id(item.body) == owner
+        with pytest.raises(PublishError, match=f"open PR #{old.number} belongs to ticket {owner}"):
+            pub.open_or_update_draft(t2, b1, verify=_verify(tmp_path), diff=DIFF)
+        assert store.get_ticket(t2.id).pr_number is None
+
+    refused(other.id)  # an open ticket keeps its PR
+    store.set_column(other.id, "dropped")
+    refused(other.id)  # closed, but another issue's
+    refused(987_654)  # no such ticket
 
 
 def test_refuses_a_pr_a_person_opened_from_the_branch(gh, store, pub, tmp_path):
