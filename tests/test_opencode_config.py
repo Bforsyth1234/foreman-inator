@@ -82,7 +82,30 @@ def test_opencode_never_loads_instruction_files_itself(tmp_path: Path):
         cache_home=tmp_path / "cache",
         password="pw",
     )
+    assert "OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX" not in env  # OpenCode's default
     assert env["OPENCODE_DISABLE_PROJECT_CONFIG"] == "1"  # project + nearby AGENTS.md
     assert env["OPENCODE_DISABLE_CLAUDE_CODE"] == "1"  # every CLAUDE.md
     # the global <config>/opencode/AGENTS.md lives in the driver's own config dir
     assert env["XDG_CONFIG_HOME"] == str(tmp_path / "config")
+
+
+def test_output_token_limit_is_passed_by_env_only_when_set(tmp_path: Path):
+    kw = dict(
+        config_file=tmp_path / "opencode.json",
+        config_home=tmp_path / "config",
+        data_home=tmp_path / "data",
+        state_home=tmp_path / "state",
+        cache_home=tmp_path / "cache",
+        password="pw",
+    )
+    env = server_env({"PATH": "/usr/bin"}, max_output_tokens=64_000, **kw)
+    assert env["OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX"] == "64000"
+    # only the model's setting counts: the user's own variable is dropped with the
+    # secrets (its name has TOKEN in it), so config.toml is the one place to set it
+    mine = {"PATH": "/usr/bin", "OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX": "48000"}
+    assert "OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX" not in server_env(mine, **kw)
+    with_model = server_env(mine, max_output_tokens=64_000, **kw)
+    assert with_model["OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX"] == "64000"
+    # a limit in opencode.json could only lower OpenCode's number, so none is written
+    for ep in default_models():
+        assert "limit" not in build_config(ep, PROXY)["provider"]["fman"]["models"][ep.model]

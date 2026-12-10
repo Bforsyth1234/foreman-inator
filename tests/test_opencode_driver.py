@@ -9,6 +9,7 @@ import os
 import subprocess
 import threading
 import time
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -420,6 +421,27 @@ def test_startup_failure_is_errored(tmp_path: Path, worktree):
     )
     assert result.status == "errored" and result.outcome == "failed_checks"
     assert "config invalid" in (result.error or "")
+
+
+def test_a_models_output_limit_reaches_the_opencode_process(tmp_path: Path, worktree):
+    """Issue #159 (2026-12-10): OpenCode's default of 32,000 output tokens went to
+    reasoning four times and the reply came back empty. The env var is the only way to
+    raise it (see ``server_env``)."""
+    echo = tmp_path / "echo-opencode"
+    echo.write_text('#!/bin/sh\necho "cap=[$OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX]" >&2\nexit 1\n')
+    echo.chmod(0o755)
+    base = {k: v for k, v in os.environ.items() if k != "OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX"}
+    driver = OpenCodeDriver(opencode_bin=str(echo), state_root=tmp_path / "state", base_env=base)
+
+    def cap(endpoint: ModelEndpoint, attempt_id: int) -> str:
+        result = driver.run(
+            attempt_id=attempt_id, worktree=worktree, prompt="x", endpoint=endpoint,
+            proxy_base_url=PROXY,
+        )  # fmt: skip
+        return result.error or ""
+
+    assert "cap=[64000]" in cap(replace(ENDPOINT, max_output_tokens=64_000), 1)
+    assert "cap=[]" in cap(ENDPOINT, 2)  # unset: OpenCode's own default
 
 
 # --------------------------------------------------------------------------- the HTTP adapter

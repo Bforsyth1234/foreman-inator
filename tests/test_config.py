@@ -391,6 +391,24 @@ def test_plan_fee_loads_and_round_trips(foreman_home: Path) -> None:
     assert Config().model("glm").metered  # default: pay per token, capped
 
 
+def test_max_output_tokens_loads_validates_and_round_trips(foreman_home: Path) -> None:
+    assert {m.max_output_tokens for m in Config().models} == {None}
+    assert "max_output_tokens" not in config.to_dict(Config())["models"][1]  # None is implicit
+    _write(foreman_home, _models_toml(extra="max_output_tokens = 64000\n"))
+    cfg = config.load()
+    assert cfg.model("glm").max_output_tokens == 64_000
+    assert cfg.model("small").max_output_tokens is None
+    assert config.from_dict(config.to_dict(cfg)).model("glm").max_output_tokens == 64_000
+    for bad in ("999", "1000001", "0", "-5"):
+        _write(foreman_home, _models_toml(extra=f"max_output_tokens = {bad}\n"))
+        with pytest.raises(ConfigError, match="max_output_tokens must be from 1,000 to 1,000,000"):
+            config.load()
+    for bad in ("64000.5", '"64000"', "true"):
+        _write(foreman_home, _models_toml(extra=f"max_output_tokens = {bad}\n"))
+        with pytest.raises(ConfigError, match="max_output_tokens: must be a whole number"):
+            config.load()
+
+
 def test_plan_fee_is_cloud_only_and_a_number(foreman_home: Path) -> None:
     with pytest.raises(ConfigError, match="only for a cloud model"):
         config.from_dict(

@@ -89,6 +89,8 @@ Layout (every key optional; missing keys take the defaults below)::
     #                    # (#52). "anthropic": the native Messages route, with prompt caching.
     # attempt_budget_usd = 3.0  # one attempt's cloud spend on this model (default: the
     #                    # global attempt_budget_usd); for a pricier model that needs room
+    # max_output_tokens = 64000  # the most one writer reply may be, reasoning included
+    #                    # (default: OpenCode's own 32,000)
 
 Unknown keys are an error, and so is anything that looks like a plain-text key.
 """
@@ -130,6 +132,11 @@ DEFAULT_ATTEMPT_MAX_INPUT_TOKENS_LOCAL = 4_000_000
 DEFAULT_CHAT_MONTHLY_USD = 20.0
 #: #56: days an unmerged ticket's recordings, traces and stale scratch are kept.
 DEFAULT_RETENTION_DAYS = 90.0
+#: The range of a model's ``max_output_tokens``. Below the low end a writer cannot finish
+#: one file; above the high end is a typo (no model here replies with a million tokens).
+MAX_OUTPUT_TOKENS_MIN = 1_000
+MAX_OUTPUT_TOKENS_MAX = 1_000_000
+
 #: A flat-fee plan's highest believable ``plan_usd_month``; above it is a typo.
 PLAN_USD_MONTH_MAX = 1000.0
 
@@ -250,6 +257,11 @@ class ModelEndpoint:
     #: without moving the budget of every other model. Ignored for local and plan models,
     #: whose calls have no per-attempt USD budget.
     attempt_budget_usd: float | None = None
+    #: The output-token limit of one writer model call on this model (reasoning counts);
+    #: None: OpenCode's default, 32,000. A model that reasons at length can spend all of
+    #: that before it writes a file, and the reply then comes back empty (four attempts
+    #: of issue #159, 2026-12-10). See ``runner.opencode.server_env``.
+    max_output_tokens: int | None = None
 
     @property
     def is_cloud(self) -> bool:
@@ -826,6 +838,13 @@ def _validate_model(m: ModelEndpoint) -> None:
         math.isfinite(m.attempt_budget_usd) and m.attempt_budget_usd > 0
     ):
         raise ConfigError(f"{where}: attempt_budget_usd must be > 0")
+    if m.max_output_tokens is not None and not (
+        MAX_OUTPUT_TOKENS_MIN <= m.max_output_tokens <= MAX_OUTPUT_TOKENS_MAX
+    ):
+        raise ConfigError(
+            f"{where}: max_output_tokens must be from {MAX_OUTPUT_TOKENS_MIN:,} to "
+            f"{MAX_OUTPUT_TOKENS_MAX:,}"
+        )
 
 
 def plan_tiers() -> tuple[str, ...]:
@@ -941,6 +960,7 @@ def _model_from_dict(raw: Any, where: str) -> ModelEndpoint:
         "plan_usd_month",
         "plan_tier",
         "attempt_budget_usd",
+        "max_output_tokens",
     }
     missing = sorted(allowed - optional - set(raw))
     if missing:
@@ -960,7 +980,16 @@ def _model_from_dict(raw: Any, where: str) -> ModelEndpoint:
         attempt_budget_usd=_usd_or_none(
             raw.get("attempt_budget_usd"), f"{where}.attempt_budget_usd"
         ),
+        max_output_tokens=_int_or_none(raw.get("max_output_tokens"), f"{where}.max_output_tokens"),
     )
+
+
+def _int_or_none(value: Any, where: str) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ConfigError(f"{where}: must be a whole number")
+    return value
 
 
 def _plan_fee(value: Any, where: str) -> float | None:
