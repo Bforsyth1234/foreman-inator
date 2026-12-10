@@ -3,8 +3,8 @@
 Fixture PRs are tiny git repos under ``tmp_path``: a base commit on ``trunk`` and a change
 commit on ``fman/issue-1/a1``, fetched into a real ``RepoMirror``. The model is
 ``FakeModels`` behind the real ``ModelProxy``. Changed-line coverage needs ``coverage`` in
-the TARGET repo's environment, so a throwaway venv with pytest + coverage is built from
-uv's cache (offline); the coverage-dependent tests skip if that is impossible.
+the TARGET repo's environment: the fixture PRs use this project's own (coverage is a dev
+dependency); a target without it is a bare venv.
 """
 
 from __future__ import annotations
@@ -148,14 +148,20 @@ def make_pr(tmp_path: Path):
 
 
 @pytest.fixture(scope="session")
-def cov_python(tmp_path_factory) -> str | None:
-    """A Python with pytest and coverage (the TARGET repo's environment), from uv's cache."""
-    venv = tmp_path_factory.mktemp("target-env") / "venv"
+def cov_python() -> str:
+    """The TARGET repo's environment for the fixture PRs: this project's own, which has
+    pytest and coverage (a dev dependency), so check 2 always measures here."""
+    return sys.executable
+
+
+def pytest_only_python(root: Path) -> str | None:
+    """A throwaway venv with pytest and no coverage, from uv's cache (offline)."""
+    venv = root / "nocov-venv"
+    py = venv / "bin" / "python"
     try:
         subprocess.run(["uv", "venv", "-q", str(venv)], check=True, capture_output=True)
-        py = venv / "bin" / "python"
         subprocess.run(
-            ["uv", "pip", "install", "-q", "--offline", "--python", str(py), "pytest", "coverage"],
+            ["uv", "pip", "install", "-q", "--offline", "--python", str(py), "pytest"],
             check=True,
             capture_output=True,
             timeout=50,
@@ -182,7 +188,7 @@ def proxy(models):
 def run(proxy, cov_python):
     def go(change: ChangeRef, **kw):
         kw.setdefault("python", cov_python or sys.executable)
-        kw.setdefault("timeout", 50)
+        kw.setdefault("timeout", 600)  # a real bound; check 2 keeps a reserve
         return review_change(
             issue=kw.pop("issue", ISSUE),
             change=change,
@@ -217,8 +223,7 @@ def test_good_change_is_approved(make_pr, run, models, cov_python):
     assert out.tests_nonvacuous is True
     assert out.ran_app == "not_runnable"
     assert out.model_calls == 1 and (out.tokens_in, out.tokens_out) == (900, 40)
-    if cov_python:
-        assert out.changed_line_coverage == 100.0
+    assert out.changed_line_coverage == 100.0
     assert out.variant_id.startswith("glm-review/reviewer-v1@")
     assert (
         out.comment_body.startswith(R.COMMENT_MARKER) and "AI review: approve" in out.comment_body
@@ -238,8 +243,6 @@ def test_vacuous_tests_are_flagged_and_kicked_back_without_the_model(make_pr, ru
 
 
 def test_uncovered_new_function_is_flagged(make_pr, run, models, cov_python):
-    if cov_python is None:
-        pytest.skip("no Python with coverage available offline")
     change = make_pr(UNCOVERED)
     out = run(change)
     assert out.coverage.uncovered_functions == ("calc/ops.py:div",)
@@ -275,8 +278,63 @@ def test_failure_that_also_fails_at_the_base_is_set_aside_by_check_1(make_pr, ru
         out.comment_body
     )
     assert out.revert is not None  # the other checks ran
+    # Check 2 deselects the set-aside test, so the coverage run exits 0 and gives a figure.
+    assert out.changed_line_coverage == 100.0, out.coverage
     assert out.verdict == "approve"
     _no_scratch_left(change)
+
+
+def test_check_2_keeps_time_for_checks_3_and_4(make_pr, run, models, monkeypatch):
+    """A coverage run that uses all the time it is given must still leave checks 3-5
+    enough to run: it gets what is left minus a reserve, not all of it."""
+    offset = [0.0]
+    given: list[float] = []
+
+    def slow_coverage(*a, timeout, **kw):
+        given.append(timeout)
+        offset[0] += timeout  # it ran until its own time ran out
+        return C.CoverageCheck("timed_out", None, reason="coverage run timed out")
+
+    monkeypatch.setattr(C, "check_coverage", slow_coverage)
+    change = make_pr(GOOD)
+    models.queue_reply(APPROVE)
+    out = run(change, timeout=1_000, clock=lambda: time.monotonic() + offset[0])
+    assert len(given) == 1 and given[0] < 1_000 - R.COVERAGE_RESERVE_S
+    assert out.coverage.status == "timed_out"
+    assert out.revert is not None and out.run_app is not None
+    assert out.verdict == "approve"
+    _no_scratch_left(change)
+
+
+def test_check_2_reserve_counts_check_1s_first_run_not_its_judgement(
+    make_pr, run, models, monkeypatch
+):
+    """Blame's base run (here made to take 300s on the review's clock) is not part of the
+    reserve: it is sized from check 1's first run, so check 2 still gets its time."""
+    blame.BASE_RUNS.clear()
+    change = make_pr(GOOD, base={**BASE_FILES, **ENV_BROKEN})
+    offset = [0.0]
+    _on_base_run(monkeypatch, lambda: offset.__setitem__(0, offset[0] + 300.0))
+    models.queue_reply(APPROVE)
+    out = run(change, timeout=1_000, clock=lambda: time.monotonic() + offset[0])
+    assert out.tests.set_aside and out.tests.seconds is not None and out.tests.seconds < 60
+    assert out.changed_line_coverage == 100.0, out.coverage
+
+
+def test_only_failures_at_the_base_are_deselected_by_check_2(tmp_path):
+    run_state = R._Run(clock=lambda: 0.0, timeout=1000.0, cancel=None, change=None)
+    run_state.tests = C.TestsCheck(
+        "passed",
+        True,
+        "pytest",
+        set_aside=(
+            SetAside("tests/test_a.py::test_base", blame.AT_BASE),
+            SetAside("tests/test_a.py::test_flaky", blame.ONCE),
+            SetAside("pytest", blame.AT_BASE),  # the command itself, not a node id
+            SetAside("../x.py::test_out", blame.AT_BASE),  # unsafe path
+        ),
+    )
+    assert run_state.deselectable(tmp_path) == ("tests/test_a.py::test_base",)
 
 
 def test_real_failure_is_still_broke_with_a_base_failure_beside_it(make_pr, run, models):
@@ -444,10 +502,13 @@ def test_check_1_judge_error_leaves_the_failure_standing(tmp_path):
     assert check.status == "failed" and len(called) == 1
 
 
-def test_coverage_unknown_when_target_env_lacks_coverage(make_pr, run, models):
+def test_coverage_unknown_when_target_env_lacks_coverage(make_pr, run, models, tmp_path):
+    py = pytest_only_python(tmp_path)
+    if py is None:
+        pytest.skip("no Python with pytest available offline")
     change = make_pr(GOOD)
     models.queue_reply(APPROVE)
-    out = run(change, python=sys.executable)  # this project's env: pytest, no coverage
+    out = run(change, python=py)  # pytest, no coverage
     assert out.changed_line_coverage is None
     assert "not available" in out.coverage.reason
     assert out.verdict == "approve"
@@ -856,7 +917,7 @@ def cloud_review(tmp_path, models, cov_python):
             proxy=p,
             attempt_id=attempt_id,
             python=cov_python or sys.executable,
-            timeout=50,
+            timeout=600,
             **kw,
         )
 

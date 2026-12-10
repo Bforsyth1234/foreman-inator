@@ -113,6 +113,12 @@ DEFAULT_TIMEOUT_S = 30 * 60.0
 """Whole-review bound: checks 1-4 plus the model call."""
 CHECK_TIMEOUT_S = 20 * 60.0
 """Per test run (checks 1-3), never more than what is left of the review's bound."""
+COVERAGE_RESERVE_S = 120.0
+"""Kept back from check 2, on top of twice check 1's own run time: check 3's test run
+(at most a full run, so check 1's time), check 4 (head and base runs) and the model
+call."""
+MIN_COVERAGE_BUDGET_S = 30.0
+"""Check 2 is not started (``timed_out``) with less than this left after the reserve."""
 MODEL_MAX_TOKENS = 1_500
 
 TITLE_BUDGET = 300
@@ -955,6 +961,30 @@ class _Run:
     def budget(self, where: str) -> float:
         return min(self.check_timeout, self.left(where))
 
+    def coverage_budget(self, where: str) -> float:
+        """Check 2's time: what is left minus a reserve for checks 3-5 (twice the time of
+        check 1's first test run, not counting blame's extra runs or waits, plus
+        ``COVERAGE_RESERVE_S``), so a long coverage run times out on its own instead of
+        leaving the rest of the review without time."""
+        first_run = (self.tests.seconds if self.tests is not None else None) or 0.0
+        reserve = COVERAGE_RESERVE_S + 2 * first_run
+        return min(self.check_timeout, self.left(where) - reserve)
+
+    def deselectable(self, tree: Path) -> tuple[str, ...]:
+        """Check 1's set-aside failures that also fail at the base and are pytest node
+        ids with a safe file part, for check 2 to deselect (check 1's confirmation run
+        already exited 0 without them). A flaky one ("failed once") is not deselected:
+        if it fails again under coverage, check 2 is unknown."""
+        if self.tests is None:
+            return ()
+        return tuple(
+            a.name
+            for a in self.tests.set_aside
+            if a.reason == blame.AT_BASE
+            and "::" in a.name
+            and blame.safe_file(a.name, tree) is not None
+        )
+
     def scratch(self, suffix: str) -> Worktree:
         wt = self.change.mirror.scratch(self.change.head_sha, f"review-{self.token}-{suffix}")
         self.scratches.append(wt)
@@ -1128,14 +1158,25 @@ class _Run:
 
         # 2. changed-line coverage
         with self.check_span(names[1]) as s:
-            self.coverage = C.check_coverage(
-                head.path,
-                diff,
-                timeout=self.budget(names[1]),
-                work_dir=self.work / "coverage",
-                python=self.python,
-                cancel=self.cancel,
-            )
+            budget = self.coverage_budget(names[1])
+            if budget < MIN_COVERAGE_BUDGET_S:
+                self.coverage = C.CoverageCheck(
+                    "timed_out",
+                    None,
+                    reason="not enough time left in the review for a coverage run",
+                )
+            else:
+                self.coverage = C.check_coverage(
+                    head.path,
+                    diff,
+                    timeout=budget,
+                    work_dir=self.work / "coverage",
+                    python=self.python,
+                    cancel=self.cancel,
+                    set_aside=self.deselectable(head.path),
+                    expected_tests=self.tests.tests_run,
+                    base_sha=self.change.base_sha,
+                )
             self.report(s, names[1], self.coverage)
             if self.coverage.percent is not None:
                 s.set_attribute("check.percent", self.coverage.percent)
