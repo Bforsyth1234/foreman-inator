@@ -324,6 +324,41 @@ def test_child_env_points_home_and_caches_into_scratch(tmp_path):
     assert "UV_OFFLINE" not in sb.child_env(_plain_policy(tmp_path, network="allow"), "")
 
 
+def _rust_toolchain(home: Path, name: str) -> Path:
+    bin_dir = home / ".rustup" / "toolchains" / name / "bin"
+    bin_dir.mkdir(parents=True)
+    (bin_dir / "cargo").write_text("")
+    return bin_dir
+
+
+def test_child_env_puts_the_default_rust_toolchain_ahead_of_the_rustup_proxies(tmp_path):
+    """Live run 2026-12-10 (issue #152): ``~/.cargo/bin/cargo`` is a rustup proxy that
+    looks for toolchains under HOME, which is the scratch dir here, so it found none."""
+    home = tmp_path / "home"
+    assert sb.rust_toolchain_bin(home) is None  # no rustup at all
+    stable = _rust_toolchain(home, "stable-aarch64-apple-darwin")
+    assert sb.rust_toolchain_bin(home) == stable  # the only one installed
+    nightly = _rust_toolchain(home, "nightly-aarch64-apple-darwin")
+    assert sb.rust_toolchain_bin(home) is None  # two and no default: do not guess
+    settings = home / ".rustup" / "settings.toml"
+    settings.write_text('default_toolchain = "nightly-aarch64-apple-darwin"\n')
+    assert sb.rust_toolchain_bin(home) == nightly
+    settings.write_text('default_toolchain = "../../elsewhere"\n')
+    assert sb.rust_toolchain_bin(home) is None  # never a path outside toolchains/
+    settings.write_text('default_toolchain = "gone"\n')
+    assert sb.rust_toolchain_bin(home) is None  # named but not installed
+    settings.write_text("not toml [")
+    assert sb.rust_toolchain_bin(home) is None
+
+    settings.write_text('default_toolchain = "stable-aarch64-apple-darwin"\n')
+    proxies = home / ".cargo" / "bin"
+    env = sb.child_env(_plain_policy(tmp_path), f"/usr/bin:{proxies}")
+    scratch_bin = tmp_path / "scratch" / "bin"
+    assert env["PATH"] == f"{scratch_bin}:{stable}:/usr/bin:{proxies}"
+    zprofile = (tmp_path / "scratch" / "home" / ".zprofile").read_text()
+    assert f"{scratch_bin}:{stable}:" in zprofile  # login shells keep it first too
+
+
 def test_child_env_points_linked_git_at_its_own_helpers(tmp_path):
     """Live run 2026-11-24: Xcode's git finds its helpers (git-remote-https...) relative
     to the path it was started from, so through the scratch-bin link it looked in

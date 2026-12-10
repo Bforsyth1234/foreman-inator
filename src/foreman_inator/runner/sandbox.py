@@ -109,6 +109,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tomllib
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -947,11 +948,38 @@ def ensure_available(policy: Policy | None) -> None:
         _backend.wrap(["true"], policy)  # raises the backend's own message
 
 
+def rust_toolchain_bin(home: Path) -> Path | None:
+    """The ``bin`` dir of rustup's default toolchain under ``home``, or None.
+
+    ``~/.cargo/bin/cargo`` is a rustup proxy: it finds toolchains under ``$HOME/.rustup``,
+    and ``child_env`` moves HOME to the scratch dir, so there it fails with "rustup could
+    not choose a version of cargo to run" (live run 2026-12-10, issue #152). The
+    toolchain's own ``cargo`` and ``rustc`` need no rustup, so ``child_env`` puts this dir
+    on PATH ahead of the proxies. The toolchain is ``default_toolchain`` in rustup's
+    ``settings.toml``, else the only one installed. A repo's ``rust-toolchain.toml`` is
+    not read: every repo gets the default toolchain."""
+    root = home / ".rustup"
+    name: object = None
+    with contextlib.suppress(OSError, tomllib.TOMLDecodeError, UnicodeDecodeError):
+        name = tomllib.loads((root / "settings.toml").read_text("utf-8")).get("default_toolchain")
+    if not isinstance(name, str) or not name or Path(name).name != name:
+        name = None
+        with contextlib.suppress(OSError):
+            found = sorted(d.name for d in (root / "toolchains").iterdir() if d.is_dir())
+            if len(found) == 1:
+                name = found[0]
+    if name is None:
+        return None
+    bin_dir = root / "toolchains" / name / "bin"
+    return bin_dir if (bin_dir / "cargo").is_file() else None
+
+
 def child_env(policy: Policy | None, base_path: str | None = None) -> dict[str, str]:
     """Environment overrides for a sandboxed child: HOME, TMPDIR and tool caches point
     into the scratch dir (created here), so nothing a tool writes by default lands outside
     it; ``PATH`` gains ``<scratch>/bin`` in front, holding direct links to the tools that
-    ``/usr/bin`` only reaches through xcrun (see ``xcrun_shims``). ``base_path`` is the
+    ``/usr/bin`` only reaches through xcrun (see ``xcrun_shims``), then rustup's default
+    toolchain when there is one (see ``rust_toolchain_bin``). ``base_path`` is the
     PATH to extend (default ``$PATH``). Empty for None or ``off``."""
     if policy is None or policy.mode == "off":
         return {}
@@ -996,11 +1024,15 @@ def child_env(policy: Policy | None, base_path: str | None = None) -> dict[str, 
             env["GIT_EXEC_PATH"] = str(helpers)
     path = os.environ.get("PATH", "") if base_path is None else base_path
     path = scrub_path(path, policy.worker)  # #54: never the worker's own venv
-    env["PATH"] = os.pathsep.join([str(bin_dir), path]) if path else str(bin_dir)
+    front = [str(bin_dir)]
+    rust = rust_toolchain_bin(policy.home)
+    if rust is not None:
+        front.append(str(rust))
+    env["PATH"] = os.pathsep.join([*front, path]) if path else os.pathsep.join(front)
     # A login shell (OpenCode runs commands with `$SHELL -l`) rebuilds PATH with
     # path_helper, putting /usr/bin first again; its profile in the scratch HOME puts the
     # direct links back in front. Found by test.
-    line = f'export PATH={shlex.quote(str(bin_dir))}:"$PATH"\n'
+    line = f'export PATH={":".join(shlex.quote(p) for p in front)}:"$PATH"\n'
     for name in (".zprofile", ".bash_profile", ".profile"):
         prof = dirs["HOME"] / name
         if not prof.exists():
