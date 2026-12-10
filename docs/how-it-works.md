@@ -507,8 +507,10 @@ range; a metric with no data shows as empty, not zero.
   cost per accepted ticket (including failed attempts and reviews), median time
   to accept, router hit rate, reviewer miss rate (your kickbacks on PRs the AI
   approved), AI kickbacks per ticket, writer plus reviewer against a strong
-  writer alone, and trend lines for cost per accepted ticket and the share
-  solved locally. `/api/metrics` gives the same numbers as JSON.
+  writer alone, and trend lines (by the date a ticket was accepted) for cost
+  per accepted ticket and the share solved locally: tickets whose accepted
+  change a local model wrote, whatever its tier. `/api/metrics` gives the same
+  numbers as JSON.
 - `/traces`: step through a recorded ticket: every model turn, tool call,
   check and verdict, with the labeled failure step marked.
 - `/failures`: failure steps per writer variant and `reviewer_miss` per

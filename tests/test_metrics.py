@@ -104,7 +104,8 @@ def _build(path: Path) -> Fixture:
         return t.id
 
     def attempt(tid: int, model: str, tier: int, trigger: str, outcome=None, cost=0.0) -> int:
-        a = s.add_attempt(tid, model=model, tier=tier, trigger=trigger)  # type: ignore[arg-type]
+        kind = "cloud" if model == "cloud" else "local"
+        a = s.add_attempt(tid, model=model, tier=tier, trigger=trigger, kind=kind)  # type: ignore[arg-type]
         clock.plus(minutes=1)
         s.finish_attempt(a.id, outcome, cost_usd=cost)
         return a.id
@@ -404,7 +405,7 @@ def test_trend_buckets_by_the_week_the_ticket_was_accepted(tmp_path: Path) -> No
         t = s.create_ticket(
             repo=APP, issue_number=n, title=f"t{n}", request="r", base_branch="main", routed_tier=1
         )
-        a = s.add_attempt(t.id, model="small", tier=1, trigger="first")
+        a = s.add_attempt(t.id, model="small", tier=1, trigger="first", kind="local")
         s.finish_attempt(a.id, "accepted", cost_usd=cost)
         s.set_accepted_attempt(t.id, a.id)
         clock.at(done)
@@ -431,6 +432,49 @@ def test_trend_buckets_by_the_week_the_ticket_was_accepted(tmp_path: Path) -> No
         ("2026-11-01", 2, pytest.approx(1.50)),
         ("2026-12-01", 1, pytest.approx(3.00)),
     ]
+    s.close()
+
+
+def test_solved_locally_counts_the_models_kind_not_its_tier(tmp_path: Path) -> None:
+    """#122: a ticket is solved locally when the model that wrote the accepted change is
+    local, whatever its tier. The 2026-12-08 data: 8 accepted tickets, ``inkling-2-mini``
+    (tier 1) and ``qwen3.8-27b`` (tier 2) wrote one each, the cloud ``glm`` on tier 2
+    wrote six. ``inkling-2-mini`` and ``qwen3.8-27b`` are in no config here (the query
+    reads the kind stored on the attempt, never today's ``[[models]]``). Seven tickets
+    were created in the week of 11-23 and are bucketed by the week they were accepted.
+    """
+    clock = Clock()
+    s = Store(tmp_path / "local.db", clock=clock)
+    tickets = [  # created, accepted, model, tier, kind
+        ("2026-11-23T09:00:00", "2026-11-24T12:00:00", "inkling-2-mini", 1, "local"),
+        ("2026-11-23T10:00:00", "2026-11-25T12:00:00", "qwen3.8-27b", 2, "local"),
+        ("2026-11-24T10:00:00", "2026-11-26T12:00:00", "glm", 2, "cloud"),
+        ("2026-11-24T11:00:00", "2026-12-02T12:00:00", "glm", 2, "cloud"),
+        ("2026-11-25T10:00:00", "2026-12-07T12:00:00", "glm", 2, "cloud"),
+        ("2026-11-25T11:00:00", "2026-12-08T12:00:00", "glm", 2, "cloud"),
+        ("2026-11-26T10:00:00", "2026-12-08T13:00:00", "glm", 2, "cloud"),
+        ("2026-12-07T10:00:00", "2026-12-08T14:00:00", "glm", 2, "cloud"),
+    ]
+    for n, (created, done, model, tier, kind) in enumerate(tickets, 1):
+        clock.at(created)
+        t = s.create_ticket(
+            repo=APP, issue_number=n, title=f"t{n}", request="r", base_branch="main", routed_tier=1
+        )
+        a = s.add_attempt(t.id, model=model, tier=tier, trigger="first", kind=kind)  # type: ignore[arg-type]
+        s.finish_attempt(a.id, "accepted", cost_usd=0.10)
+        s.set_accepted_attempt(t.id, a.id)
+        clock.at(done)
+        s.set_column(t.id, "done")
+    share = q.local_share(s)
+    assert (share.numerator, share.denominator) == (2, 8)
+    assert share.value == pytest.approx(0.25)
+    pts = q.trend(s, bucket="week")
+    assert [(p.bucket, p.accepted, p.local) for p in pts] == [
+        ("2026-11-23", 3, 2),
+        ("2026-11-30", 1, 0),
+        ("2026-12-07", 4, 0),
+    ]
+    assert pts[0].local_share == pytest.approx(2 / 3)
     s.close()
 
 

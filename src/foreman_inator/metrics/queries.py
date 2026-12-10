@@ -60,8 +60,12 @@ Readings shared by every metric (SPEC leaves these open; also listed in the item
   each side is accepted and counts only its own spend). ``pair_record`` is the W-L
   per model pair (``experiments.pair.score``);
   only the repo filter applies to it. Unpaired tickets read exactly as before.
-* **Local** = accepted on tier 1 or 2 (SPEC "Routing and escalation": tiers 1–2 are
-  local, tier 3 is cloud).
+* **Local** (#122) = the accepted attempt was run by a local model, whatever its tier:
+  the attempt's ``kind``, recorded from the model's ``[[models]]`` entry when the
+  attempt started (migration 018, which backfilled older rows by model name). Not the
+  tier (tier 2 is the cloud GLM by default, and any tier may be cloud) and not today's
+  config (``[[models]]`` replaces the whole list, so a model that wrote accepted
+  tickets may be gone from it).
 * **Chat** (#60, docs/chat-design.md sections 5 and 6): chat sessions never feed the
   router, so no ticket, writer, reviewer or router metric reads ``chat_sessions``,
   ``chat_turns`` or a chat ledger row (a chat has no ticket and no attempt rows, so the
@@ -323,6 +327,7 @@ started AS (
                 WHERE ra.ticket_id = s.id AND r.shadow = 0) AS reviewed,
         (SELECT COUNT(*) FROM attempts a WHERE a.ticket_id = s.id) AS n_attempts,
         acc.model AS accepted_model, acc.tier AS accepted_tier,
+        COALESCE(acc.kind = 'local', 0) AS accepted_local,
         (s."column" = 'done' AND s.accepted_attempt_id IS NOT NULL) AS closed
     FROM scope s
     JOIN vis v ON v.ticket_id = s.id
@@ -617,7 +622,8 @@ def trend(
     ``done_at`` (UTC): a ticket counts in the bucket it was accepted in, however long
     it stayed open (#125; by ``created_at`` the latest buckets sat still while the
     work was accepted). Per bucket: ticket spend ÷ accepted tickets (as in cost per
-    accepted ticket), and tickets accepted on a local tier (1–2) ÷ accepted tickets.
+    accepted ticket), and tickets whose accepted change a local model wrote (the
+    attempt's stored ``kind``, whatever its tier, #122) ÷ accepted tickets.
     Buckets with no accepted ticket between the first and the last are filled with an
     empty point (value None) so the x axis is evenly spaced in time. The date range
     still selects tickets by ``created_at``, like every other metric.
@@ -627,7 +633,7 @@ def trend(
     sql = _STARTED + (
         f"SELECT {_bucket_sql(bucket, 'done_at')} AS bucket, COUNT(*) AS accepted,"
         " COALESCE(SUM(spend_usd + pair_loser_spend_usd), 0) AS spend,"
-        " COALESCE(SUM(accepted_tier IN (1, 2)), 0) AS local"
+        " COALESCE(SUM(accepted_local), 0) AS local"
         " FROM started WHERE closed AND done_at IS NOT NULL GROUP BY 1 ORDER BY 1"
     )
     found = {
@@ -659,12 +665,12 @@ def local_share(store: Store, filt: MetricsFilter | None = None) -> Rate:
 
     SPEC: "Share of tickets solved locally, the number that tells you whether Max can go".
 
-    Implemented: closed tickets started on the model whose accepted attempt is on a local
-    tier (1–2) ÷ closed tickets started on the model.
+    Implemented: closed tickets started on the model whose accepted attempt was run by a
+    local model (the attempt's stored ``kind``, whatever its tier, #122) ÷ closed
+    tickets started on the model.
     """
     sql = _STARTED + (
-        "SELECT COALESCE(SUM(accepted_tier IN (1, 2)), 0) AS num, COUNT(*) AS den"
-        " FROM started WHERE closed"
+        "SELECT COALESCE(SUM(accepted_local), 0) AS num, COUNT(*) AS den FROM started WHERE closed"
     )
     return _rate(store.query(sql, _p(filt))[0])
 
