@@ -478,6 +478,48 @@ def test_solved_locally_counts_the_models_kind_not_its_tier(tmp_path: Path) -> N
     s.close()
 
 
+def test_solved_locally_series_with_an_empty_week_in_the_middle(tmp_path: Path) -> None:
+    """#122: a local model (no longer in any config) on tier 2 in the week of 11-23, the
+    cloud ``glm`` on tier 1 in the week of 12-07, nothing accepted in between. The share
+    series has an empty middle point and the chart joins the two weeks across it, each
+    dot naming its value and the tickets behind it."""
+    clock = Clock()
+    s = Store(tmp_path / "gap.db", clock=clock)
+    for n, (done, model, tier, kind) in enumerate(
+        [
+            ("2026-11-24T12:00:00", "qwen3.8-27b", 2, "local"),
+            ("2026-12-08T12:00:00", "glm", 1, "cloud"),
+        ],
+        1,
+    ):
+        clock.at("2026-11-23T09:00:00")
+        t = s.create_ticket(
+            repo=APP, issue_number=n, title=f"t{n}", request="r", base_branch="main", routed_tier=1
+        )
+        a = s.add_attempt(t.id, model=model, tier=tier, trigger="first", kind=kind)  # type: ignore[arg-type]
+        s.finish_attempt(a.id, "accepted", cost_usd=1.0)
+        s.set_accepted_attempt(t.id, a.id)
+        clock.at(done)
+        s.set_column(t.id, "done")
+    pts = q.trend(s, bucket="week")
+    assert [(p.bucket, p.accepted, p.local_share) for p in pts] == [
+        ("2026-11-23", 1, 1.0),
+        ("2026-11-30", 0, None),
+        ("2026-12-07", 1, 0.0),
+    ]
+    svg = line_chart(
+        [(p.bucket, p.local_share) for p in pts],
+        label="Share of tickets solved locally",
+        fmt=lambda v: f"{v * 100:.0f}%",
+        y_max=1.0,
+        counts=[p.accepted for p in pts],
+    )
+    (ax, ay, at), (cx, cy, ct) = _dots(svg)
+    assert (at, ct) == ("2026-11-23: 100% (1 accepted)", "2026-12-07: 0% (1 accepted)")
+    assert _lines(svg) == [("line gap", f"{ax},{ay} {cx},{cy}")]
+    s.close()
+
+
 # --- exploration (non-vacuity target) -------------------------------------------------
 
 
