@@ -22,7 +22,7 @@ pub enum Error {
     BadBlobLength,
     /// Two vectors differ in length.
     LengthMismatch,
-    /// [`pick_tier`] was given no neighbours.
+    /// [`pick_tier`] or [`pick_tier_weighted`] was given no neighbours.
     NoNeighbours,
 }
 
@@ -206,6 +206,34 @@ pub fn pick_tier(neighbours: &[Neighbour]) -> Result<(u8, f64), Error> {
     best.ok_or(Error::NoNeighbours)
 }
 
+/// Steps 4-5 with every vote scaled by the neighbour's `similarity`, so a close
+/// neighbour counts for more than a distant one (a negative similarity counts as 0):
+/// `(tier, weight)`, the tier with the highest total; a tie goes to the cheapest tied
+/// tier. [`Error::NoNeighbours`] for no neighbours.
+pub fn pick_tier_weighted(neighbours: &[Neighbour]) -> Result<(u8, f64), Error> {
+    if neighbours.is_empty() {
+        return Err(Error::NoNeighbours);
+    }
+    let mut votes: BTreeMap<u8, f64> = BTreeMap::new();
+    for n in neighbours {
+        let heft = n.similarity.max(0.0);
+        for (tier, weight) in n.votes() {
+            *votes.entry(tier).or_insert(0.0) += weight * heft;
+        }
+    }
+    let mut best: Option<(u8, f64)> = None;
+    for (&tier, &count) in &votes {
+        let ahead = match best {
+            Some((_, top)) => count > top,
+            None => true,
+        };
+        if ahead {
+            best = Some((tier, count));
+        }
+    }
+    best.ok_or(Error::NoNeighbours)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -308,6 +336,64 @@ mod tests {
             .vote_tier(),
             3
         );
+    }
+
+    #[test]
+    fn pick_tier_weighted_lets_one_close_neighbour_beat_three_distant_ones() {
+        let found = [
+            Neighbour::new(1, 1.0, 3),
+            Neighbour::new(2, 0.25, 1),
+            Neighbour::new(3, 0.25, 1),
+            Neighbour::new(4, 0.25, 1),
+        ];
+        assert_eq!(pick_tier(&found), Ok((1, 3.0)));
+        assert_eq!(pick_tier_weighted(&found), Ok((3, 1.0)));
+    }
+
+    #[test]
+    fn pick_tier_weighted_gives_a_tie_to_the_cheapest_tier() {
+        assert_eq!(
+            pick_tier_weighted(&[Neighbour::new(1, 0.5, 2), Neighbour::new(2, 0.5, 1)]),
+            Ok((1, 0.5))
+        );
+        let reviewer = Neighbour {
+            reviewer_kicked: true,
+            ..Neighbour::new(1, 1.0, 1)
+        };
+        assert_eq!(pick_tier_weighted(&[reviewer]), Ok((1, 0.5)));
+        assert_eq!(
+            pick_tier_weighted(&[reviewer, Neighbour::new(2, 0.25, 2)]),
+            Ok((2, 0.75))
+        );
+        assert_eq!(
+            pick_tier_weighted(&[Neighbour::new(1, 0.0, 3), Neighbour::new(2, -1.0, 2)]),
+            Ok((2, 0.0))
+        );
+    }
+
+    #[test]
+    fn pick_tier_weighted_scales_a_kicked_back_neighbours_vote_one_tier_up() {
+        let kicked = Neighbour {
+            kicked_back: true,
+            ..Neighbour::new(1, 0.75, 1)
+        };
+        assert_eq!(
+            pick_tier_weighted(&[kicked, Neighbour::new(2, 0.5, 1)]),
+            Ok((2, 0.75))
+        );
+    }
+
+    #[test]
+    fn pick_tier_weighted_counts_a_negative_similarity_as_zero() {
+        assert_eq!(
+            pick_tier_weighted(&[Neighbour::new(1, -0.5, 3), Neighbour::new(2, 0.25, 1)]),
+            Ok((1, 0.25))
+        );
+    }
+
+    #[test]
+    fn pick_tier_weighted_needs_a_neighbour() {
+        assert_eq!(pick_tier_weighted(&[]), Err(Error::NoNeighbours));
     }
 
     #[test]
