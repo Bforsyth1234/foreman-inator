@@ -101,7 +101,9 @@ Edge cases (decisions, todo #11)
 * ``agent`` removed and re-applied by an allowed user while the ticket is open, both
   between two polls (so the label never looked gone) → ``AgentLabelRemoved`` for the
   open ticket, then ``TicketRequested`` from the new labeled event: the same as when a
-  poll had fallen in the gap. Not for one side of an ``ab:pair``.
+  poll had fallen in the gap. Not for one side of an ``ab:pair``. A PR the dropped
+  ticket left open is taken over by the new ticket when it publishes
+  (``Publisher._left_behind``): both use the head ``fman/issue-<n>/a1``.
 * Issue edited after the ticket was created → ``IssueEdited`` (the next attempt uses the
   new text; a running attempt is not interrupted).
 * Review on a commit that is not the PR head → ``ReviewSubmitted(on_head=False)``, which

@@ -37,7 +37,7 @@ from dataclasses import dataclass
 from typing import Literal, get_args
 
 from foreman_inator.db import Attempt, Review, Store, Ticket
-from foreman_inator.db.store import PlanSpend
+from foreman_inator.db.store import OPEN_COLUMNS, NotFoundError, PlanSpend
 from foreman_inator.github import BRANCH_PREFIX, GitHubAPI, PullRequest
 from foreman_inator.github.client import Review as GitHubReview
 from foreman_inator.runner.verify import VerifyResult
@@ -459,6 +459,8 @@ class Publisher:
 
         The branch must already be pushed. Safe after a crash between "PR created" and
         "pr_number saved": an existing PR for the head branch is adopted, not duplicated.
+        So is the open PR an earlier, closed ticket of the same issue left behind (the
+        ``agent`` label removed and applied again): see ``_left_behind``.
         Never marks the PR ready (invariant 7a).
         """
         ticket = self.store.get_ticket(ticket.id)
@@ -604,10 +606,31 @@ class Publisher:
             raise PublishError(f"PR #{pr.number} on {head!r} was opened by {pr.author!r}")
         owner = body_ticket_id(pr.body)
         if owner is not None and owner != ticket.id:
-            if pr.state == "open":
+            if pr.state != "open":
+                return None  # an earlier ticket's closed PR for this issue: open a fresh one
+            if not self._left_behind(owner, ticket):
                 raise PublishError(f"open PR #{pr.number} belongs to ticket {owner}")
-            return None  # an earlier ticket's closed PR for this issue: open a fresh one
         return pr
+
+    def _left_behind(self, owner: int, ticket: Ticket) -> bool:
+        """Is ``owner`` an earlier, closed ticket of ``ticket``'s issue (same repo and pair
+        side)? Its open PR is then ``ticket``'s to take over.
+
+        ``agent`` removed and applied again drops the open ticket and starts a new one
+        (the poller's relabel rule), but nothing closes the dropped ticket's PR, and the
+        new ticket's attempts use the same ``fman/issue-<n>/a1`` head, which the worker
+        has already force-pushed by now. Refusing the PR left the new ticket flagged
+        ``publish_failed`` with its passing work on a PR it could not own (issue #159,
+        2026-12-10). A ticket that is still open keeps its PR."""
+        try:
+            other = self.store.get_ticket(owner)
+        except NotFoundError:  # an id read from a PR body: unknown means not ours
+            return False
+        return other.column not in OPEN_COLUMNS and (
+            other.repo,
+            other.issue_number,
+            other.pair_side,
+        ) == (ticket.repo, ticket.issue_number, ticket.pair_side)
 
     def _save_pr_number(self, ticket: Ticket, pr: PullRequest) -> None:
         if ticket.pr_number != pr.number:
