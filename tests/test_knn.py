@@ -24,7 +24,7 @@ from foreman_inator.config import Config, ModelEndpoint
 from foreman_inator.db.store import Store
 from foreman_inator.proxy.server import ModelProxy
 from foreman_inator.routing import escalation, explore, knn
-from foreman_inator.routing.knn import Neighbour, pick_tier, route_knn
+from foreman_inator.routing.knn import Neighbour, pick_tier, pick_tier_weighted, route_knn
 from foreman_inator.routing.rules import Override
 
 CONFIG = Config()
@@ -395,6 +395,41 @@ def test_pick_tier_majority_and_cheapest_on_ties():
     assert pick_tier(nb(2)) == (2, 1)
     with pytest.raises(ValueError):
         pick_tier([])
+
+
+def wnb(*rows: tuple) -> list[Neighbour]:
+    """``(ticket_id, similarity, accepted_tier)``, then ``"kicked"`` or ``"reviewer"``."""
+    return [Neighbour(r[0], r[1], r[2], "kicked" in r, "reviewer" in r) for r in rows]
+
+
+def test_pick_tier_weighted_lets_one_close_neighbour_beat_three_distant_ones():
+    found = wnb((1, 1.0, 3), (2, 0.25, 1), (3, 0.25, 1), (4, 0.25, 1))
+    assert pick_tier(found) == (1, 3)
+    assert pick_tier_weighted(found) == (3, 1.0)
+
+
+def test_pick_tier_weighted_gives_a_tie_to_the_cheapest_tier():
+    assert pick_tier_weighted(wnb((1, 0.5, 2), (2, 0.5, 1))) == (1, 0.5)
+
+
+def test_pick_tier_weighted_moves_a_user_kickbacks_weight_up_one_tier():
+    found = wnb((1, 0.75, 1, "kicked"), (2, 0.5, 1))
+    assert pick_tier_weighted(found) == (2, 0.75)
+
+
+def test_pick_tier_weighted_splits_a_reviewer_kickbacks_weight():
+    assert pick_tier_weighted(wnb((1, 1.0, 1, "reviewer"))) == (1, 0.5)
+    assert pick_tier_weighted(wnb((1, 1.0, 1, "reviewer"), (2, 0.25, 2))) == (2, 0.75)
+
+
+def test_pick_tier_weighted_counts_a_negative_similarity_as_zero():
+    assert pick_tier_weighted(wnb((1, -0.5, 3), (2, 0.25, 1))) == (1, 0.25)
+    assert pick_tier_weighted(wnb((1, 0.0, 3), (2, -1.0, 2))) == (2, 0.0)
+
+
+def test_pick_tier_weighted_needs_a_neighbour():
+    with pytest.raises(ValueError):
+        pick_tier_weighted([])
 
 
 def test_nearest_orders_by_similarity_then_older_ticket():

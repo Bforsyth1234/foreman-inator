@@ -495,6 +495,24 @@ def pick_tier(neighbours: Sequence[Neighbour]) -> tuple[int, float]:
     return tier, best
 
 
+def pick_tier_weighted(neighbours: Sequence[Neighbour]) -> tuple[int, float]:
+    """A similarity-weighted ``pick_tier`` (a trial, #156; nothing calls it yet, and the
+    rule above is unchanged): ``(tier, weight)``, where each of a neighbour's ``votes()``
+    is scaled by its ``similarity`` (below 0 counts as 0). The tier with the highest
+    weight wins; a tie goes to the cheapest tied tier. Raises ValueError for no
+    neighbours."""
+    if not neighbours:
+        raise ValueError("no neighbours to vote")
+    weights: dict[int, float] = {}
+    for n in neighbours:
+        similarity = max(n.similarity, 0.0)
+        for tier, weight in n.votes():
+            weights[tier] = weights.get(tier, 0.0) + weight * similarity
+    best = max(weights.values())
+    tier = min(t for t, w in weights.items() if w == best)
+    return tier, best
+
+
 # --------------------------------------------------------------------------- route
 
 
@@ -747,6 +765,7 @@ __all__ = [
     "matched_tickets",
     "nearest",
     "pick_tier",
+    "pick_tier_weighted",
     "pool_size",
     "request_text",
     "route_knn",
