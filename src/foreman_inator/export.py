@@ -789,7 +789,7 @@ def _span_schema(attributes: Schema) -> Schema:
 SPAN = _span_schema(SPAN_ATTRIBUTES)
 _ROUTE_LLM = _span_schema(Schema({**SPAN_ATTRIBUTES.rules, "output.value": ROUTE_ANSWER}))
 
-#: Store rows (db/store.py dataclasses), in ``replay.rows_to_json``'s layout.
+#: Store rows (db/rows.py dataclasses), in ``replay.rows_to_json``'s layout.
 _TICKET = Schema(
     {
         **dict.fromkeys(
