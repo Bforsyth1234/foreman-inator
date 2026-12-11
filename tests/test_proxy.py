@@ -464,8 +464,13 @@ def test_start_stop_and_disconnect_mid_stream(fake, spans, tmp_path, caplog):
             assert first.startswith(b"data: ")
         assert _wait_for(lambda: len(llm_spans(spans)) == 1), "no span after disconnect"
         fake.hold_stream.set()
-        rows = [x for x in _partial_rows(rec) if x["kind"] == "llm"]
-        assert rows and rows[0]["stop_reason"] == "incomplete"
+
+        def llm_rows():
+            return [x for x in _partial_rows(rec) if x["kind"] == "llm"]
+
+        # The span ends just before the recorder row is written: wait for the row too.
+        assert _wait_for(llm_rows), "no recorded call after disconnect"
+        assert llm_rows()[0]["stop_reason"] == "incomplete"
     (s,) = llm_spans(spans)
     assert s.attributes["attempt.id"] == 12
     assert "incomplete" in (s.status.description or "")
