@@ -26,7 +26,8 @@ Sources (read 2026-11-23; re-check when a price looks wrong):
   NOTE: the GLM Coding Plan (base URL ``.../api/coding/paas/v4``) is a flat monthly fee,
   so its marginal cost is really 0. The table charges pay-as-you-go list prices anyway,
   on purpose: it over-counts toward the caps instead of letting tier 3 run uncapped.
-  Whether plan calls should count as 0 is the user's decision (see #18).
+  Whether plan calls should count as 0 is the user's decision (see #18). What a plan call
+  really cost is its share of the monthly fee (``amortised_usd``, #169), not a list price.
 """
 
 from __future__ import annotations
@@ -292,6 +293,30 @@ def plan_credits(
     return raw if is_peak(at) else raw * PLAN_OFF_PEAK_RATE
 
 
+# ----------------------------------------------------------------- what a plan call really costs
+#
+# Source: #169 (part 1 of 5 of #166). The plan meters credits and bills a flat monthly
+# fee, so a call's real cost is its share of that fee, never a list price.
+
+
+def plan_allowance(limit_week: int, days: int) -> float:
+    """#169: a plan's credit allowance for a month of ``days`` days: its weekly limit
+    spread over the month, ``limit_week x days / 7`` (Lite in a 30-day month:
+    10,000 x 30 / 7 = 42,857)."""
+    return limit_week * days / 7
+
+
+def amortised_usd(fee_usd: float, credits: float, month_credits: float) -> float:
+    """#169: a flat-fee plan call's share of the plan's monthly fee, the real dollars it
+    cost: ``fee_usd x credits / month_credits``, where ``month_credits`` is every credit
+    the subscription used in the call's calendar month. The month's calls add up to the
+    fee, in proportion to their credits. A month with no credits used none of the fee:
+    0, never a division by zero."""
+    if month_credits <= 0:
+        return 0.0
+    return fee_usd * credits / month_credits
+
+
 __all__ = [
     "AS_OF",
     "CLAUDE_CACHE_WRITE_1H",
@@ -304,11 +329,13 @@ __all__ = [
     "EXPECTED_OUT_TOKENS",
     "CreditRate",
     "Price",
+    "amortised_usd",
     "cost_usd",
     "credit_rate",
     "estimate_tokens",
     "expected_cost_usd",
     "is_peak",
+    "plan_allowance",
     "plan_credits",
     "price_for",
 ]

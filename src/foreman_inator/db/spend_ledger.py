@@ -129,6 +129,35 @@ class SpendLedgerMixin(StoreBase):
         row = self._one(sql, params)
         return float(row["total"]) if row else 0.0
 
+    def plan_credits_of(self, models: Sequence[str], *, since: datetime, until: datetime) -> float:
+        """#169: estimated Coding Plan credits of the ``models``' plan calls with
+        ``since <= created_at < until`` (a whole calendar month, for ``plan_quota``'s
+        pricing), both buckets; 0 without a model."""
+        if not models:
+            return 0.0
+        marks = ", ".join("?" for _ in models)
+        sql = (
+            "SELECT COALESCE(SUM(credits), 0.0) AS total FROM spend_ledger"
+            f" WHERE plan = 1 AND model IN ({marks}) AND created_at >= ? AND created_at < ?"
+        )
+        row = self._one(sql, [*models, _ts(since), _ts(until)])
+        return float(row["total"]) if row else 0.0
+
+    def spend_entries(
+        self, *, since: datetime | None = None, until: datetime | None = None
+    ) -> list[SpendEntry]:
+        """#169: the ledger rows with ``since <= created_at < until`` (either may be
+        open), plan and metered alike, in order, for ``plan_quota``'s pricing."""
+        clauses: list[str] = []
+        params: list[Any] = []
+        for op, bound in ((">=", since), ("<", until)):
+            if bound is not None:
+                clauses.append(f"created_at {op} ?")
+                params.append(_ts(bound))
+        where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+        rows = self.query(f"SELECT * FROM spend_ledger{where} ORDER BY id", params)
+        return [_row_to(SpendEntry, r) for r in rows]
+
     # Read-only: the plan part of an attempt's or a ticket's spend, for the cost displays.
     _PLAN_COLS = (
         "COALESCE(SUM(l.cost_usd), 0.0) AS list_usd, COALESCE(SUM(l.credits), 0.0) AS credits,"
