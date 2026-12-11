@@ -198,6 +198,8 @@ class ConfigReloadSteps:
     def _propagate_config(self, old: Config, new: Config) -> None:
         """Update what the worker copied out of ``old`` at start (only where it still
         holds ``old``'s value, so an explicit constructor argument is left alone)."""
+        if old.opencode_bin != new.opencode_bin and hasattr(self, "opencode_config_changed"):
+            self.opencode_config_changed()  # the next attempt runs (and checks) the new one
         spend = getattr(self, "spend", None)
         if spend is not None:
             if getattr(spend, "caps", None) == old.spend_caps:

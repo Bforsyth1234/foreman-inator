@@ -290,6 +290,8 @@ KNOWN_TOOLS = frozenset(
         "bash", "edit", "write", "read", "grep", "glob", "list", "patch", "multiedit",
         "todowrite", "todoread", "task", "webfetch", "websearch", "question", "lsp",
         "invalid", "skill", "apply_patch",
+        # OpenCode 2.5's names (shell, subagent) and its one offered-but-refused tool
+        "shell", "subagent", "execute", "opencode_worktree_remove",
     }
     | {f"review.{c}" for c in ("tests", "changed_line_coverage", "test_revert", "run_app",
                                 "read_diff")}

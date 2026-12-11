@@ -766,6 +766,8 @@ def run_command(
     cfg = config or config_mod.load()
     if not paths.db_path().exists():
         raise ExperimentError("no database yet: run the worker first")
+    if driver_factory is None:
+        _require_opencode(cfg)
     with run_lock(), Store(paths.db_path()) as store:
         spend = Spend(store, cfg)
         if proxy_factory is not None:
@@ -779,7 +781,9 @@ def run_command(
 
             # #34: time queued for a local slot never counts against a replay's writer.
             def driver_factory() -> Any:
-                return OpenCodeDriver(extra_time=getattr(proxy, "queue_wait", None))
+                return OpenCodeDriver(
+                    opencode_bin=cfg.opencode_bin, extra_time=getattr(proxy, "queue_wait", None)
+                )
 
         env = RunEnv(store, cfg, build_deps(store, cfg, proxy=proxy, spend=spend,
                                             driver=driver_factory()))  # fmt: skip
@@ -998,6 +1002,16 @@ def discard_draft_command(draft_id: int, *, echo: Callable[[str], None] = print)
 # =========================================================================== #18 fork
 
 
+def _require_opencode(cfg: Config) -> None:
+    """Refuse an experiment or fork run, with one clear message, when the configured
+    OpenCode is not 2.5.x (every case would otherwise fail the driver's check)."""
+    from foreman_inator.runner.opencode import default_opencode_bin, version_problem
+
+    problem = version_problem(default_opencode_bin(cfg))
+    if problem is not None:
+        raise ExperimentError(f"not running: {problem}")
+
+
 def fork_settings(config: Config) -> Any:
     from foreman_inator.tracing import fork
 
@@ -1027,6 +1041,8 @@ def fork_command(
     from foreman_inator.tracing import fork
 
     cfg = config or config_mod.load()
+    if driver_factory is None:
+        _require_opencode(cfg)
     cancel = cancel or threading.Event()
     with run_lock(), Store(_require_db()) as store:
         spend = Spend(store, cfg)
@@ -1037,7 +1053,9 @@ def fork_command(
             else:
                 from foreman_inator.runner.opencode import OpenCodeDriver
 
-                driver = OpenCodeDriver(extra_time=getattr(proxy, "queue_wait", None))
+                driver = OpenCodeDriver(
+                    opencode_bin=cfg.opencode_bin, extra_time=getattr(proxy, "queue_wait", None)
+                )
             deps = build_deps(store, cfg, proxy=proxy, spend=spend, driver=driver)
             old = install_cancel_handlers(cancel) if _main_thread() else {}
             try:

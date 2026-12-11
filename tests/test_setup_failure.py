@@ -86,7 +86,7 @@ def test_a_session_that_cannot_open_flags_the_ticket_once_and_never_escalates(
     n = env.label()
     env.once(Script([edit("status.txt", "pass\n"), say("Done.")], session_status=500))
     assert_flagged_once(env, n, SESSION_CREATE)
-    assert "POST /session: 500" in env.ticket(n).flag_reason
+    assert "POST /api/session: 500" in env.ticket(n).flag_reason
     assert len(env.oc.launches()) == 2 and len(env.driver.prompts) == 2
     assert env.ticket(n).column == "in_progress" and env.ticket(n).pr_number is None
     # nothing climbs the ladder, nothing re-runs, on later passes or after a restart
@@ -106,7 +106,7 @@ def test_a_prompt_that_cannot_be_sent_is_a_setup_failure_too(env: Env) -> None:
     n = env.label()
     env.once(Script([say("never")], prompt_status=500))
     assert_flagged_once(env, n, PROMPT_SEND)
-    assert "prompt_async: 500" in env.ticket(n).flag_reason
+    assert "/prompt: 500" in env.ticket(n).flag_reason
     assert len(env.oc.launches()) == 2
 
 
@@ -352,3 +352,140 @@ def test_worker_setup_imports_without_the_worker() -> None:
     out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
     assert out.returncode == 0, out.stderr
     assert out.stdout.strip() == "SetupFailed"
+
+
+# =========================================================================== OpenCode 2.5
+
+
+def test_a_failed_compaction_sets_the_attempt_aside_not_the_model(env: Env) -> None:
+    """OpenCode 2.5 fails a session whose context summary misses its template twice. That
+    is not the model failing the task: the attempt is set aside (superseded, uncounted,
+    no escalation), as a stalled reply is, and the same model runs it again."""
+    from fakes.opencode import compact
+
+    n = env.label()
+    env.once(Script([edit("status.txt", "x\n"), compact(fail=True), say("never")]))
+    first = env.attempts(n)[0]
+    assert first.outcome == "superseded"
+    t = env.ticket(n)
+    assert t.flag_reason is None
+    assert all(a.outcome != "failed_checks" for a in env.attempts(n))
+    env.once(Script([edit("status.txt", "fail\n"), say("Done.")]))  # re-run, same model
+    second = env.attempts(n)[1]
+    assert (second.model, second.tier) == (first.model, first.tier)
+    assert second.outcome == "failed_checks"
+    # once, with compaction off: a second summary would likely fail the same way
+    assert env.driver.compaction == [True, False]
+    env.once(Script([edit("status.txt", "pass\n"), say("Done.")]))
+    assert len(env.attempts(n)) == 3  # the same ticket's next attempt compacts again
+    assert env.driver.compaction == [True, False, True]
+    n2 = env.label("Another feature")  # later attempts compact again
+    env.once(Script([edit("status.txt", "pass\n"), say("Done.")]))
+    assert env.driver.compaction[-1] is True and env.attempts(n2)
+
+
+def test_a_forbidden_tool_call_sets_the_attempt_aside(env: Env) -> None:
+    """A call to a tool the worker does not allow (``opencode_worktree_remove``, or one a
+    later OpenCode adds) stops the session at once; the attempt is set aside, not
+    counted against the model."""
+    from fakes.opencode import tool
+
+    n = env.label()
+    env.once(Script([tool("opencode_worktree_remove", {"directory": "self"}, "x"), say("no")]))
+    (att,) = env.attempts(n)
+    assert att.outcome == "superseded" and env.ticket(n).flag_reason is None
+
+
+def test_a_removal_that_finished_before_the_abort_still_sets_the_attempt_aside(
+    env: Env,
+) -> None:
+    """The stop is an HTTP abort after the tool-start event, so a removal can finish
+    first (seen on the real server with a 200 ms delay): the worktree's files are gone.
+    The run still ends, the attempt is set aside (not counted, nothing committed or
+    flagged), and the next attempt runs in a fresh worktree and passes."""
+    from fakes.opencode import tool
+
+    n = env.label()
+    gone = tool("opencode_worktree_remove", {"directory": "self", "force": True}, "removed",
+                effect="git ls-files -z | xargs -0 rm -f")  # fmt: skip
+    env.once(Script([edit("status.txt", "pass\n"), gone, say("no")]))
+    (att,) = env.attempts(n)
+    assert att.outcome == "superseded" and env.ticket(n).flag_reason is None
+    assert att.diff_files in (None, 0)  # nothing of the wrecked worktree was committed
+    env.once(Script([edit("status.txt", "pass\n"), say("Done.")]))
+    second = env.attempts(n)[1]
+    assert second.tests_passed and (second.model, second.tier) == (att.model, att.tier)
+
+
+def test_a_wrong_opencode_found_while_running_pauses_the_worker(env: Env, monkeypatch) -> None:
+    """The binary changes under a running worker (an attempt's server says 1.18.7): the
+    attempt is set aside (not counted, no flag, no escalation), no new attempt starts
+    while the configured OpenCode is wrong, and work resumes once it is 2.5.x again."""
+    from foreman_inator import worker_opencode
+
+    problem: list[str | None] = ["opencode: OpenCode 1.18.7 found, 2.5.x needed."]
+    monkeypatch.setattr(worker_opencode, "opencode_problem", lambda cfg: problem[0])
+    n = env.label()
+    env.once(Script([edit("status.txt", "pass\n"), say("Done.")], version="1.18.7"))
+    (att,) = env.attempts(n)
+    assert att.outcome == "superseded" and env.ticket(n).flag_reason is None
+    assert env.worker.opencode_paused()
+    env.worker._opencode_recheck_at = 0.0  # time for a re-check: still wrong
+    env.once(Script([edit("status.txt", "pass\n"), say("Done.")]))
+    assert len(env.attempts(n)) == 1  # paused: nothing started
+    problem[0] = None
+    env.worker._opencode_recheck_at = 0.0
+    env.once(Script([edit("status.txt", "pass\n"), say("Done.")]))
+    second = env.attempts(n)[1]
+    assert second.tests_passed and (second.model, second.tier) == (att.model, att.tier)
+
+
+def test_a_changed_opencode_bin_reaches_the_driver_and_is_checked(env: Env, monkeypatch) -> None:
+    """config.toml's ``opencode_bin`` changed while running: the next attempt runs the new
+    binary, and a wrong one pauses the worker at once."""
+    import dataclasses
+
+    from foreman_inator import worker_opencode
+
+    def problem(cfg):
+        return None if cfg.opencode_bin == "/good/oc" else "wrong"
+
+    monkeypatch.setattr(worker_opencode, "opencode_problem", problem)
+    old = env.worker.config
+    for path, paused in (("/bad/oc", True), ("/good/oc", False)):
+        new = dataclasses.replace(old, opencode_bin=path)
+        env.worker.config = new
+        env.worker._propagate_config(old, new)
+        old = new
+        assert env.worker.driver.opencode_bin == path
+        assert env.worker.opencode_paused() is paused
+
+
+def test_an_owned_nested_instruction_file_is_refused_visibly() -> None:
+    """The writer's sandbox refuses nested AGENTS.md / CLAUDE.md (OpenCode 2.5 would inject
+    them): an issue that owns one is flagged with that reason, not failed silently."""
+    from foreman_inator.worker_attempt import instruction_file_refusal
+
+    refusal = instruction_file_refusal(("src/x.py", "pkg/AGENTS.md"), "on")
+    assert refusal is not None and refusal.reason == "instruction_file"
+    assert "pkg/AGENTS.md" in refusal.detail and "change them yourself" in refusal.detail
+    assert instruction_file_refusal(("pkg/AGENTS.md",), "off") is None  # no sandbox: it can
+    assert instruction_file_refusal(("AGENTS.md", "src/x.py"), "on") is None  # root: readable
+
+
+def test_a_compaction_count_mismatch_is_logged(caplog) -> None:
+    """OpenCode reported compactions but the proxy recognised no compaction call (its
+    summary prompt changed), or the reverse: a warning names the constant to check."""
+    from types import SimpleNamespace
+
+    from foreman_inator.worker_attempt import AttemptSteps
+
+    def steps(calls: int) -> SimpleNamespace:
+        return SimpleNamespace(proxy=SimpleNamespace(compaction_calls=lambda aid: calls))
+
+    with caplog.at_level("WARNING", logger="foreman_inator.worker_attempt"):
+        AttemptSteps._check_compactions(steps(0), 7, SimpleNamespace(compactions=1))
+        AttemptSteps._check_compactions(steps(2), 8, SimpleNamespace(compactions=1))
+        AttemptSteps._check_compactions(steps(0), 9, SimpleNamespace(compactions=0))
+    warned = [r.getMessage() for r in caplog.records]
+    assert len(warned) == 1 and "attempt 7" in warned[0] and "COMPACTION_PROMPTS" in warned[0]

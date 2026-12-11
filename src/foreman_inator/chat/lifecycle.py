@@ -115,6 +115,9 @@ class _LifecycleMixin:
         why = self._sandbox_ready()
         if why:
             raise ChatError(f"sandbox unavailable, so no chat can start (7g): {why}")
+        why = self._opencode_ready()
+        if why:
+            raise ChatError(f"no chat can start: {why}")
         row = self.store.create_chat_session(
             repo, base_branch=base, tier=rung.tier, model=rung.endpoint.name
         )
@@ -160,6 +163,9 @@ class _LifecycleMixin:
             why = self._sandbox_ready()
             if why:
                 raise ChatError(f"sandbox unavailable, so the chat cannot resume (7g): {why}")
+            why = self._opencode_ready()
+            if why:
+                raise ChatError(f"the chat cannot resume: {why}")
             try:
                 wt = self._mirror(row.repo).open_chat(session_id)
             except WorktreeError as exc:
@@ -248,7 +254,15 @@ class _LifecycleMixin:
             with self._lock:
                 self._live[sid] = live
             self.store.set_chat_state(sid, "idle")
-            self._emit(sid, "status", {"state": "idle", "resumed": bool(resume)})
+            resumed = bool(resume) and bool(getattr(server, "resumed", True))
+            if resume and not resumed:
+                # OpenCode 2.5 keeps its own sessions (``runner.opencode.STATE_DIR``): a chat
+                # from before the switch, or one whose session is gone, cannot be resumed.
+                self._emit(sid, "error", {"message": (
+                    "The earlier conversation could not be reopened (it was made by an older "
+                    "OpenCode, or its session is gone); a new session was started. The "
+                    "chat's branch and its changes are kept.")})  # fmt: skip
+            self._emit(sid, "status", {"state": "idle", "resumed": resumed})
             self._emit_tier(live)
             self._start_reaper()
         except BaseException:

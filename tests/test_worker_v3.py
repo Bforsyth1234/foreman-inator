@@ -788,6 +788,9 @@ def run_all_never_promotes(e: Env, run: wx.RunEnv) -> bool:
 
 def test_experiment_run_cli_lock_and_signals(tmp_path: Path, monkeypatch) -> None:
     from foreman_inator import paths
+
+    # the installed OpenCode's version is not this test's subject (and differs by machine)
+    monkeypatch.setattr("foreman_inator.worker_experiments._require_opencode", lambda cfg: None)
     from foreman_inator.cli import app
 
     Store(paths.db_path()).close()

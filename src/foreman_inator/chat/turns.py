@@ -116,6 +116,16 @@ class _TurnsMixin:
             return replace(room, model=rung.endpoint.name)
         return None
 
+    def _snapshot(self, live: _Live) -> None:
+        """The worktree as it is before this turn, kept on
+        ``refs/fman/chat-snapshots/<id>`` in the mirror (``Worktree.snapshot``): if a
+        tool deletes the worktree before the stop rule interrupts it, the user loses at
+        most this turn's edits. A failure only logs: the turn still runs."""
+        try:
+            live.worktree.snapshot(f"refs/fman/chat-snapshots/{live.id}")
+        except Exception as exc:
+            log.warning("chat %s: no snapshot before the turn (%s)", live.id, exc)
+
     def _run_turn(self, live: _Live, turn: _Turn, rung: Rung) -> None:
         result: Any = None
         error: BaseException | None = None
@@ -124,6 +134,7 @@ class _TurnsMixin:
                 otel.chat_span(live.id, trace_id=live.trace_id),
                 otel.chat_turn_span(live.id, turn.seq, tier=turn.tier, model=turn.model) as span,
             ):
+                self._snapshot(live)
                 stream = live.server.send(turn.text, rung.endpoint.model)
                 for ev in stream:
                     self._on_event(live, turn, ev)

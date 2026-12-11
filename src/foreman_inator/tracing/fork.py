@@ -26,7 +26,8 @@ So the fallback, SPEC's "tools re-run in a fresh worktree at that point":
 
 1. ``plan_fork``: the attempt's latest kickback with a ``failure_step_index`` (or an
    explicit ``step``), its recording, and the recorded file edits before that step:
-   successful ``write`` / ``edit`` / ``multiedit`` tool calls (OpenCode's tool inputs:
+   successful ``write`` / ``edit`` / ``multiedit`` tool calls (OpenCode 1.18's tool inputs;
+   2.5's take a worktree-relative ``path`` instead of ``filePath``, read the same way:
    ``write {filePath, content}``, ``edit {filePath, oldString, newString, replaceAll}``,
    where an empty ``oldString`` writes the whole file, ``multiedit {filePath, edits}``;
    https://opencode.ai/docs/tools/, read 2026-11-25). ``patch`` / ``apply_patch`` and shell
@@ -395,17 +396,27 @@ def _tool_target(row: dict[str, Any], old_root: Path | None) -> str:
     return ""
 
 
+#: OpenCode 1.18 tool names in older recordings -> the 2.5 names the forked writer has
+#: (2.5.0's tool list, 2026-12-10). Edits replay the same either way: ``apply_edit`` takes
+#: 1.18's absolute ``filePath`` and 2.5's worktree-relative ``path``.
+TOOL_RENAMES = {"bash": "shell", "task": "subagent"}
+
+
+def _tool_name(name: Any) -> str:
+    return TOOL_RENAMES.get(str(name), str(name))
+
+
 def step_line(i: int, row: dict[str, Any], old_root: Path | None = None) -> str | None:
     kind = row.get("kind")
     if kind == "llm":
-        calls = ", ".join(str(c.get("name")) for c in row.get("tool_calls") or [])
+        calls = ", ".join(_tool_name(c.get("name")) for c in row.get("tool_calls") or [])
         text = _one_line(row.get("text") or "")
         return f"step {i}: model: {text or '(no text)'}" + (f" [calls {calls}]" if calls else "")
     if kind == "tool":
         target = _tool_target(row, old_root)
         err = "FAILED: " if row.get("is_error") else ""
         out = _one_line(row.get("content") or "", 160)
-        return f"step {i}: {row.get('name')} {target}: {err}{out}".rstrip()
+        return f"step {i}: {_tool_name(row.get('name'))} {target}: {err}{out}".rstrip()
     return None
 
 

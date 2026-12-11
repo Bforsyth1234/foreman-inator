@@ -99,7 +99,7 @@ event pump, permission/question rejection and tool recording are the driver's
   manager marks any `idle`/`busy` row with no live server as `ended` (`end_reason =
   'host_restart'`).
 * **Resume** of an `ended` session: start a new server in the kept worktree, on the kept
-  state dir (`<home>/opencode/chats/<id>/`). Checked against OpenCode 1.18.7 (wave C1c,
+  state dir (`<home>/opencode/chats/<id>/`). Checked against OpenCode 1.18.7, and again on 2.5.0 (2026-12-10) (wave C1c,
   `ChatServer` docstring): sessions persist in `XDG_DATA_HOME/opencode/opencode.db`, and a
   server reopened on the same data dir resumes the old session id with its full message
   list (`ChatServer.start(resume=<id>)`); no summary prompt is needed. The chat config

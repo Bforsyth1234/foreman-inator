@@ -772,8 +772,8 @@ def test_opencode_warm_up_starts_and_stops_one_server(env: Env) -> None:
     (launch,) = env.oc.launches()
     # It opens a session: that is what makes OpenCode write its shared config dir, which
     # a sandboxed attempt can only read.
-    created = [c for c in env.oc.calls() if (c["method"], c["path"]) == ("POST", "/session")]
-    assert [c["body"]["title"] for c in created] == ["foreman-inator warm-up"]
+    created = [c for c in env.oc.calls() if (c["method"], c["path"]) == ("POST", "/api/session")]
+    assert len(created) == 1 and "location" in created[0]["body"]
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline:
         try:
@@ -786,3 +786,8 @@ def test_opencode_warm_up_starts_and_stops_one_server(env: Env) -> None:
     assert not list((driver.state_root / "attempts").glob("warm-up-*"))
     broken = OpenCodeDriver(opencode_bin=str(env.tmp / "no-such-opencode"), state_root=env.tmp)
     assert warm_up_opencode(broken, env.config, env.proxy) is False  # logged, never raised
+    # a server that is not 2.5.x: reported, so the worker pauses (``worker_opencode``)
+    wrong: list[str] = []
+    env.oc.set_script(Script([], version="1.18.7"))
+    assert warm_up_opencode(driver, env.config, env.proxy, wrong_version=wrong.append) is False
+    assert len(wrong) == 1 and "1.18.7 found, 2.5.x needed" in wrong[0]

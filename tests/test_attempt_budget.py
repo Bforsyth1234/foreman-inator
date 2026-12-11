@@ -222,9 +222,9 @@ def big_call() -> dict:
     proxy URL (300,000 prompt chars; ``max_tokens`` 37 keeps the estimate near actual)."""
     code = (
         "import json,os,urllib.request as u;"
-        "c=json.load(open(os.environ['OPENCODE_CONFIG']))['provider']['fman'];"
+        "c=json.load(open(os.environ['OPENCODE_CONFIG']))['providers']['fman'];"
         "m=list(c['models'])[0];"
-        "r=u.Request(c['options']['baseURL']+'/chat/completions',"
+        "r=u.Request(c['settings']['baseURL']+'/chat/completions',"
         "data=json.dumps({'model':m,'max_tokens':37,"
         "'messages':[{'role':'user','content':'x'*300000}]}).encode(),"
         "headers={'Content-Type':'application/json'});"
@@ -402,7 +402,7 @@ def test_a_model_error_with_an_earlier_attempts_change_fails_as_before(tmp_path:
             assert (a.outcome, a.tests_passed) == ("failed_checks", False)
             assert (
                 verify_log(e, a)
-                == "The coding agent did not finish: UnknownError: upstream model error\n"
+                == "The coding agent did not finish: provider.error: upstream model error\n"
             )
         assert e.ticket(n).pr_number is None and e.review_calls == 0
     finally:
@@ -456,7 +456,7 @@ def stopped_reason(e: Env, n: int, a) -> str:
 
 
 def aborts(e: Env) -> list[str]:
-    return [c["path"] for c in e.oc.calls() if c["path"].endswith("/abort")]
+    return [c["path"] for c in e.oc.calls() if c["path"].endswith("/interrupt")]
 
 
 DETAIL = "sent 300,000 uncached input tokens of 250,000"
@@ -579,7 +579,7 @@ def test_ending_one_attempt_at_its_budget_leaves_a_concurrent_one_alone(tmp_path
         assert ra.status == "budget_stopped" and aa.end_reason == "budget"
         assert rb.status == "finished" and ab.end_reason is None and ab.tests_passed
         assert rb.seconds > ra.seconds and rb.seconds >= 6.0
-        assert aborts(e) == [f"/session/{ra.session_id}/abort"]
+        assert aborts(e) == [f"/api/session/{ra.session_id}/interrupt"]
     finally:
         e.close()
 

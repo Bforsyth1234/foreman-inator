@@ -99,12 +99,58 @@ Step by step:
    a read-only file the writer's sandbox cannot change), so they stay word for
    word after a summary. An attempt whose rules cannot be kept that way runs
    without compaction, and so does every attempt in a repo with the sandbox
-   off, where the writer could change that file. For a runaway attempt this halves
-   the cost; a writer that stays under 80K, as most clean tickets do, is
-   unchanged (across 78 recorded GLM attempts, 84 to 92% of the cost before).
-   If the writer's final answer is what crosses 80K, the worker ends the run
-   there rather than let OpenCode summarise and ask for another turn. The
-   worker commits what it wrote.
+   off, where the writer could change that file, and every attempt on a local
+   model (a summary that misses OpenCode's template ends the session, and small
+   models miss it most). OpenCode 2.5's summary call reads the provider's prompt
+   cache like any other call. For a runaway attempt this halves the cost; a
+   writer that stays under 80K, as most clean tickets do, is unchanged (across
+   78 recorded GLM attempts, 84 to 92% of the cost before). A failed summary is
+   not the model failing the task: the attempt is set aside and re-run, as a
+   stalled reply is.
+   The writer gets only OpenCode's read, edit, write, glob, grep, shell and
+   subagent tools; code mode, skills, automations and OpenCode's own session and
+   worktree tools are denied, and a run whose OpenCode offers any other tool is
+   stopped. One tool cannot be hidden: `opencode_worktree_remove` stays in the
+   list (OpenCode shows it unless editing itself is denied). The worker's
+   permission rules refuse it for paths as written, but OpenCode's own check
+   does not stop a removal through a symlink inside the worktree. So any call
+   to it (or to any tool outside the list) ends the attempt at once; the
+   attempt is set aside, not counted against the model. The stop is a request
+   sent once the call has started, so it races the tool and can lose: on the
+   real OpenCode it won with no delay and lost when the request was 200 ms
+   late, and a removal that already ran cannot be undone. With the sandbox on,
+   the call can delete only what the sandbox lets it write, the attempt's own
+   worktree files (git could not update the shared mirror, so other attempts
+   and the mirror were untouched). For an attempt that is its own work, which
+   the next attempt redoes. For a chat it is the user's work, so the worker
+   records the chat's worktree (new and uncommitted files too) on
+   `refs/fman/chat-snapshots/<id>` in the repository's mirror before every
+   turn: a lost race costs at most that turn's edits. With the sandbox off,
+   the tool can remove the attempt's own worktree, which the writer's shell
+   could already delete.
+   Under the sandbox the writer cannot read or edit `AGENTS.md` / `CLAUDE.md`
+   files in subfolders: OpenCode 2.5 would otherwise add each one to the
+   conversation as soon as the writer reads a file next to it, and the repo's
+   rules reach the writer once, through our prompt. An issue whose owned files
+   include one is flagged for you instead. No file with those names is
+   readable anywhere but at the repository root and in the writer's own
+   scratch folder (where its tests put their temporary files), and a symlink
+   with one of those names cannot be followed (its target stays readable by
+   its own name),
+   so neither a committed link nor one brought in inside a folder reaches the
+   model; the writer cannot create a new one in the worktree (as a file, a
+   link or by renaming). `git status` and `git diff` still work in the sandbox:
+   the worker brings git's index up to date before the run, leaving no marks,
+   and every commit clears any "assume unchanged" or "skip worktree" bit (the
+   writer's own included) before staging, so no change is left out. Any change
+   the writer makes to those files anyway (writing one blind, deleting one, or
+   bringing one in inside a moved folder) is undone before the commit, and the
+   attempt's output (or, for a chat, the chat and the PR) says so; the rest of
+   the work is kept. `git stash` does not work in the sandbox (it writes the
+   shared mirror's refs).
+   With the sandbox off there is
+   no such protection, and OpenCode's write tool follows a symlink out of the
+   worktree (as OpenCode 1.18's did). The worker commits what it wrote.
 5. **Verify.** The worker runs the repo's check command (detected, or saved
    with `fman repo set-verify`) under the sandbox. A ticket with no command is
    flagged once on the issue. A writer that did not finish fails without it,

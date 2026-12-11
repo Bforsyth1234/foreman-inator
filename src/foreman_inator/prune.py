@@ -282,6 +282,7 @@ def run(
     stale = stale_hours * 3600
     _sweep_scratch(r, home / "sandbox", st, days, stale)
     _sweep_scratch(r, home / "opencode" / "attempts", st, days, stale)
+    _sweep_scratch(r, home / "opencode-v2" / "attempts", st, days, stale)  # OpenCode 2.5
     _sweep_replay_work(r, home / "replays" / "work", st, days)
     _sweep_caches(r, home / "cache", st, repos)
     return report

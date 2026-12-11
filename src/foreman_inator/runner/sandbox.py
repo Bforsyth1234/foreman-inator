@@ -105,6 +105,7 @@ import contextlib
 import contextvars
 import functools
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -304,6 +305,12 @@ class Policy:
     #: #45: a ``runner.install.InstallPlan``: ``verify.run`` installs the worktree's
     #: dependencies under this policy before its first command there (reviewer checks).
     install: Any = None
+    #: OpenCode 2.5 (#64): no reads of instruction files (``AGENTS.md`` / ``CLAUDE.md``,
+    #: any case) in a folder BELOW the worktree root (``_nested_instruction_files``).
+    deny_nested_instructions: bool = False
+    #: Loopback ports nothing in this sandbox may connect to: the OpenCode server's own
+    #: port, so a writer's shell cannot drive the server's API (``_network``).
+    deny_ports: tuple[int, ...] = ()
 
     def __post_init__(self) -> None:
         if self.mode not in MODES:
@@ -787,12 +794,21 @@ def render_profile(policy: Policy) -> str:
         ";; (allow file-read-metadata ...) above (the narrower operation wins; by test).",
         *_rule("deny", "file-read*", _ancestor_dotenvs(policy.worktree)),
         *_rule("deny", "file-read-metadata", _ancestor_dotenvs(policy.worktree)),
+        *(_instruction_rules(policy) if policy.deny_nested_instructions else []),
         ";; writes: the worktree, the scratch dir, this worktree's git paths",
         *_rule("allow", "file-write*", _subpaths(own_writes)),
         *_rule("allow", "file-write*", _literals(policy.git.write_files)),
         "(allow file-write-data file-ioctl " + _literals(_DEVICES) + ' (regex #"^/dev/fd/"))',
         *_atomic_writes(policy),
         *_rule("deny", "file-write*", _literals(policy.git.protected)),
+        # No new nested instruction file, as a file or a link, by create or by rename
+        # (the kernel checks a rename as a create of the new name): OpenCode 2.5 would
+        # inject one the writer made itself (``_nested_instruction_files``).
+        *(
+            _rule("deny", "file-write-create", _nested_instruction_files(policy.worktree))
+            if policy.deny_nested_instructions
+            else []
+        ),
         ";; network",
         *_network(policy),
     ]
@@ -804,6 +820,83 @@ _REGEX_SPECIAL = set(".^$*+?()[]{}|\\")
 
 def _re(path: Path | str) -> str:
     return "".join("\\" + c if c in _REGEX_SPECIAL else c for c in str(path))
+
+
+#: ``AGENTS.md`` / ``CLAUDE.md`` with any letter case (a case-insensitive volume opens
+#: ``agents.MD`` as the same file).
+_INSTRUCTION_NAME = (
+    "("
+    + "|".join(
+        "".join(f"[{c.upper()}{c.lower()}]" if c.isalpha() else re.escape(c) for c in name)
+        for name in ("AGENTS.md", "CLAUDE.md")
+    )
+    + ")"
+)
+
+
+def nested_instruction_files(paths: Iterable[str]) -> list[str]:
+    """The paths in ``paths`` (relative to the worktree) that the writer's sandbox will
+    not let it read or edit: an ``AGENTS.md`` / ``CLAUDE.md`` (any case) below the root."""
+    pattern = re.compile(rf"^(.+/)?[^/]+/{_INSTRUCTION_NAME}$")
+    return [p for p in paths if pattern.match(str(p).lstrip("./"))]
+
+
+def instruction_note(undone: Iterable[str]) -> str | None:
+    """What to tell the user (attempt output, commit message, chat PR) when changes to
+    nested instruction files were undone before a commit; None when there were none."""
+    undone = list(undone)
+    if not undone:
+        return None
+    return (
+        "Changes to nested instruction files were undone before the commit (the writer "
+        f"cannot read them under the sandbox, so it may not change them): {', '.join(undone)}"
+    )
+
+
+def _nested_instruction_files(worktree: Path) -> str:
+    """The filter for instruction files in any folder under ``worktree`` (not the root's
+    own ``AGENTS.md`` / ``CLAUDE.md``): the writer may not create one (OpenCode would
+    inject a file it made itself)."""
+    return f'(regex #"^{_re(worktree)}/(.+/)?[^/]+/{_INSTRUCTION_NAME}$")'
+
+
+def _instruction_rules(policy: Policy) -> list[str]:
+    """No reads of an ``AGENTS.md`` / ``CLAUDE.md`` (any case) anywhere but the
+    worktree root's own (which OpenCode does not load; the writer may read it) and the
+    writer's own scratch dir. OpenCode 2.5 adds the ``AGENTS.md`` next to any file its
+    read tool opens to the conversation, and no setting turns that off (read in the
+    2.5.0 binary's ``SessionInstructions.discover``, 2026-12-10); a read it cannot open
+    is skipped silently, so this keeps the repo's rules to the one copy in our prompt
+    (#64).
+
+    Matched by name anywhere, not only under the worktree: an open is checked on the
+    resolved path, so ``dir -> /elsewhere/d`` (a link the writer may make) would
+    otherwise reach a ``/elsewhere/d/AGENTS.md``. A symlink with such a name is also
+    refused its own lookup (a metadata read of the link's path, which is what a read
+    through it is checked as first): its target, an ordinary file or the root
+    ``AGENTS.md``, stays readable by its own name, and a link moved in inside a
+    directory (which no create rule sees) is covered too. Checked under real
+    sandbox-exec and the real 2.5.0 server (macOS 26, 2026-12-11): ``sub/AGENTS.md ->
+    ../AGENTS.md`` is not injected and the root file stays readable.
+
+    Allowed again, last: the root's own files, links included (``CLAUDE.md ->
+    AGENTS.md``; the metadata allow is its own rule, as the narrower operation wins),
+    and the scratch dir (``TMPDIR``): what is there the writer's own commands made
+    (pytest's tmp dirs, test fixtures, unpacked packages), and refusing it failed this
+    repo's own tests in a writer session. OpenCode never injects one from there (real
+    2.5.0 server: the model read a file next to a scratch ``AGENTS.md``, directly and
+    through a link from the worktree, 2026-12-11)."""
+    anywhere = f'(regex #"/{_INSTRUCTION_NAME}$")'
+    root = f'(regex #"^{_re(policy.worktree)}/{_INSTRUCTION_NAME}$")'
+    scratch = f"(require-all (subpath {_q(policy.scratch)}) {anywhere})"
+    return [
+        *_rule("deny", "file-read*", anywhere),
+        f"(deny file-read-metadata (require-all {anywhere} (vnode-type SYMLINK)))",
+        *_rule("allow", "file-read*", root),
+        *_rule("allow", "file-read-metadata", root),
+        *_rule("allow", "file-read*", scratch),
+        *_rule("allow", "file-read-metadata", scratch),
+    ]
 
 
 def _ancestor_dotenvs(worktree: Path) -> str:
@@ -835,8 +928,16 @@ _DNS_SOCKET = "/private/var/run/mDNSResponder"
 
 
 def _network(policy: Policy) -> list[str]:
+    # The denied ports go after every allow: among matching filtered rules the last wins.
+    denies = [
+        f'(deny network-outbound (remote ip "localhost:{int(p)}"))' for p in policy.deny_ports
+    ]
     if policy.network == "allow":
-        return ["(allow network*)", *_rule("allow", "mach-lookup", _globals(NETWORK_MACH_SERVICES))]
+        return [
+            "(allow network*)",
+            *_rule("allow", "mach-lookup", _globals(NETWORK_MACH_SERVICES)),
+            *denies,
+        ]
     out: list[str] = []
     if policy.outbound_ports:
         # #45, the install step: any host, these ports only (the profile language cannot
@@ -853,7 +954,7 @@ def _network(policy: Policy) -> list[str]:
             '(allow network-bind (local ip "localhost:*"))',
             '(allow network-inbound (local ip "localhost:*"))',
         ]
-    return out
+    return out + denies
 
 
 # --------------------------------------------------------------------------- backends

@@ -413,19 +413,20 @@ async def test_a_refused_parameter_resend_keeps_the_notice(store, spans):
 
 # --------------------------------------------------------------------------- compaction
 
-#: OpenCode 1.18.7's compaction call, as a real ``opencode serve`` sent it (2026-12-09):
-#: the history, then this user text, and no tools.
-SUMMARY_ASK = COMPACTION_PROMPTS[0] + "\n\nOutput exactly the Markdown structure ..."
+#: OpenCode 2.5.0's compaction call, as a real ``opencode serve`` sent it (2026-12-10): the
+#: system prompt, the tools and the history as before, then this user text.
+SUMMARY_ASK = COMPACTION_PROMPTS[0] + " that will be given to another agent to resume the work."
+TOOLS = [{"type": "function", "function": {"name": "read"}}]
 
 
 async def test_opencodes_compaction_call_never_gets_the_notice_and_is_marked(store, spans):
     """The summary the writer goes on from must not be told to stop exploring and be
-    short. Detected by its own prompt and no tools, on both wires; any other call past
-    70% (a title call has no tools either) still gets the notice."""
+    short. Detected by its own prompt (2.5's keeps its tools), on both wires; any other
+    call past 70% (a title call, a normal turn) still gets the notice."""
     models, anth = FakeModels(), FakeAnthropic()
     proxy = proxy_for(store, models.transport, **TOKENS)
     aid = attempt(store, "claude", tokens_in=1_800_000)
-    summary = openai_body({"role": "user", "content": SUMMARY_ASK})
+    summary = openai_body({"role": "user", "content": SUMMARY_ASK}, tools=TOOLS)
     models.queue_reply("## Objective", tokens=(50, 5))
     assert (await post_openai(proxy, aid, summary)).status_code == 200
     assert models.requests[-1].json["messages"] == summary["messages"]
@@ -433,9 +434,9 @@ async def test_opencodes_compaction_call_never_gets_the_notice_and_is_marked(sto
     models.queue_reply("A title", tokens=(50, 5))
     assert (await post_openai(proxy, aid, title)).status_code == 200
     assert MARK in models.requests[-1].json["messages"][-1]["content"]
-    with_tools = {**summary, "tools": [{"type": "function", "function": {"name": "read"}}]}
+    turn = openai_body(OPENAI_LAST["user text"], tools=TOOLS)
     models.queue_reply("ok", tokens=(50, 5))
-    assert (await post_openai(proxy, aid, with_tools)).status_code == 200
+    assert (await post_openai(proxy, aid, turn)).status_code == 200
     assert MARK in models.requests[-1].json["messages"][-1]["content"]
 
     aproxy = proxy_for(store, anth.transport, **TOKENS)
@@ -455,7 +456,7 @@ def test_is_compaction_request_shapes():
     assert is_compaction_request(
         {"messages": [{"role": "user", "content": " " + COMPACTION_PROMPTS[1] + " <prev>"}]}
     )
-    assert not is_compaction_request({"messages": [ask], "tools": [{"name": "read"}]})
+    assert is_compaction_request({"messages": [ask], "tools": [{"name": "read"}]})  # 2.5 keeps them
     assert not is_compaction_request({"messages": [{"role": "assistant", "content": SUMMARY_ASK}]})
     assert not is_compaction_request(
         {"messages": [{"role": "user", "content": "x " + SUMMARY_ASK}]}
@@ -475,3 +476,16 @@ def test_is_compaction_request_shapes():
     assert not is_compaction_request({"messages": [first_only]})
     assert not is_compaction_request({"messages": []})
     assert not is_compaction_request({})
+
+
+def test_the_literal_2_5_summary_prompts_are_detected():
+    """The words a real 2.5.0 server sent (2026-12-10), not the constant itself."""
+    first = (
+        "You MUST summarize the conversation above into a structured summary that will be "
+        "given to another agent to resume the work.\n\nSummarize only what the user and ..."
+    )
+    retry = (
+        "The previous response did not fill in the required summary template. Do not call tools."
+    )
+    for text in (first, retry):
+        assert is_compaction_request({"messages": [{"role": "user", "content": text}]}), text

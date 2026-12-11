@@ -14,39 +14,24 @@ One attempt = one OpenCode server process, cwd = the worktree, driven over HTTP:
 (#9, `http://127.0.0.1:<port>/a/<attempt_id>/v1`), which traces every model call. The
 driver does not compute the diff either; the worker reads it from the worktree.
 
-OpenCode API this relies on (OpenCode 1.18.7, read 2026-11-23 from the server's own OpenAPI
-document at `GET /doc`, plus https://opencode.ai/docs/server/, /docs/permissions/,
-/docs/providers/). These are the classic (SDK) routes; the server also exposes a newer
-`/api/...` (v2) set that the docs now lead with. Only `OpenCodeSession` and
-`build_config` need to change if we move.
-
-    GET  /global/health                          {"healthy": true, "version": "1.18.7"}
-    POST /session?directory=                     body {title, permission: [rule]} -> Session
-    POST /session/{id}/prompt_async?directory=   body {parts:[{type:"text",text}], model:
-                                                 {providerID, modelID}, agent} -> 204
-    GET  /event?directory=                       SSE, `data: {"id","type","properties"}`
-    POST /session/{id}/abort?directory=          -> true
-    POST /permission/{requestID}/reply           body {reply: once|always|reject, message}
-    POST /question/{requestID}/reject
-    GET  /session/{id}/message?directory=        [{info: Message, parts: [Part]}]
-
-Event types used: `session.status` ({type: busy|idle|retry}), `session.idle`,
-`session.error` (error.name, e.g. MessageAbortedError), `message.updated` (info.role,
-tokens, cost), `message.part.updated` (part.type "text" | "tool"; a tool part carries
-callID, tool, state{status pending|running|completed|error, input, output|error,
-time{start,end} in epoch ms}), `permission.asked`, `question.asked`.
+OpenCode API this relies on: OpenCode 2.5.x only (``OPENCODE_LINE``; ``require_version``
+refuses any other at start). The routes, the v2 event stream and the stored-message shape
+are listed where they are used: "OpenCode 2.5 HTTP API" (``OpenCodeSession``) and "OpenCode
+2.5 events" (``EventParser``), both read from the 2.5.0 server's ``GET /openapi.json`` and
+checked against a real 2.5.0 server with a fake model (2026-12-10).
 
 Headless setup. The per-attempt config (`opencode.json`, outside the worktree, passed by
-`OPENCODE_CONFIG`) defines one provider `fman` (`@ai-sdk/openai-compatible`, baseURL = the
-proxy's per-attempt URL, a dummy apiKey: the proxy holds real keys) and its one model,
-`enabled_providers: ["fman"]`, sharing/autoupdate/LSP/formatters off. `XDG_CONFIG_HOME`,
+`OPENCODE_CONFIG`) is OpenCode 2.5's native shape (``build_config``): one provider `fman`
+(an ``aisdk:`` package, baseURL = the proxy's per-attempt URL, a dummy apiKey: the proxy
+holds real keys), a ``provider.use`` policy allowing only it, updates/sharing/snapshots/
+LSP/formatters/web search/cache warming/automations off. `XDG_CONFIG_HOME`,
 `XDG_DATA_HOME`, `XDG_STATE_HOME` point at foreman-inator's own dirs, so the user's global
-OpenCode config, auth.json and sessions are never read or written. Permissions never ask:
-read/edit/glob/grep/list/bash/task/todowrite/skill/lsp allow; `.env` reads, webfetch,
-websearch, question, doom_loop and external_directory deny. Anything that still asks is
-rejected by the driver (counted in `permission_rejections`).
+OpenCode config, credentials and sessions are never read or written. Permissions never
+ask and allow only the tools in ``OFFERED_TOOLS``; everything else, including any tool a
+later OpenCode adds, is denied, and ``check_tools`` stops a run whose OpenCode offers more.
+Anything that still asks is rejected by the driver (counted in `permission_rejections`).
 
-Residual risk without a sandbox: OpenCode's `bash` tool runs with the user's own authority.
+Residual risk without a sandbox: OpenCode's `shell` tool runs with the user's own authority.
 external_directory is a best-effort check on paths it can see in the command; a shell
 command can still read or write outside the worktree and reach the network. The driver
 strips API keys, tokens, `SSH_AUTH_SOCK` and git askpass helpers from the server's
@@ -132,6 +117,15 @@ class AttemptResult:
     seconds: float = 0.0
     files_edited: tuple[str, ...] = ()
     cancelled: bool = False  # the caller's `cancel` event stopped the run (#14)
+    #: OpenCode's compaction failed (its summary missed the template twice), which fails
+    #: the whole session in 2.5: not the model failing the task (``worker_attempt``).
+    compaction_failed: bool = False
+    #: The model called a tool outside ``CALLABLE_TOOLS`` and the run was stopped there.
+    forbidden_tool: str | None = None
+    #: OpenCode compactions seen in the run (``session.compaction.started``).
+    compactions: int = 0
+    #: The server that started is not OpenCode 2.5.x (``WrongVersion``): nothing ran.
+    wrong_version: bool = False
 
     @property
     def finished(self) -> bool:
@@ -153,6 +147,7 @@ class Driver(Protocol):
         cancel: threading.Event | None = None,
         budget_stop: Callable[[], str | None] | None = None,
         writer_rules: str | None = None,
+        compaction: bool = True,
     ) -> AttemptResult: ...
 
 
@@ -160,170 +155,329 @@ class OpenCodeError(RuntimeError):
     pass
 
 
-# --------------------------------------------------------------------------- config + env
+class WrongVersion(OpenCodeError):
+    """The OpenCode that ran is not 2.5.x (``require_version``): the worker pauses rather
+    than counting the attempt or flagging the ticket."""
 
-PERMISSIONS: dict[str, Any] = {
-    "read": {"*": "allow", "*.env": "deny", "*.env.*": "deny", "*.env.example": "allow"},
-    "edit": "allow",
-    "glob": "allow",
-    "grep": "allow",
-    "list": "allow",
-    "bash": "allow",
-    "task": "allow",
-    "todowrite": "allow",
-    "skill": "allow",
-    "lsp": "allow",
-    "external_directory": "deny",
-    "question": "deny",
-    "webfetch": "deny",
-    "websearch": "deny",
-    "doom_loop": "deny",
+
+# --------------------------------------------------------------------------- config + env
+#
+# OpenCode 2.5.x, native config shape (``Config.InfoEncoded`` in the server's own OpenAPI
+# document, ``GET /openapi.json`` of the 2.5.0 binary, read 2026-12-10; also
+# https://opencode.ai/docs/config, read 2026-12-10). Every key below was checked against a
+# real 2.5.0 ``opencode serve`` with a fake model (``GET /api/config`` shows the loaded file).
+
+#: The OpenCode line this driver speaks: the ``/api`` HTTP API, the v2 event stream, the
+#: native config and its compaction are 2.5 behaviour. ``require_version`` refuses any other
+#: line at start, and ``fman setup``'s dependency check says the same (``setup.deps``).
+OPENCODE_VERSION = "2.5.0"
+OPENCODE_LINE = "2.5"
+#: How to install it (the dependency check's hint and the driver's refusal say this).
+OPENCODE_INSTALL = (
+    "brew install anomalyco/tap/opencode-v2, or set opencode_bin in config.toml to an "
+    "OpenCode 2.5.x binary"
+)
+
+
+#: OpenCode 2.5's own state root (``<home>/opencode-v2``): its database, shared config and
+#: cache are not the ones OpenCode 1.18 wrote under ``<home>/opencode``, so going back to
+#: 1.18 finds its own state untouched.
+STATE_DIR = "opencode-v2"
+
+
+def default_opencode_bin(cfg: Any = None) -> str:
+    """The OpenCode binary to run: ``cfg.opencode_bin`` (config.toml), else ``opencode``
+    on PATH."""
+    return getattr(cfg, "opencode_bin", None) or "opencode"
+
+
+def opencode_version(binary: str, timeout: float = 30.0) -> str | None:
+    """``<binary> --version``'s version number (``2.5.0``), or None when it does not run."""
+    try:
+        out = subprocess.run(
+            [binary, "--version"], capture_output=True, text=True, timeout=timeout
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    m = re.search(r"(\d+\.\d+\.\d+)", out)
+    return m.group(1) if m else None
+
+
+def version_problem(binary: str) -> str | None:
+    """Why ``binary`` cannot run attempts (not an executable file, missing, or not 2.5.x),
+    or None. A path (``opencode_bin``) must be absolute, a regular file and executable;
+    a bare name is looked up on PATH. Spaces in a path are fine (no shell is used)."""
+    if os.sep in binary:
+        p = Path(binary)
+        if not p.is_absolute():
+            return f"opencode_bin must be an absolute path, not {binary!r}"
+        if not p.is_file():
+            return f"opencode_bin {binary!r} is not an existing file"
+        if not os.access(p, os.X_OK):
+            return f"opencode_bin {binary!r} is not executable"
+    elif shutil.which(binary) is None:
+        return f"{binary} not found on PATH. Install it with: {OPENCODE_INSTALL}"
+    version = opencode_version(binary)
+    try:
+        require_version(version)
+    except OpenCodeError as exc:
+        return f"{binary}: {exc}" if version else f"{binary} does not run. {exc}"
+    return None
+
+
+def require_version(version: str | None) -> None:
+    """Raise ``OpenCodeError`` unless ``version`` (``GET /api/info``) is 2.5.x."""
+    v = (version or "").removeprefix("v")
+    if not (v == OPENCODE_LINE or v.startswith(OPENCODE_LINE + ".")):
+        raise WrongVersion(
+            f"OpenCode {version or '(unknown version)'} found, {OPENCODE_LINE}.x needed. "
+            f"Install it with: {OPENCODE_INSTALL}"
+        )
+
+
+#: The tools an attempt or chat may use (what the model is offered), each by the name
+#: the model sees. ``opencode_worktree_remove`` is offered but every call is refused:
+#: OpenCode 2.5.0 shows a tool unless the permission it names is denied outright, and
+#: this one names ``edit`` (the binary's ``Tool.snapshot``; checked on the real server,
+#: 2026-12-10), which the writer needs. The ``edit`` rules in ``PERMISSIONS`` refuse it
+#: for every directory: its own worktree is the resource ``.``, any other an absolute
+#: path, while a normal edit's resource is the file's path relative to the worktree.
+#: Worst case if that ever changed: the writer removes its own worktree and the attempt
+#: fails. ``check_tools`` holds the server to this set.
+OFFERED_TOOLS = frozenset(
+    {"read", "edit", "write", "glob", "grep", "shell", "subagent", "opencode_worktree_remove"}
+)
+
+
+#: The tools a call may name. ``opencode_worktree_remove`` is offered but never callable:
+#: OpenCode checks its permission on the path as written but removes the resolved one, so
+#: a symlink inside the worktree (``self -> .``) passes the ``edit`` rules (reproduced on
+#: the real 2.5.0 server, 2026-12-10). Any call to it, or to a tool outside this set,
+#: ends the run (``handle_event``); the attempt is set aside, not counted. The stop is an
+#: HTTP abort sent after the tool-start event arrives, so it races the tool: on the real
+#: server it won with no delay but lost with 200 ms (2026-12-11), and nothing can close
+#: that race for a tool already started. With the sandbox on, what a lost race costs is
+#: the attempt's own worktree (its work, redone by the next attempt) or a chat's edits
+#: since its last turn began (each chat turn starts with ``Worktree.snapshot``).
+CALLABLE_TOOLS = OFFERED_TOOLS - {"opencode_worktree_remove"}
+#: Names a model may still use from older OpenCode that 2.5.0 runs as a callable tool
+#: ("tool-repair": ``bash`` runs as ``shell``, seen on the real server).
+TOOL_ALIASES = frozenset({"bash", "task"})
+#: How 2.5.0 answers a call naming a tool it does not offer: nothing runs.
+NOT_A_TOOL = "No tool named"
+
+
+def forbidden_start(name: str) -> bool:
+    """A call that must be stopped the moment it starts: ``opencode_worktree_remove``
+    (its permission check can be passed through a symlink)."""
+    return name == "opencode_worktree_remove"
+
+
+def forbidden_run(ev: ToolEvent) -> bool:
+    """A finished call to a tool outside the intended set that OpenCode actually ran
+    (one a later OpenCode added). A name it refused without running ("No tool named
+    ...", which 2.5.0 answers to ``Read``, ``Bash``, ``todowrite``, ...) is a harmless
+    model mistake: the model sees the refusal and goes on."""
+    if not ev.name or ev.name in CALLABLE_TOOLS | TOOL_ALIASES:
+        return False
+    return not (ev.is_error and NOT_A_TOOL in ev.output)
+
+
+def check_tools(api: Any) -> str | None:
+    """Why the session's offered tools are not exactly ``OFFERED_TOOLS`` (an OpenCode
+    update that adds a tool must not reach the model silently), or None when they are.
+    A server that does not say (no ``tools`` part yet, or the route fails) is let through
+    with a warning: the config denies everything not allowed by name anyway."""
+    try:
+        offered = api.offered_tools()
+    except (httpx.HTTPError, OpenCodeError, ValueError, AttributeError) as exc:
+        log.warning("could not read the tools OpenCode offers: %s", exc)
+        return None
+    if offered is None:
+        log.warning("OpenCode did not list the tools it offers; not checked")
+        return None
+    extra, missing = sorted(offered - OFFERED_TOOLS), sorted(OFFERED_TOOLS - offered)
+    if extra:
+        return f"OpenCode offered tools the worker does not allow: {', '.join(extra)}"
+    if missing:
+        log.warning("OpenCode did not offer: %s", ", ".join(missing))
+    return None
+
+
+def _rule(action: str, resource: str, effect: str) -> dict[str, str]:
+    return {"action": action, "resource": resource, "effect": effect}
+
+
+#: Native permission rules (the last matching rule wins). Never "ask": the driver
+#: rejects any ask that still comes (``handle_event``).
+PERMISSIONS: list[dict[str, str]] = [
+    _rule("*", "*", "deny"),  # anything not allowed below (new tools included)
+    _rule("read", "*", "allow"),
+    _rule("read", "*.env", "deny"),
+    _rule("read", "*.env.*", "deny"),
+    _rule("read", "*.env.example", "allow"),
+    _rule("edit", "*", "allow"),
+    _rule("edit", "/*", "deny"),  # an absolute path: outside the worktree
+    _rule("edit", ".", "deny"),  # the worktree itself (opencode_worktree_remove)
+    _rule("glob", "*", "allow"),
+    _rule("grep", "*", "allow"),
+    _rule("list", "*", "allow"),
+    _rule("shell", "*", "allow"),
+    _rule("subagent", "*", "allow"),
+    # Denied by name, as well as by the first rule, so an OpenCode that changes how the
+    # catch-all applies still hides them: Code Mode, skills (the built-in "report" skill
+    # files GitHub issues), automations (they can outlive an attempt), OpenCode's own
+    # session/worktree/model/MCP tools, and the network.
+    *(_rule(a, "*", "deny") for a in ("execute", "skill", "automation_*", "opencode_*")),
+    *(_rule(a, "*", "deny") for a in ("webfetch", "websearch", "question")),
+    _rule("external_directory", "*", "deny"),
+    _rule("doom_loop", "*", "deny"),
+]
+
+#: Package of each wire (``ModelEndpoint.wire``), in 2.5's ``aisdk:`` form (what the 2.5.0
+#: server itself writes for the classic ``npm`` names; both wires checked on the real
+#: server: the Anthropic one posts to ``{baseURL}/messages`` with ``x-api-key``,
+#: ``anthropic-version`` and its own ``cache_control`` markers).
+PROVIDER_PACKAGES = {
+    "openai": "aisdk:@ai-sdk/openai-compatible",
+    "anthropic": "aisdk:@ai-sdk/anthropic",
 }
 
 
-#: The OpenCode version this driver was written and verified against: its config schema,
-#: HTTP API and compaction (``COMPACT_AT_TOKENS``) are 1.18.x internals. ``fman setup``'s
-#: dependency check (``setup.deps.check_opencode``) warns on any other line.
-OPENCODE_VERSION = "1.18.7"
-
-
-#: #52: the AI SDK provider package OpenCode loads for each ``ModelEndpoint.wire``.
-#: OpenCode 1.18.7 (the installed binary, inspected 2026-11-25) builds an
-#: ``@ai-sdk/anthropic`` model from ``options.baseURL`` and posts to
-#: ``{baseURL}/messages`` (its ``buildRequestUrl`` default) with ``x-api-key`` and
-#: ``anthropic-version: 2023-06-01``; with that package it also places the
-#: ``cacheControl: {type: "ephemeral"}`` markers itself. So ``baseURL`` is the proxy's
-#: ``.../v1`` and the request lands on the proxy's Messages route. 1.18.7 still reads the
-#: ``provider`` / ``npm`` / ``options`` schema written here; https://opencode.ai/docs/providers
-#: (read 2026-11-25) documents only the newer ``providers`` / ``package`` / ``settings``
-#: schema (``@opencode/ai/providers/anthropic-compatible``), so re-check on an upgrade.
-PROVIDER_PACKAGES = {"openai": "@ai-sdk/openai-compatible", "anthropic": "@ai-sdk/anthropic"}
+def _headless(model_ref: dict[str, str], providers: Iterable[str]) -> dict[str, Any]:
+    """The keys every attempt and chat config shares: no update, sharing, snapshots, LSP,
+    formatters, web search, cache-warming pings or automations; only our providers."""
+    return {
+        "$schema": "https://opencode.ai/config.json",
+        "model": model_ref,
+        "update": "disable",
+        "share": "disabled",
+        "snapshots": False,
+        "lsp": False,
+        "formatter": False,
+        "warming": False,
+        "websearch": False,
+        "automations": False,
+        "permissions": PERMISSIONS,
+        "policies": [
+            _rule("provider.use", "*", "deny"),
+            *(_rule("provider.use", pid, "allow") for pid in providers),
+        ],
+        "agents": {"title": {"model": model_ref}},
+    }
 
 
 #: Context compaction for writer attempts. Measured on ticket 46 attempt 160: the
 #: writer's context reached 100K tokens by its 8th call and 229K by its 47th, every call
 #: re-sent all of it (mostly old ``read`` output), and cached input was 81% of the cost.
 #:
-#: What OpenCode 1.18.7 does (the installed binary's ``SessionCompaction`` and
-#: ``SessionPrompt.loop``, read 2026-12-09; https://opencode.ai/docs/config, read the
-#: same day, documents a newer ``compaction.keep`` / ``buffer`` shape that 1.18.7 only
-#: translates for its V2 config, while the session code reads the keys used here):
+#: What OpenCode 2.5.0 does (the binary's ``SessionCompaction``, its ``compaction``
+#: config, and runs against a real ``opencode serve`` with a fake model, 2026-12-10):
 #:
-#: * After each model call it checks the call's tokens (input + output + cache) against
-#:   the model's usable window: ``limit.context - min(limit.output, 32000)`` (when no
-#:   ``limit.input``). At or over it, and ``compaction.auto`` is not false, it sends one
-#:   summary call (the history with each tool output cut to 2,000 chars, no tools) to the
-#:   same model (the hidden ``compaction`` agent has no model of its own, so not
-#:   ``small_model``), then carries on from that summary, the newest ~8K tokens of the
-#:   turn kept verbatim, and a synthetic "Continue if you have next steps" user message.
-#: * A model without ``limit`` gets ``context: 0`` for a provider OpenCode does not know
-#:   (ours), and ``context == 0`` turns the check off. So before this, nothing was ever
-#:   compacted. The ``limit`` below is therefore not the model's real window but the
-#:   point at which OpenCode should treat the context as full. The cloud windows (GLM,
-#:   Claude: 200K or more) are larger, so the provider never refuses first. A local
-#:   Ollama model's window can be smaller: then Ollama truncates before 80K is ever
-#:   reported and compaction never fires there, which is no worse than before.
-#: * Run against the real 1.18.7 ``opencode serve`` through ``OpenCodeDriver`` with this
-#:   config and a fake local model reporting 30K/60K/90K prompt tokens (2026-12-09): after
-#:   the 90K call it sent the summary call (no tools, the 2,000-char-cut history, then
-#:   "Create a new anchored summary ..."), then went on with only system, "What did we
-#:   do so far?", the summary and "Continue ..." (10K chars instead of 120K), finished
-#:   the task, and stored the summary as an assistant message with ``summary: true``
-#:   and ``mode: "compaction"`` (hence ``final_text`` skipping those). The original user
-#:   prompt is not kept after a compaction: only the summary carries it on, which is
-#:   why the Rules and Steps also go in an instructions file (``write_rules_file``).
-#: * ``compaction.prune`` (blanking old tool outputs in place) only runs when a prompt's
-#:   turn ends and only touches turns older than the newest two user messages. An
-#:   attempt is one user message, so prune never fires there. Not used for chats
-#:   either: blanking old output rewrites the conversation from the first blanked part
-#:   on, so the next call misses the provider's cache for nearly all of it, and the
-#:   saving (at least 20K tokens a call) takes about 10 calls to pay that back on GLM
-#:   and 15 on Claude, more than most chat sessions make afterwards.
-#: * OpenCode also compacts after a call that ends over the limit with the model's final
-#:   answer, then makes it answer once more from the summary; ``handle_event`` ends the
-#:   run at that point instead (``answered_early``).
+#: * A model without a ``limit`` is never compacted (provider unknown to OpenCode: no
+#:   window). With one, a session compacts once a call's context passes
+#:   ``limit.context - max(limit.output, compaction.buffer)``.
+#: * The summary call keeps the system prompt, the tools and the conversation as they
+#:   were and adds one user message ("You MUST summarize the conversation above ..."), so
+#:   it reads the provider's prompt cache like any other call (1.18.7's had no tools and
+#:   no system prompt, so it was all uncached input). The answer must follow OpenCode's
+#:   summary template; one that does not, twice, fails the run (``COMPACTION_FAILED``).
+#: * After it the conversation is the system prompt and one ``<conversation-checkpoint>``
+#:   user message: the summary and the newest steps (``compaction.keep.tokens``). The
+#:   original user prompt is not kept, which is why the Rules and Steps also go in an
+#:   instructions file (``write_rules_file``), part of the system prompt on every call.
+#: * ``compaction.background`` (on by default) writes a summary early, before the limit,
+#:   as an extra call; off here: one summary at the limit, none for an attempt that never
+#:   reaches it, and the summary covers everything up to that point.
+#: * There is no ``prune`` in 2.5. Chats are not compacted (``build_chat_config``).
 #:
-#: 80K, and what it saves: for a runaway attempt like the measured one about half. Its
-#: reading phase alone passed 80K at call 8, so it would have compacted about three
-#: times, and a replay of its token counts gives 1,037 peak-rate plan credits down to
-#: roughly 475-525 (the range covering a model that re-reads ~20K tokens of files after
-#: each summary). Across all 78 recorded GLM attempts (the review's replay, 2026-12-09)
-#: it gives 84 to 92% of today's credits: about half of them compact, and an attempt
-#: that stays under 80K, as a clean ticket does, is unchanged. 80K is also high enough
-#: that two of the 58 KB files that attempt read (about 30K tokens) plus the ~7K-token
-#: system prompt fit after a summary without at once compacting again.
+#: 80K, and what it saves: for a runaway attempt like the measured one about half (its
+#: reading phase alone passed 80K at call 8, so it would compact about three times; a
+#: replay of its token counts gives 1,037 peak-rate plan credits down to roughly
+#: 475-525). Across all 78 recorded GLM attempts (the review's replay, 2026-12-09) it
+#: gives 84 to 92% of today's credits; an attempt that stays under 80K, as a clean ticket
+#: does, is unchanged. 2.5's cache-reading summary call only lowers those numbers.
 COMPACT_AT_TOKENS = 80_000
-#: OpenCode's default cap on a call's output tokens (``ProviderTransform.OUTPUT_TOKEN_MAX``,
-#: raised by ``OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX``: see ``server_env``);
-#: ``min(limit.output, cap) || cap`` is the ``max_tokens`` every call sends, so setting
-#: ``limit.output`` to the cap keeps requests exactly as they were (``max_tokens: 32000``).
+#: The output cap of a call when the model has no ``max_output_tokens`` of its own (what
+#: OpenCode sends when nothing says otherwise: ``max_tokens`` / ``max_completion_tokens``
+#: 32,000, seen on the real 2.5.0 server). ``limit.output`` sets the cap in 2.5.
 OUTPUT_TOKEN_MAX = 32_000
+#: Tokens kept verbatim after a summary, and the margin OpenCode keeps free below the
+#: window (``compaction.keep.tokens`` / ``compaction.buffer``; the binary's defaults).
+COMPACTION_KEEP_TOKENS = 8_000
+COMPACTION_BUFFER = 20_000
 
 
 def attempt_model_limit(max_output_tokens: int | None = None) -> dict[str, int]:
-    """The ``limit`` of an attempt model entry: usable window = context - output.
-
-    ``output`` is the model's own ``max_output_tokens`` when it has one, which the server
-    also gets as its cap (``server_env``): a ``limit.output`` of 32,000 would lower the
-    raised cap back to 32,000, and OpenCode subtracts the same number from the context
-    (``limit.context - min(limit.output, cap)``), so the usable window stays
-    ``COMPACT_AT_TOKENS`` either way."""
+    """The ``limit`` of an attempt model entry. ``output`` is the call's output cap (the
+    model's own ``max_output_tokens``, else ``OUTPUT_TOKEN_MAX``) and ``context`` is set so
+    the compaction point, ``context - max(output, COMPACTION_BUFFER)``, is
+    ``COMPACT_AT_TOKENS``."""
     output = OUTPUT_TOKEN_MAX if max_output_tokens is None else int(max_output_tokens)
-    return {"context": COMPACT_AT_TOKENS + output, "output": output}
+    return {"context": COMPACT_AT_TOKENS + max(output, COMPACTION_BUFFER), "output": output}
 
 
-#: The ``limit`` of an attempt model entry with OpenCode's default output cap.
+#: The ``limit`` of an attempt model entry with the default output cap.
 ATTEMPT_MODEL_LIMIT = attempt_model_limit()
-#: Attempts: compact on the limit above, and only when the attempt has a rules file
-#: (``build_config``), which it gets only under a sandbox (``OpenCodeDriver.run``:
-#: unsandboxed, the writer could chmod and rewrite the file). ``auto`` is already
-#: OpenCode's default; it is written out so the attempt's ``opencode.json`` says what
-#: the run relies on.
-ATTEMPT_COMPACTION = {"auto": True}
+#: Attempts compact only when they have a rules file (``build_config``), which they get
+#: only under a sandbox (``OpenCodeDriver.run``: unsandboxed, the writer could chmod and
+#: rewrite the file) and only on a cloud model (a summary that misses OpenCode's template
+#: fails the run, and small local models are the likeliest to miss it).
+ATTEMPT_COMPACTION = {
+    "auto": True,
+    "background": False,
+    "keep": {"tokens": COMPACTION_KEEP_TOKENS},
+    "buffer": COMPACTION_BUFFER,
+}
+
+
+def _model_entry(endpoint: ModelEndpoint, limit: dict[str, int] | None) -> dict[str, Any]:
+    entry: dict[str, Any] = {"name": endpoint.name, "capabilities": {"tools": True}}
+    if limit is not None:
+        entry["limit"] = limit
+    return entry
+
+
+def _provider(wire: str, base_url: str, models: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "name": "foreman-inator proxy",
+        "package": PROVIDER_PACKAGES.get(wire, PROVIDER_PACKAGES["openai"]),
+        # The proxy holds the real keys (Keychain); OpenCode never sees one.
+        "settings": {"baseURL": base_url.rstrip("/"), "apiKey": "fman-proxy"},
+        "models": models,
+    }
 
 
 def build_config(
-    endpoint: ModelEndpoint, proxy_base_url: str, *, rules_file: Path | None = None
+    endpoint: ModelEndpoint,
+    proxy_base_url: str,
+    *,
+    rules_file: Path | None = None,
+    compact: bool = True,
 ) -> dict[str, Any]:
     """The per-attempt `opencode.json`: one provider pointing at the proxy, one model.
 
     No repo file is ever listed under ``instructions`` (#64): our writer prompt is the
-    only place the repo's ``AGENTS.md`` / ``CLAUDE.md`` reach the model, and OpenCode's
-    own loading of those files is turned off by ``server_env`` (see the note there).
-    The one entry it can have is ``rules_file``: the worker's own read-only file
-    (``write_rules_file``), holding the trusted Rules and Steps of the writer prompt, so
-    they stay in the system prompt through a compaction.
+    only place the repo's root ``AGENTS.md`` / ``CLAUDE.md`` reach the model (OpenCode's own
+    loading of them is turned off by ``server_env``; nested ones are blocked by the
+    sandbox, see ``runner.sandbox``). The one entry it can have is ``rules_file``: the
+    worker's own read-only file (``write_rules_file``) holding the trusted Rules and
+    Steps of the writer prompt, so they stay in the system prompt through a compaction.
 
-    Compaction is on only with a ``rules_file``: without one, a compaction would leave
-    the writer with the summary's paraphrase of its rules. So no model ``limit`` and
-    ``compaction.auto: false``, which also stops OpenCode compacting after a provider's
-    context-overflow error: the attempt runs as it did before compaction was set up."""
-    model_ref = f"{PROVIDER_ID}/{endpoint.model}"
-    model: dict[str, Any] = {"name": endpoint.name, "tool_call": True}
-    if rules_file is not None:
-        model["limit"] = attempt_model_limit(getattr(endpoint, "max_output_tokens", None))
-    config: dict[str, Any] = {
-        "$schema": "https://opencode.ai/config.json",
-        "provider": {
-            PROVIDER_ID: {
-                "npm": PROVIDER_PACKAGES.get(endpoint.wire, PROVIDER_PACKAGES["openai"]),
-                "name": "foreman-inator proxy",
-                # The proxy holds the real keys (Keychain); OpenCode never sees one.
-                "options": {"baseURL": proxy_base_url.rstrip("/"), "apiKey": "fman-proxy"},
-                "models": {endpoint.model: model},
-            }
-        },
-        "model": model_ref,
-        "small_model": model_ref,
-        "enabled_providers": [PROVIDER_ID],
-        "share": "disabled",
-        "autoupdate": False,
-        "snapshot": False,
-        "lsp": False,
-        "formatter": False,
-        "compaction": dict(ATTEMPT_COMPACTION) if rules_file is not None else {"auto": False},
-        "permission": PERMISSIONS,
+    Compaction is on only with a ``rules_file`` and a cloud model (``ATTEMPT_COMPACTION``);
+    otherwise ``compaction.auto: false``,
+    which also stops OpenCode compacting after a provider's context-overflow error. The
+    model ``limit`` is always set: in 2.5 its ``output`` is the call's output cap."""
+    model_ref = {"providerID": PROVIDER_ID, "model": endpoint.model}
+    limit = attempt_model_limit(getattr(endpoint, "max_output_tokens", None))
+    config = _headless(model_ref, [PROVIDER_ID])
+    config["providers"] = {
+        PROVIDER_ID: _provider(
+            endpoint.wire, proxy_base_url, {endpoint.model: _model_entry(endpoint, limit)}
+        )
     }
+    compact = compact and rules_file is not None and getattr(endpoint, "kind", "") != "local"
+    config["compaction"] = dict(ATTEMPT_COMPACTION) if compact else {"auto": False}
     if rules_file is not None:
         config["instructions"] = [str(Path(rules_file).resolve())]
     return config
@@ -409,25 +563,22 @@ def build_chat_config(
 ) -> dict[str, Any]:
     """The per-session ``opencode.json`` of a chat (chat design section 4): every model
     of the session's ladder (``chat.Rung``s or ``ModelEndpoint``s, lowest tier first)
-    under a ``fman`` provider pointing at the chat's proxy URL, so a tier move only
-    changes the ``modelID`` the next ``prompt_async`` names: no restart, history kept.
+    under a provider pointing at the chat's proxy URL, so a tier move only changes the
+    session's model (``OpenCodeSession.prompt``): no restart, history kept.
 
-    ``small_model`` (OpenCode's title/summary model; the session's lowest-tier model) is
-    added if the ladder lacks it. ``model`` (the default when a prompt names none) is the
-    first rung. One provider per wire (``CHAT_PROVIDERS``), each listed only when a model
-    uses it. Everything else (permissions, no share/LSP/formatter/snapshot, no
+    ``small_model`` (OpenCode's title model; the session's lowest-tier model) is added if
+    the ladder lacks it. ``model`` is the first rung. One provider per wire
+    (``CHAT_PROVIDERS``), each listed only when a model uses it. Everything else
+    (permissions, the denied tools, no share/LSP/formatter/snapshots, no
     ``instructions``) is exactly ``build_config``'s, so a chat is as headless and as
-    closed as an attempt. Compaction is not set up for chats: no model ``limit`` (an
-    auto summary's text would reach the chat as if it were the model's reply, since
-    ``chat.py`` shows every assistant text part) and no prune (see
-    ``COMPACT_AT_TOKENS``)."""
+    closed as an attempt. Chats never compact (``compaction.auto: false``): a summary
+    there would replace the conversation the user is reading."""
     endpoints = [_chat_endpoint(r) for r in ladder]
     if not endpoints:
         raise ValueError("a chat needs at least one model in its ladder")
     small = _chat_endpoint(small_model)
     if all((e.wire, e.model) != (small.wire, small.model) for e in endpoints):
         endpoints.append(small)
-    base = proxy_url.rstrip("/")
     providers: dict[str, dict[str, Any]] = {}
     owner: dict[str, str] = {}  # model id -> provider id
     for ep in endpoints:
@@ -436,37 +587,25 @@ def build_chat_config(
         if owner.get(ep.model, pid) != pid:
             raise ValueError(f"model id {ep.model!r} is listed under two wires")
         owner[ep.model] = pid
-        prov = providers.setdefault(
-            pid,
-            {
-                "npm": PROVIDER_PACKAGES[wire],
-                "name": "foreman-inator proxy",
-                # The proxy holds the real keys (Keychain); OpenCode never sees one.
-                "options": {"baseURL": base, "apiKey": "fman-proxy"},
-                "models": {},
-            },
+        prov = providers.setdefault(pid, _provider(wire, proxy_url, {}))
+        prov["models"].setdefault(
+            ep.model,
+            _model_entry(ep, attempt_model_limit(getattr(ep, "max_output_tokens", None))),
         )
-        prov["models"].setdefault(ep.model, {"name": ep.name, "tool_call": True})
     first = endpoints[0]
-    return {
-        "$schema": "https://opencode.ai/config.json",
-        "provider": providers,
-        "model": f"{owner[first.model]}/{first.model}",
-        "small_model": f"{owner[small.model]}/{small.model}",
-        "enabled_providers": list(providers),
-        "share": "disabled",
-        "autoupdate": False,
-        "snapshot": False,
-        "lsp": False,
-        "formatter": False,
-        "permission": PERMISSIONS,
+    config = _headless({"providerID": owner[first.model], "model": first.model}, providers)
+    config["agents"] = {
+        "title": {"model": {"providerID": owner[small.model], "model": small.model}}
     }
+    config["providers"] = providers
+    config["compaction"] = {"auto": False}
+    return config
 
 
 def config_models(config: Mapping[str, Any]) -> dict[str, str]:
     """``{modelID: providerID}`` for every model an ``opencode.json`` lists."""
     out: dict[str, str] = {}
-    for pid, prov in (config.get("provider") or {}).items():
+    for pid, prov in (config.get("providers") or {}).items():
         for mid in (prov or {}).get("models") or {}:
             out.setdefault(str(mid), str(pid))
     return out
@@ -474,8 +613,8 @@ def config_models(config: Mapping[str, Any]) -> dict[str, str]:
 
 def config_proxy_url(config: Mapping[str, Any]) -> str | None:
     """The proxy base URL the config's providers point at (they all share one)."""
-    for prov in (config.get("provider") or {}).values():
-        url = ((prov or {}).get("options") or {}).get("baseURL")
+    for prov in (config.get("providers") or {}).values():
+        url = ((prov or {}).get("settings") or {}).get("baseURL")
         if url:
             return str(url)
     return None
@@ -484,10 +623,6 @@ def config_proxy_url(config: Mapping[str, Any]) -> str | None:
 _SECRET_NAME = re.compile(r"(KEY|TOKEN|SECRET|PASSW|CREDENTIAL|AUTH)", re.IGNORECASE)
 _DROP_PREFIXES = ("OPENCODE_", "XDG_", "GIT_", "GH_", "GITHUB_", "FOREMAN_INATOR_")
 _DROP_NAMES = {"SSH_AUTH_SOCK", "SSH_ASKPASS", "SUDO_ASKPASS"}
-
-
-#: OpenCode's output-token limit for every model call of one server (see ``server_env``).
-OUTPUT_TOKEN_MAX_ENV = "OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX"
 
 
 def server_env(
@@ -499,31 +634,25 @@ def server_env(
     state_home: Path,
     cache_home: Path,
     password: str,
-    max_output_tokens: int | None = None,
 ) -> dict[str, str]:
     """The `opencode serve` environment: the user's env minus credentials and minus the
     worker's own Python environment (#54: its venv on PATH, VIRTUAL_ENV and the other
     activation variables, sandboxed or not), plus isolation.
 
-    ``max_output_tokens`` (a model's own setting): OpenCode sends every model call with
-    ``max_tokens`` = ``Math.min(model.limit.output, flag) || flag``, where ``flag`` is
-    ``OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX`` and defaults to 32,000 (read in the 1.18.7
-    binary, 2026-12-10). A ``limit.output`` could only lower the number, so the env var is
-    the one way to raise it; an attempt with compaction on gets a ``limit.output`` equal to
-    this same number (``attempt_model_limit``), so it lowers nothing. None means
-    OpenCode's default: a value in the user's own environment never reaches the server,
-    because the variable's name matches the secret filter below.
+    Variables read by the 2.5.0 binary (its config loader, 2026-12-10), each kept here for
+    what it stops: ``OPENCODE_DISABLE_PROJECT_CONFIG`` (the repo's ``opencode.json`` and
+    its root ``AGENTS.md`` / ``CLAUDE.md``, checked on the real server),
+    ``OPENCODE_DISABLE_CLAUDE_CODE`` (every ``CLAUDE.md``, ``~/.claude`` included, and
+    Claude skills), ``OPENCODE_DISABLE_MODELS_FETCH`` (models.dev), and
+    ``OPENCODE_DISABLE_AUTOUPDATE``. ``OPENCODE_DISABLE_FILEWATCHER``: no file watching
+    (under the sandbox the watcher only logs errors). The 1.18 names
+    ``OPENCODE_SERVER_USERNAME``, ``OPENCODE_DISABLE_SHARE``, ``..._LSP_DOWNLOAD`` and
+    ``..._EXTERNAL_SKILLS`` are gone from 2.5 (the config's ``share`` / ``lsp`` do it).
 
-    #64, instruction files: OpenCode loads ``AGENTS.md`` (else ``CLAUDE.md``, then
-    ``CONTEXT.md``) found up from the project dir, the ``AGENTS.md`` next to a file the
-    model reads, ``<config>/opencode/AGENTS.md`` and ``~/.claude/CLAUDE.md``
-    (https://opencode.ai/docs/rules, read 2026-11-25; confirmed in the 1.18.7 binary's
-    ``Instruction`` service). There is no config key that turns this off, only env vars:
-    ``OPENCODE_DISABLE_PROJECT_CONFIG=1`` skips every project and nearby file (the 1.18.7
-    code checks it before each ``findUp``), and ``OPENCODE_DISABLE_CLAUDE_CODE=1`` skips
-    every ``CLAUDE.md``. That leaves only ``<XDG_CONFIG_HOME>/opencode/AGENTS.md``, inside
-    the driver's own shared config dir, where nothing writes one. So the writer sees the
-    repo's rules once, from our prompt, and replays do not depend on OpenCode for them."""
+    #64, instruction files: what is left is ``<XDG_CONFIG_HOME>/opencode/AGENTS.md``, in
+    the driver's own shared config dir, where nothing writes one, and the ``AGENTS.md``
+    next to a file the model reads, which no setting stops in 2.5: the sandbox refuses
+    those reads (``runner.sandbox``), so with the sandbox off they do reach the model."""
     env = {
         k: v
         for k, v in sandbox_mod.scrub_worker_env(base).items()
@@ -536,21 +665,26 @@ def server_env(
             "XDG_DATA_HOME": str(data_home),
             "XDG_STATE_HOME": str(state_home),
             "XDG_CACHE_HOME": str(cache_home),
-            "OPENCODE_SERVER_USERNAME": SERVER_USER,
             "OPENCODE_SERVER_PASSWORD": password,
             "OPENCODE_DISABLE_PROJECT_CONFIG": "1",  # no repo opencode.json, no AGENTS.md (#64)
             "OPENCODE_DISABLE_AUTOUPDATE": "1",
-            "OPENCODE_DISABLE_SHARE": "1",
             "OPENCODE_DISABLE_MODELS_FETCH": "1",
-            "OPENCODE_DISABLE_LSP_DOWNLOAD": "1",
             "OPENCODE_DISABLE_CLAUDE_CODE": "1",  # no ~/.claude prompts or skills
-            "OPENCODE_DISABLE_EXTERNAL_SKILLS": "1",
+            "OPENCODE_DISABLE_FILEWATCHER": "1",
             "GIT_TERMINAL_PROMPT": "0",
         }
     )
-    if max_output_tokens is not None:
-        env[OUTPUT_TOKEN_MAX_ENV] = str(int(max_output_tokens))
     return env
+
+
+def free_port() -> int:
+    """A loopback port nothing listens on now. The driver picks the server's port itself
+    so the sandbox profile can keep the writer's own tools away from it (item E)."""
+    import socket
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
 
 
 # --------------------------------------------------------------------------- the process
@@ -569,27 +703,27 @@ class OpenCodeServer:
         config: dict[str, Any],
         attempt_dir: Path,
         shared_dir: Path,
-        opencode_bin: str = "opencode",
+        opencode_bin: str | None = None,
         startup_timeout: float = STARTUP_TIMEOUT,
         base_env: Mapping[str, str] | None = None,
         sandbox: Policy | None = None,
         reads: Iterable[Path] = (),
-        max_output_tokens: int | None = None,
     ):
         self.worktree_path = Path(worktree_path).resolve()
         self.sandbox = sandbox
         #: more paths the sandboxed server may read but not write (the rules dir)
         self.reads = tuple(Path(r) for r in reads)
-        self.max_output_tokens = max_output_tokens
         self.attempt_dir = Path(attempt_dir)
         self.shared_dir = Path(shared_dir)
         self.config = config
-        self.opencode_bin = opencode_bin
+        self.opencode_bin = opencode_bin or default_opencode_bin()
         self.startup_timeout = startup_timeout
         self.base_env = dict(os.environ if base_env is None else base_env)
         self.password = secrets.token_urlsafe(24)
         self.log_path = self.attempt_dir / "serve.log"
         self.url: str | None = None
+        self.port: int | None = None  # chosen at start (free_port)
+        self._denied: list[str] = []  # tracked files the sandbox makes unreadable
         self.proc: subprocess.Popen[bytes] | None = None
 
     @property
@@ -613,10 +747,13 @@ class OpenCodeServer:
             state_home=self.attempt_dir / "state",
             cache_home=self.shared_dir / "cache",
             password=self.password,
-            max_output_tokens=self.max_output_tokens,
         )
-        argv = [self.opencode_bin, "serve", "--pure", "--hostname", "127.0.0.1", "--port", "0"]
+        # 2.5 has no --pure (it refuses the flag); plugins come only from the config.
+        self.port = free_port()
+        argv = [self.opencode_bin, "serve", "--hostname", "127.0.0.1", "--port", str(self.port)]
         policy = self.sandbox_policy()
+        if policy is not None and policy.mode != "off":
+            refresh_index(self.worktree_path, self._denied)
         if policy is not None:
             env = sandboxed_env(env, policy)
             argv = sandbox_mod.wrap(argv, policy)  # raises SandboxUnavailable: fail closed
@@ -640,19 +777,32 @@ class OpenCodeServer:
     def sandbox_policy(self) -> Policy | None:
         """The sandbox for this server: the given policy bound to this worktree, with the
         attempt's state dir writable, the shared dir read-only, loopback listening on and
-        the opencode binary's install dir readable. None when no sandbox was given."""
+        the opencode binary's install dir readable. None when no sandbox was given.
+
+        OpenCode 2.5 additions: no reads of nested ``AGENTS.md`` / ``CLAUDE.md`` (OpenCode
+        would inject them; see ``runner.sandbox``), and no connection to the server's own
+        port: the shell tool's environment holds the server password (seen on the real
+        2.5.0 server), so with a loopback network a writer could otherwise drive the
+        server's API. The server never connects to its own port (a full attempt runs
+        under the deny, 2026-12-10)."""
         if self.sandbox is None:
             return None
         if self.sandbox.mode == "off":
             return self.sandbox
         exe = shutil.which(self.opencode_bin, path=self.base_env.get("PATH")) or self.opencode_bin
+        self._denied, _links = unreadable_paths(self.worktree_path)
         policy = self.sandbox.bind(
             self.worktree_path,
             reads=[self.shared_dir, *self.reads],
             writes=[self.attempt_dir],
             argv0=exe,
         )
-        return dataclasses.replace(policy, listen_loopback=True)
+        return dataclasses.replace(
+            policy,
+            listen_loopback=True,
+            deny_nested_instructions=True,
+            deny_ports=() if self.port is None else (self.port,),
+        )
 
     def _wait_listening(self) -> str:
         assert self.proc is not None
@@ -702,6 +852,52 @@ class OpenCodeServer:
 
     def __exit__(self, *exc: object) -> None:
         self.stop()
+
+
+def unreadable_paths(worktree: Path) -> tuple[list[str], list[str]]:
+    """``(files, links)`` for ``worktree``'s tracked nested instruction files (any
+    ``AGENTS.md`` / ``CLAUDE.md`` below the root): the regular ones, whose index entries
+    ``refresh_index`` brings up to date before the run (the sandbox denies reading
+    them), and the symlinks, whose lookup the sandbox refuses by name
+    (``runner.sandbox._instruction_rules``; a sandboxed ``git status`` reports those as
+    "Operation not permitted"). Neither kind's content reaches the model."""
+    try:
+        out = subprocess.run(
+            ["git", "-C", str(worktree), "ls-files", "-s", "-z"],
+            capture_output=True, text=True, timeout=30, check=True,
+        ).stdout  # fmt: skip
+    except (OSError, subprocess.SubprocessError):
+        return [], []
+    files: list[str] = []
+    links: list[str] = []
+    for entry in out.split("\0"):
+        meta, _, path = entry.partition("\t")
+        if not path or not sandbox_mod.nested_instruction_files([path]):
+            continue
+        (links if meta.startswith("120000") else files).append(path)
+    return files, links
+
+
+def refresh_index(worktree: Path, paths: Iterable[str]) -> None:
+    """Bring git's index up to date with ``paths`` (the files the sandbox will deny),
+    outside the sandbox, before the run, so a sandboxed ``git status`` / ``git diff``
+    never has to re-read one: git re-hashes a file only when its stat data does not match
+    the index, or when it is "racily clean" (changed in the same second the index was
+    written). Waiting past that second, then refreshing, leaves no persistent state in
+    the worktree (no assume-unchanged marks a commit could forget to clear). Checked
+    under the real sandbox with 2.5.0: without it ``git diff`` failed with "cannot hash"."""
+    paths = [p for p in paths if (Path(worktree) / p).exists()]
+    if not paths:
+        return
+    newest = max((Path(worktree) / p).lstat().st_mtime for p in paths)
+    wait = newest + 1.05 - time.time()
+    if wait > 0:
+        time.sleep(min(wait, 2.0))
+    with contextlib.suppress(OSError, subprocess.SubprocessError):
+        subprocess.run(
+            ["git", "-C", str(worktree), "update-index", "-q", "--really-refresh"],
+            capture_output=True, timeout=60, check=False,
+        )  # fmt: skip
 
 
 _KEEP_FROM_SERVER_ENV = ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME")
@@ -813,6 +1009,7 @@ class ToolStartedEvent:
     call_id: str
     message_id: str
     session_id: str
+    name: str = ""  # the tool's name (2.5 sends it before the call runs)
 
 
 @dataclass(frozen=True)
@@ -846,86 +1043,154 @@ DriverEvent = (
 )
 
 
-def parse_event(raw: dict[str, Any]) -> DriverEvent | None:
-    """One OpenCode bus event -> a driver event, or None for the ones the driver ignores.
-    Tool parts become a ToolEvent only once finished (state completed or error)."""
-    kind = raw.get("type")
-    p = raw.get("properties") or {}
-    if kind == "message.part.updated":
-        part = p.get("part") or {}
-        sid = part.get("sessionID") or p.get("sessionID") or ""
-        if part.get("type") == "tool":
-            state = part.get("state") or {}
-            status = state.get("status")
-            if status not in ("completed", "error"):
-                return ToolStartedEvent(
-                    call_id=str(part.get("callID") or part.get("id") or ""),
-                    message_id=str(part.get("messageID") or ""),
-                    session_id=sid,
-                )
-            t = state.get("time") or {}
-            out = state.get("output") if status == "completed" else state.get("error")
-            return ToolEvent(
-                call_id=str(part.get("callID") or part.get("id") or ""),
-                name=str(part.get("tool") or "unknown"),
-                input=dict(state.get("input") or {}),
-                output="" if out is None else str(out),
-                is_error=status == "error",
-                session_id=sid,
-                start_ms=t.get("start"),
-                end_ms=t.get("end"),
-                message_id=str(part.get("messageID") or ""),
-            )
-        if part.get("type") == "text" and not part.get("synthetic"):
-            mid, pid = str(part.get("messageID", "")), str(part.get("id", ""))
-            return TextEvent(sid, mid, pid, str(part.get("text", "")))
-        return None
-    if kind == "message.updated":
-        info = p.get("info") or {}
-        tokens = info.get("tokens") or {}
-        err = info.get("error")
-        return MessageEvent(
-            session_id=str(info.get("sessionID") or p.get("sessionID") or ""),
-            message_id=str(info.get("id", "")),
-            role=str(info.get("role", "")),
-            completed=bool((info.get("time") or {}).get("completed")),
-            tokens_in=int(tokens.get("input") or 0),
-            tokens_out=int(tokens.get("output") or 0),
-            cost_usd=float(info.get("cost") or 0.0),
-            error=_error_text(err) if err else None,
-            summary=bool(info.get("summary")),
-            finish=str(info["finish"]) if info.get("finish") else None,
-        )
-    if kind == "session.status":
-        return StatusEvent(str(p.get("sessionID", "")), str((p.get("status") or {}).get("type")))
-    if kind == "session.idle":
-        return IdleEvent(str(p.get("sessionID", "")))
-    if kind == "session.error":
-        err = p.get("error") or {}
-        name = str(err.get("name", "UnknownError"))
-        return ErrorEvent(p.get("sessionID"), name, _error_text(err))
-    if kind == "permission.asked":
-        return PermissionEvent(
-            str(p.get("id", "")),
-            str(p.get("sessionID", "")),
-            str(p.get("permission", "")),
-            tuple(p.get("patterns") or ()),
-        )
-    if kind == "question.asked":
-        return QuestionEvent(str(p.get("id", "")), str(p.get("sessionID", "")))
-    if kind == "file.edited":
-        return FileEditedEvent(str(p.get("file", "")))
-    if kind == "server.connected":
-        return Connected()
-    return None
+# --------------------------------------------------------------------------- OpenCode 2.5 events
+#
+# The v2 event stream (``GET /api/event``): SSE whose ``data`` is ``{id, type, data,
+# created, location?, durable?}`` (``V2Event`` in the 2.5.0 server's ``GET /openapi.json``,
+# read 2026-12-10, and the events a real 2.5.0 server sent to the driver with a fake
+# model). The types used, with their ``data``:
+#
+#   server.connected                      first event of a stream
+#   session.execution.started             {sessionID}                       -> busy
+#   session.execution.succeeded           {sessionID}                       -> idle
+#   session.execution.failed              {sessionID, error{type,message}}  -> error, idle
+#   session.execution.interrupted         {sessionID, reason}               -> aborted, idle
+#   session.inbox.delivered               {sessionID, inboxID}              user message
+#   session.step.started                  {sessionID, assistantMessageID}   assistant message
+#   session.step.ended                    {.., finish, tokens{input,output,reasoning,
+#                                          cache{read,write}}, cost}
+#   session.step.failed                   {.., error{type,message}}  (type "aborted")
+#   session.text.delta / .ended           {.., assistantMessageID, ordinal, delta | text}
+#   session.tool.input.started            {.., id, name}
+#   session.tool.called                   {.., id, input}
+#   session.tool.success                  {.., id, content[{type:"text",text}]}
+#   session.tool.failed                   {.., id, error{type,message}}
+#   session.compaction.started / .ended   {sessionID, reason} / {.., text, tokens, cost}
+#   session.compaction.failed             {.., error{type,message}}
+#   session.retry.scheduled               {sessionID, ...}
+#   permission.asked                      {id, sessionID, action, resources[], source}
+#
+# A tool's name, input and start time come in earlier events than its result, so the
+# parser keeps a little state per stream (``EventParser``).
+
+#: What the parser reports for a step OpenCode aborted (the driver ignores it as an error).
+ABORTED = "MessageAbortedError"
+#: ``error.type`` of a compaction whose summary missed OpenCode's template twice.
+COMPACTION_FAILED = "compaction.failed"
+
+
+def _text_of(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "".join(str(c.get("text", "")) for c in content if isinstance(c, dict))
+    return "" if content is None else str(content)
 
 
 def _error_text(err: Any) -> str:
     if not isinstance(err, dict):
         return str(err)
+    if "type" in err:  # 2.5: {type, message}
+        kind = ABORTED if err.get("type") == "aborted" else str(err.get("type"))
+        return f"{kind}: {err['message']}" if err.get("message") else kind
     data = err.get("data") or {}
     msg = data.get("message") if isinstance(data, dict) else None
     return f"{err.get('name', 'Error')}: {msg}" if msg else str(err.get("name", "Error"))
+
+
+class EventParser:
+    """2.5 events -> driver events, for one stream."""
+
+    def __init__(self) -> None:
+        self._tools: dict[str, dict[str, Any]] = {}  # call id -> name, input, start
+        self._texts: dict[tuple[str, int], str] = {}  # (message, ordinal) -> text so far
+
+    def parse(self, raw: dict[str, Any]) -> list[DriverEvent]:
+        kind = str(raw.get("type") or "")
+        d = raw.get("data") or {}
+        if not isinstance(d, dict):
+            return []
+        sid = str(d.get("sessionID") or "")
+        mid = str(d.get("assistantMessageID") or "")
+        when = raw.get("created")
+        if kind == "server.connected":
+            return [Connected()]
+        if kind == "session.execution.started":
+            return [StatusEvent(sid, "busy")]
+        if kind == "session.execution.succeeded":
+            return [IdleEvent(sid)]
+        if kind == "session.execution.failed":
+            err = d.get("error") or {}
+            name = str(err.get("type") or "error")
+            return [ErrorEvent(sid, name, _error_text(err)), IdleEvent(sid)]
+        if kind == "session.execution.interrupted":
+            return [ErrorEvent(sid, ABORTED, f"{ABORTED}: {d.get('reason') or 'interrupted'}"),
+                    IdleEvent(sid)]  # fmt: skip
+        if kind == "session.retry.scheduled":
+            return [StatusEvent(sid, "retry")]
+        if kind == "session.inbox.delivered":
+            return [MessageEvent(sid, str(d.get("inboxID") or ""), "user", True)]
+        if kind == "session.compaction.started":
+            # A new turn begins (the summary call), like 1.18's compaction user message.
+            return [MessageEvent(sid, f"compaction:{raw.get('id', '')}", "user", True)]
+        if kind == "session.compaction.ended":
+            tokens = d.get("tokens") or {}
+            return [MessageEvent(sid, f"summary:{raw.get('id', '')}", "assistant", True,
+                                 tokens_in=int(tokens.get("input") or 0),
+                                 tokens_out=int(tokens.get("output") or 0),
+                                 cost_usd=float(d.get("cost") or 0.0), summary=True,
+                                 finish="stop")]  # fmt: skip
+        if kind == "session.compaction.failed":
+            err = d.get("error") or {}
+            return [ErrorEvent(sid, COMPACTION_FAILED, _error_text(err))]
+        if kind == "session.step.started":
+            return [MessageEvent(sid, mid, "assistant", False)]
+        if kind == "session.step.ended":
+            tokens = d.get("tokens") or {}
+            tokens_in = int(tokens.get("input") or 0)  # as 1.18's message tokens: display only
+            return [MessageEvent(sid, mid, "assistant", True, tokens_in=tokens_in,
+                                 tokens_out=int(tokens.get("output") or 0),
+                                 cost_usd=float(d.get("cost") or 0.0),
+                                 finish=str(d["finish"]) if d.get("finish") else None)]  # fmt: skip
+        if kind == "session.step.failed":
+            return [MessageEvent(sid, mid, "assistant", True, error=_error_text(d.get("error")),
+                                 finish="error")]  # fmt: skip
+        if kind in ("session.text.delta", "session.text.ended"):
+            key = (mid, int(d.get("ordinal") or 0))
+            if kind == "session.text.ended" and "text" in d:
+                text = str(d["text"])
+            else:
+                text = self._texts.get(key, "") + str(d.get("delta") or "")
+            self._texts[key] = text
+            return [TextEvent(sid, mid, f"{mid}:{key[1]}", text)]
+        if kind == "session.tool.input.started":
+            self._tools.setdefault(str(d.get("id")), {})["name"] = str(d.get("name") or "")
+            return []
+        if kind == "session.tool.called":
+            call = self._tools.setdefault(str(d.get("id")), {})
+            call["input"] = dict(d.get("input") or {})
+            call["start"] = when
+            return [ToolStartedEvent(str(d.get("id")), mid, sid, str(call.get("name") or ""))]
+        if kind in ("session.tool.success", "session.tool.failed"):
+            cid = str(d.get("id"))
+            call = self._tools.pop(cid, {})
+            failed = kind == "session.tool.failed"
+            err = d.get("error") or {}
+            content = _text_of(d.get("content"))
+            out = str(err.get("message") or _error_text(err)) if failed else content
+            return [ToolEvent(cid, str(call.get("name") or "unknown"), call.get("input") or {},
+                              out, failed, sid, call.get("start"), when, mid)]  # fmt: skip
+        if kind == "permission.asked":
+            return [PermissionEvent(str(d.get("id", "")), sid, str(d.get("action", "")),
+                                    tuple(str(x) for x in d.get("resources") or ()))]  # fmt: skip
+        return []
+
+
+def parse_event(raw: dict[str, Any], parser: EventParser | None = None) -> DriverEvent | None:
+    """The last driver event one 2.5 event maps to (tests; the stream uses ``EventParser``,
+    which can return two: an error and the idle that ends the run)."""
+    out = (parser or EventParser()).parse(raw)
+    return out[-1] if out else None
 
 
 def iter_sse(lines: Iterator[str]) -> Iterator[dict[str, Any]]:
@@ -953,9 +1218,31 @@ def iter_sse(lines: Iterator[str]) -> Iterator[dict[str, Any]]:
                 yield obj
 
 
+# --------------------------------------------------------------------------- OpenCode 2.5 HTTP API
+#
+# Routes (OpenCode 2.5.0, ``GET /openapi.json``, read 2026-12-10; every one used here was
+# exercised against a real 2.5.0 server). Basic auth, user ``opencode``.
+#
+#   GET    /api/info                                   {version, pid, urls, ...}
+#   POST   /api/session                                {model{id,providerID}, location
+#                                                      {directory}, agent} -> {data: Session}
+#   GET    /api/session/{id}                           {data} | 404 SessionNotFoundError
+#   POST   /api/session/{id}/model                     {model{id,providerID}} -> 204
+#   POST   /api/session/{id}/prompt                    {text} -> {data: inbox item}
+#   POST   /api/session/{id}/interrupt                 -> {interrupted}
+#   GET    /api/session/active                         {data: {sessionID: {type: running}}}
+#   POST   /api/session/{id}/permission/{rid}/reply    {decision: reject, message} -> 204
+#   GET    /api/session/{id}/message?order=asc&limit=  {data: [Message], cursor}
+#   GET    /api/event                                  SSE (see EventParser)
+#
+# A stored message is ``{id, type, ...}``: ``user`` {text}, ``assistant`` {content:
+# [{type:"text",text} | {type:"tool",...}], finish, tokens, cost}, ``compaction``
+# {summary, status}, ``synthetic``, ``idle``, ``model-switched``, ``system``.
+
+
 class OpenCodeSession:
     """The OpenCode HTTP API, for one server and one working directory. The only place
-    that knows OpenCode's routes and payloads (with `parse_event` and `build_config`)."""
+    that knows OpenCode's routes and payloads (with ``EventParser`` and ``build_config``)."""
 
     def __init__(
         self, base_url: str, *, directory: Path, auth: tuple[str, str] | None, timeout=30.0
@@ -964,12 +1251,8 @@ class OpenCodeSession:
         self.directory = str(directory)
         self.auth = auth
         self.session_id: str | None = None
-        self._client = httpx.Client(
-            base_url=self.base_url,
-            auth=auth,
-            timeout=timeout,
-            params={"directory": self.directory},
-        )
+        self._model: tuple[str, str] | None = None  # the session's (providerID, modelID)
+        self._client = httpx.Client(base_url=self.base_url, auth=auth, timeout=timeout)
 
     def close(self) -> None:
         self._client.close()
@@ -981,87 +1264,151 @@ class OpenCodeSession:
         return r
 
     def health(self) -> dict[str, Any]:
-        return self._ok(self._client.get("/global/health")).json()
+        """``GET /api/info``: ``{"version": "2.5.0", ...}``."""
+        return self._ok(self._client.get("/api/info")).json()
 
-    def create(self, title: str) -> str:
-        r = self._ok(self._client.post("/session", json={"title": title}))
-        self.session_id = str(r.json()["id"])
+    def create(
+        self, title: str = "", *, model_id: str | None = None, provider_id: str = PROVIDER_ID
+    ) -> str:
+        """A new session in this directory; 2.5 keeps the model on the session. The
+        title is left to OpenCode's title call (2.5's create takes none)."""
+        body: dict[str, Any] = {"location": {"directory": self.directory}, "agent": AGENT}
+        if model_id is not None:
+            body["model"] = {"id": model_id, "providerID": provider_id}
+            self._model = (provider_id, model_id)
+        r = self._ok(self._client.post("/api/session", json=body))
+        self.session_id = str(r.json()["data"]["id"])
         return self.session_id
 
     def prompt(self, text: str, *, model_id: str, provider_id: str = PROVIDER_ID) -> None:
-        body = {
-            "parts": [{"type": "text", "text": text}],
-            "model": {"providerID": provider_id, "modelID": model_id},
-            "agent": AGENT,
-        }
-        self._ok(self._client.post(f"/session/{self.session_id}/prompt_async", json=body))
+        """Send ``text``, after moving the session to ``model_id`` if it is on another
+        model (a chat's tier move; 2.5 takes the model per session, not per prompt)."""
+        if self._model != (provider_id, model_id):
+            body = {"model": {"id": model_id, "providerID": provider_id}}
+            self._ok(self._client.post(f"/api/session/{self.session_id}/model", json=body))
+            self._model = (provider_id, model_id)
+        self._ok(self._client.post(f"/api/session/{self.session_id}/prompt", json={"text": text}))
 
     def get(self, session_id: str) -> dict[str, Any] | None:
-        """``GET /session/{id}``: the stored session, or None when the server has no such
-        session (404 ``NotFoundError``). A new server started on the same
-        ``XDG_DATA_HOME`` serves the sessions an earlier one created (checked against
-        1.18.7, see ``ChatServer``)."""
-        r = self._client.get(f"/session/{session_id}")
+        """``GET /api/session/{id}``: the stored session, or None when the server has no
+        such session (404). A new server started on the same ``XDG_DATA_HOME`` serves the
+        sessions an earlier one created (checked against 2.5.0, see ``ChatServer``)."""
+        r = self._client.get(f"/api/session/{session_id}")
         if r.status_code == 404:
             return None
-        return self._ok(r).json()
+        data = self._ok(r).json().get("data") or {}
+        model = data.get("model") or {}
+        if model.get("id"):
+            self._model = (str(model.get("providerID")), str(model["id"]))
+        return data
 
     def use(self, session_id: str) -> str:
         """Point this adapter at an existing session (a resumed chat)."""
         self.session_id = session_id
+        self.get(session_id)
         return session_id
 
     def status(self) -> dict[str, Any]:
-        """``GET /session/status``: ``{sessionID: {type: idle|busy|retry, ...}}`` (1.18.7's
-        ``SessionStatus``; a session it does not list is idle)."""
-        out = self._ok(self._client.get("/session/status")).json()
-        return out if isinstance(out, dict) else {}
+        """``{sessionID: {"type": "busy"}}`` for each running session (2.5's
+        ``/api/session/active`` lists the running ones; any other is idle)."""
+        out = self._ok(self._client.get("/api/session/active")).json().get("data") or {}
+        return {sid: {"type": "busy"} for sid in out} if isinstance(out, dict) else {}
 
     def abort(self, timeout: float = 10.0) -> bool:
         if self.session_id is None:
             return False
-        r = self._client.post(f"/session/{self.session_id}/abort", timeout=timeout)
+        r = self._client.post(f"/api/session/{self.session_id}/interrupt", timeout=timeout)
         return r.status_code < 400
 
-    def reject_permission(self, request_id: str, message: str) -> None:
+    def reject_permission(
+        self, request_id: str, message: str, session_id: str | None = None
+    ) -> None:
+        sid = session_id or self.session_id
         self._client.post(
-            f"/permission/{request_id}/reply", json={"reply": "reject", "message": message}
+            f"/api/session/{sid}/permission/{request_id}/reply",
+            json={"decision": "reject", "message": message},
         )
 
     def reject_question(self, request_id: str) -> None:
-        self._client.post(f"/question/{request_id}/reject")
+        """2.5 asks through forms; the ``question`` tool is denied, so none comes."""
+
+    #: 2.5.0 refuses a larger page ("Expected a value less than or equal to 200").
+    MESSAGE_PAGE = 200
+    MESSAGE_PAGES = 25  # at most 5,000 messages read
 
     def messages(self) -> list[dict[str, Any]]:
-        return self._ok(self._client.get(f"/session/{self.session_id}/message")).json()
+        """The stored messages, oldest first, in the shape the driver reads:
+        ``{"info": {"id", "role", "summary"}, "parts": [{"type": "text", "text"}]}``.
+        Read newest first (``order=desc``), page by page through ``cursor.next`` until a
+        page comes back empty (2.5.0's paging, checked on the real server, 2026-12-10)."""
+        out: list[dict[str, Any]] = []
+        raw: list[dict[str, Any]] = []
+        params: dict[str, str] = {"order": "desc", "limit": str(self.MESSAGE_PAGE)}
+        for _ in range(self.MESSAGE_PAGES):
+            r = self._ok(self._client.get(f"/api/session/{self.session_id}/message", params=params))
+            body = r.json()
+            page = body.get("data") or []
+            raw.extend(page)
+            nxt = (body.get("cursor") or {}).get("next")
+            if not page or not nxt or len(page) < self.MESSAGE_PAGE:
+                break
+            params = {"cursor": str(nxt), "limit": str(self.MESSAGE_PAGE)}
+        for m in reversed(raw):
+            kind = m.get("type")
+            if kind == "assistant":
+                parts = [c for c in m.get("content") or [] if c.get("type") == "text"]
+                info = {"id": m.get("id"), "role": "assistant", "finish": m.get("finish")}
+            elif kind == "compaction":
+                parts = [{"type": "text", "text": m.get("summary") or ""}]
+                info = {"id": m.get("id"), "role": "assistant", "summary": True}
+            elif kind == "user":
+                parts = [{"type": "text", "text": m.get("text") or ""}]
+                info = {"id": m.get("id"), "role": "user"}
+            else:
+                continue
+            out.append({"info": info, "parts": parts})
+        return out
+
+    def offered_tools(self) -> set[str] | None:
+        """The tool names OpenCode offers the model in this session, from its raw context
+        (``GET /api/experimental/session/{id}/context/raw``: a ``tools`` part whose text
+        is the JSON list of definitions; present once a model call has been built, seen
+        on the real 2.5.0 server), or None when it lists none yet."""
+        r = self._ok(
+            self._client.get(
+                f"/api/experimental/session/{self.session_id}/context/raw",
+                params={"includePrompt": "true"},
+            )
+        )
+        for part in (r.json().get("data") or {}).get("parts") or []:
+            if part.get("slot") == "tools":
+                try:
+                    defs = json.loads(part.get("text") or "[]")
+                except json.JSONDecodeError:
+                    return None
+                return {str(t.get("name")) for t in defs if isinstance(t, dict)}
+        return None
 
     def final_text(self) -> str | None:
         """The text of the last assistant message, from the stored session. A compaction
-        summary (``info.summary``, see ``COMPACT_AT_TOKENS``) is not the writer's answer:
-        if the run stops right after one (a budget stop, a timeout), the message before
-        it is."""
+        summary is not the writer's answer: if the run stops right after one (a budget
+        stop, a timeout), the message before it is."""
         for msg in reversed(self.messages()):
             info = msg.get("info") or {}
             if info.get("role") != "assistant" or info.get("summary"):
                 continue
-            texts = [
-                str(p.get("text", ""))
-                for p in msg.get("parts") or []
-                if p.get("type") == "text" and not p.get("synthetic")
-            ]
+            texts = [str(p.get("text", "")) for p in msg.get("parts") or []]
             if any(texts):
                 return "".join(texts).strip()
         return None
 
     def events(self, stop: threading.Event) -> Iterator[DriverEvent]:
-        """Driver events from `GET /event` until the stream closes or `stop` is set."""
+        """Driver events from ``GET /api/event`` until the stream closes or ``stop`` is set."""
         timeout = httpx.Timeout(10.0, read=None)
+        parser = EventParser()
         try:
             with httpx.stream(
-                "GET",
-                f"{self.base_url}/event",
-                params={"directory": self.directory},
-                auth=self.auth,
-                timeout=timeout,
+                "GET", f"{self.base_url}/api/event", auth=self.auth, timeout=timeout
             ) as r:
                 if r.status_code >= 400:
                     yield StreamClosed(f"event stream: HTTP {r.status_code}")
@@ -1069,9 +1416,7 @@ class OpenCodeSession:
                 for raw in iter_sse(r.iter_lines()):
                     if stop.is_set():
                         return
-                    ev = parse_event(raw)
-                    if ev is not None:
-                        yield ev
+                    yield from parser.parse(raw)
         except httpx.HTTPError as exc:
             if not stop.is_set():
                 yield StreamClosed(f"event stream: {type(exc).__name__}: {exc}")
@@ -1093,11 +1438,13 @@ _KINDS = {
     "multiedit": "edit",
     "apply_patch": "edit",
     "bash": "shell",
+    "shell": "shell",  # 2.5's name for bash
     "webfetch": "web",
     "websearch": "web",
     "todowrite": "todo",
     "todoread": "todo",
     "task": "subagent",
+    "subagent": "subagent",  # 2.5's name for task
 }
 
 
@@ -1171,10 +1518,25 @@ def handle_event(
     if isinstance(ev, ToolStartedEvent):
         if ev.session_id == run.session_id:
             run.tool_messages.add(ev.message_id)
+        if forbidden_start(ev.name):  # any session: subagents too
+            run.forbidden_tool = ev.name
+            run.error = f"the model called a tool the worker does not allow: {ev.name}"
+            log.error("opencode: %s; stopping the session", run.error)
+            with contextlib.suppress(httpx.HTTPError):
+                api.abort()
+            return True
         return False
     if isinstance(ev, ToolEvent):
         if ev.session_id == run.session_id and ev.message_id:
             run.tool_messages.add(ev.message_id)
+        if forbidden_run(ev):  # a tool outside the set that OpenCode really ran
+            run.forbidden_tool = ev.name
+            run.error = f"the model ran a tool the worker does not allow: {ev.name}"
+            log.error("opencode: %s; stopping the session", run.error)
+            record(ev)
+            with contextlib.suppress(httpx.HTTPError):
+                api.abort()
+            return True
         key = f"{ev.session_id}:{ev.call_id}"
         if key in run.tools:
             return False
@@ -1190,6 +1552,20 @@ def handle_event(
         run.texts[(ev.message_id, ev.part_id)] = ev.text
     elif isinstance(ev, MessageEvent):
         if ev.session_id == run.session_id:
+            if ev.role == "assistant" and not ev.summary and not run.tools_checked:
+                # At the first model call of a run (an attempt, a chat turn, so after a
+                # tier move too) and again after a compaction: the offered tools must be
+                # exactly OFFERED_TOOLS (an OpenCode update must not add one silently).
+                run.tools_checked = True
+                problem = check_tools(api)
+                if problem:
+                    log.error("opencode: %s; stopping the session", problem)
+                    run.error = problem
+                    # not the model's doing: the worker sets the attempt aside
+                    run.forbidden_tool = problem.rsplit(": ", 1)[-1]
+                    with contextlib.suppress(httpx.HTTPError):
+                        api.abort()
+                    return True
             if ev.role == "assistant":
                 run.assistant[ev.message_id] = ev
                 if ev.error and "MessageAbortedError" not in ev.error:
@@ -1197,6 +1573,9 @@ def handle_event(
             elif ev.role == "user":
                 new = ev.message_id not in run.user_messages
                 run.user_messages.add(ev.message_id)
+                if new and ev.message_id.startswith("compaction:"):
+                    run.compactions += 1
+                    run.tools_checked = False  # check the offered tools again after it
                 if new and _answered(run):
                     # OpenCode 1.18.7 compacts after a call that ends over the limit,
                     # even the model's final answer: it adds a user message (the
@@ -1216,15 +1595,17 @@ def handle_event(
             return True
     elif isinstance(ev, ErrorEvent):
         if ev.session_id in (None, run.session_id):
-            if ev.name == "MessageAbortedError":
+            if ev.name == ABORTED:
                 run.aborted_error = True
-            else:
+            elif ev.name == COMPACTION_FAILED:
+                run.compaction_failed, run.error = True, ev.message
+            elif not run.compaction_failed:  # the session's failure after it says the same
                 run.error = ev.message
     elif isinstance(ev, PermissionEvent):
         run.rejections += 1
         log.warning("opencode asked for %s %s; rejecting", ev.permission, ev.patterns)
         with contextlib.suppress(httpx.HTTPError):
-            api.reject_permission(ev.request_id, reject_message)
+            api.reject_permission(ev.request_id, reject_message, ev.session_id)
     elif isinstance(ev, QuestionEvent):
         run.rejections += 1
         with contextlib.suppress(httpx.HTTPError):
@@ -1240,9 +1621,10 @@ def handle_event(
 
 class EventPump:
     """Reads ``GET /event`` on a thread into ``queue`` while the server lives. A dropped
-    stream is reconnected up to ``retries`` times in a row (``reset_on_connect``: a
-    stream that reached ``server.connected`` again starts the count over, for a chat
-    server that lives for many turns); then a ``StreamClosed`` is queued."""
+    stream is reconnected; after ``retries`` failed connections in a row a
+    ``StreamClosed`` is queued. A stream that reached ``server.connected`` again starts
+    the count over, so separate drops over a long attempt or a chat's many turns do not
+    add up (the run's own deadline still bounds a stream that keeps flapping)."""
 
     def __init__(
         self,
@@ -1251,13 +1633,11 @@ class EventPump:
         *,
         name: str,
         retries: int = 3,
-        reset_on_connect: bool = False,
     ):
         self.api = api
         self.alive = alive
         self.name = name
         self.retries = retries
-        self.reset_on_connect = reset_on_connect
         self.stop_event = threading.Event()
         self.queue: queue.Queue[DriverEvent] = queue.Queue()
         self.closed = threading.Event()  # set when the pump gave up or was stopped
@@ -1273,16 +1653,22 @@ class EventPump:
     def _run(self) -> None:
         try:
             tries = 0
+            last_error: str | None = None
             while tries < self.retries:  # reconnect a dropped stream while the server lives
                 tries += 1
+                last_error = None
                 for ev in self.api.events(self.stop_event):
-                    if self.reset_on_connect and isinstance(ev, Connected):
+                    if isinstance(ev, StreamClosed):  # this connection ended: reconnect
+                        last_error = ev.error
+                        break
+                    if isinstance(ev, Connected):  # reconnected: count from zero again
                         tries = 0
                     self.queue.put(ev)
                 if self.stop_event.is_set() or not self.alive():
                     return
                 time.sleep(0.2)
-            self.queue.put(StreamClosed(f"event stream closed {self.retries} times"))
+            detail = f" ({last_error})" if last_error else ""
+            self.queue.put(StreamClosed(f"event stream closed {self.retries} times{detail}"))
         finally:
             self.closed.set()
 
@@ -1305,6 +1691,10 @@ class _Run:
     error: str | None = None
     aborted_error: bool = False
     cancelled: bool = False
+    compaction_failed: bool = False  # ``AttemptResult.compaction_failed``
+    forbidden_tool: str | None = None  # ``AttemptResult.forbidden_tool``
+    compactions: int = 0  # ``session.compaction.started`` events seen
+    tools_checked: bool = False  # ``check_tools`` ran (``OpenCodeDriver._handle``)
     budget: str | None = None  # what the attempt used when its budget stopped the run
     queued_s: float = 0.0  # #34: time queued for a local slot, added to the deadline
     #: the run was ended after the model's final answer, before OpenCode's compaction
@@ -1321,7 +1711,7 @@ class OpenCodeDriver:
     def __init__(
         self,
         *,
-        opencode_bin: str = "opencode",
+        opencode_bin: str | None = None,
         timeout: float = DEFAULT_TIMEOUT,
         startup_timeout: float = STARTUP_TIMEOUT,
         abort_grace: float = ABORT_GRACE,
@@ -1331,7 +1721,7 @@ class OpenCodeDriver:
         on_event: Callable[[DriverEvent], None] | None = None,
         extra_time: Callable[[int], float] | None = None,
     ):
-        self.opencode_bin = opencode_bin
+        self.opencode_bin = opencode_bin or default_opencode_bin()
         self.timeout = timeout
         self.startup_timeout = startup_timeout
         self.abort_grace = abort_grace
@@ -1349,7 +1739,7 @@ class OpenCodeDriver:
         if self._state_root is None:
             from foreman_inator import paths
 
-            self._state_root = paths.home() / "opencode"
+            self._state_root = paths.home() / STATE_DIR
         return self._state_root
 
     def run(
@@ -1365,6 +1755,7 @@ class OpenCodeDriver:
         budget_stop: Callable[[], str | None] | None = None,
         sandbox: Policy | None = None,
         writer_rules: str | None = None,
+        compaction: bool = True,
     ) -> AttemptResult:
         """Run one attempt to the end. `worktree` is a `Worktree` or a path. Never leaves
         the server running: the process group is killed on return, error or Ctrl-C.
@@ -1406,7 +1797,9 @@ class OpenCodeDriver:
                 rules_file = self._rules_file(prompt, writer_rules, rules_dir, wt_path, attempt_id)
             server = OpenCodeServer(
                 wt_path,
-                config=build_config(endpoint, proxy_base_url, rules_file=rules_file),
+                config=build_config(
+                    endpoint, proxy_base_url, rules_file=rules_file, compact=compaction
+                ),
                 reads=() if rules_file is None else (rules_dir,),
                 attempt_dir=attempt_dir,
                 shared_dir=self.state_root / "shared",
@@ -1414,7 +1807,6 @@ class OpenCodeDriver:
                 startup_timeout=self.startup_timeout,
                 base_env=self.base_env,
                 sandbox=_with_proxy_port(sandbox, proxy_base_url),
-                max_output_tokens=getattr(endpoint, "max_output_tokens", None),
             )
             rec = get_recorder(attempt_id)
             if rec is not None:
@@ -1422,6 +1814,7 @@ class OpenCodeDriver:
             try:
                 url = server.start()
                 api = OpenCodeSession(url, directory=wt_path, auth=server.auth)
+                require_version(api.health().get("version"))
                 return self._drive(
                     api, server, attempt_id, prompt, endpoint, limit, t0,
                     cancel=cancel, budget_stop=budget_stop,
@@ -1436,6 +1829,7 @@ class OpenCodeDriver:
                     error=str(exc) or type(exc).__name__,
                     session_id=api.session_id if api else None,
                     seconds=time.monotonic() - t0,
+                    wrong_version=isinstance(exc, WrongVersion),
                 )
         finally:
             if api is not None:
@@ -1486,7 +1880,7 @@ class OpenCodeDriver:
         cancel: threading.Event | None = None,
         budget_stop: Callable[[], str | None] | None = None,
     ) -> AttemptResult:
-        sid = api.create(f"foreman-inator attempt {attempt_id}")
+        sid = api.create(f"foreman-inator attempt {attempt_id}", model_id=endpoint.model)
         pump = EventPump(api, server.alive, name=f"opencode-events-{attempt_id}")
         stop, q = pump.stop_event, pump.queue
         pump.start()
@@ -1535,6 +1929,8 @@ class OpenCodeDriver:
                     continue
                 if self.on_event is not None:
                     self.on_event(ev)
+                if isinstance(ev, Connected) and run.seen_busy and run_ended(api, sid):
+                    break  # the stream dropped and came back: the run ended meanwhile
                 if self._handle(ev, run, api, attempt_id):
                     break
         finally:
@@ -1619,11 +2015,33 @@ class OpenCodeDriver:
             seconds=time.monotonic() - t0,
             files_edited=tuple(sorted(run.files)),
             cancelled=run.cancelled,
+            compaction_failed=run.compaction_failed,
+            forbidden_tool=run.forbidden_tool,
+            compactions=run.compactions,
         )
 
     def _handle(self, ev: DriverEvent, run: _Run, api: OpenCodeSession, attempt_id: int) -> bool:
         """Apply one event; True when the run is over."""
         return handle_event(ev, run, api, lambda tool_ev: record_tool(attempt_id, tool_ev))
+
+
+def run_ended(api: Any, sid: str, *, confirm_after: float = 1.0) -> bool:
+    """After the event stream dropped and came back: did the session finish meanwhile (its
+    ``session.execution.succeeded`` lost with the stream)? Only when it is not running on
+    two reads ``confirm_after`` apart, so a moment when ``/api/session/active`` briefly
+    leaves a running session out does not end the run. A failing read keeps the run
+    going (logged): the deadline still ends it."""
+    for i in range(2):
+        try:
+            if sid in api.status():
+                return False
+        except (httpx.HTTPError, OpenCodeError, ValueError) as exc:
+            log.warning("opencode: session status not read after a reconnect (%s)", exc)
+            return False
+        if i == 0:
+            time.sleep(confirm_after)
+    log.info("opencode: session %s ended while the event stream was down", sid)
+    return True
 
 
 def _with_proxy_port(policy: Policy | None, proxy_base_url: str) -> Policy | None:
@@ -1635,10 +2053,12 @@ def _with_proxy_port(policy: Policy | None, proxy_base_url: str) -> Policy | Non
 def run_final_text(api: OpenCodeSession, run: _Run) -> str:
     """The last assistant message's text: from the stored session if the server answers,
     else from the text parts seen on the event stream."""
-    with contextlib.suppress(httpx.HTTPError, OpenCodeError, ValueError, KeyError):
+    try:
         text = api.final_text()
         if text is not None:
             return text
+    except (httpx.HTTPError, OpenCodeError, ValueError, KeyError) as exc:
+        log.warning("final text not read from the server (%s); using the streamed text", exc)
     order = [mid for mid, m in run.assistant.items() if not m.summary]
     for mid in reversed(order):
         parts = [t for (m, _), t in run.texts.items() if m == mid]
@@ -1766,7 +2186,7 @@ class ChatServer:
         config: dict[str, Any],
         state_dir: Path | str,
         shared_dir: Path | str,
-        opencode_bin: str = "opencode",
+        opencode_bin: str | None = None,
         startup_timeout: float = STARTUP_TIMEOUT,
         turn_timeout: float = DEFAULT_TIMEOUT,
         abort_grace: float = ABORT_GRACE,
@@ -1817,19 +2237,22 @@ class ChatServer:
         try:
             url = self.server.start()
             self.api = OpenCodeSession(url, directory=self.worktree_path, auth=self.server.auth)
+            require_version(self.api.health().get("version"))
             self.pump = EventPump(
-                self.api, self.server.alive, name=f"opencode-chat-{self.chat_id}",
-                reset_on_connect=True,
+                self.api, self.server.alive, name=f"opencode-chat-{self.chat_id}"
             )  # fmt: skip
             self.pump.start()
             self._await_connected()
             if resume and self.api.get(resume) is not None:
                 self.session_id = self.api.use(resume)
                 self.resumed = True
-                with contextlib.suppress(httpx.HTTPError, OpenCodeError, ValueError):
+                try:
                     self._old_messages = {
                         str((m.get("info") or {}).get("id", "")) for m in self.api.messages()
                     }
+                except (httpx.HTTPError, OpenCodeError, ValueError) as exc:
+                    log.warning("opencode chat %s: earlier messages not read (%s)",
+                                self.chat_id, exc)  # fmt: skip
             else:
                 if resume:
                     log.warning("opencode chat %s: session %s not found; new session",
@@ -2019,7 +2442,7 @@ class ChatTurnStream:
                         break
                     continue
                 if isinstance(ev, Connected):  # the stream reconnected mid-turn
-                    if run.seen_busy and not self._still_busy(api, run.session_id):
+                    if run.seen_busy and run_ended(api, run.session_id):
                         break  # it went idle while no events arrived
                     continue
                 if self._stale(ev):
@@ -2055,14 +2478,6 @@ class ChatTurnStream:
         if isinstance(ev, (MessageEvent, TextEvent)):
             return ev.message_id in old
         return False
-
-    @staticmethod
-    def _still_busy(api: OpenCodeSession, sid: str) -> bool:
-        try:
-            st = api.status().get(sid) or {}
-        except (httpx.HTTPError, OpenCodeError, ValueError):
-            return True
-        return st.get("type") in ("busy", "retry")
 
     def _finish(self, api: OpenCodeSession, run: _Run, status: ChatTurnStatus | None) -> None:
         if self.result is not None:
@@ -2103,18 +2518,22 @@ CHAT_REJECT = "not permitted in a chat; ask the user in plain text instead"
 
 def _turn_final_text(api: OpenCodeSession, run: _Run) -> str:
     """The last assistant message of this turn (never an earlier turn's)."""
-    with contextlib.suppress(httpx.HTTPError, OpenCodeError, ValueError, KeyError):
-        for msg in reversed(api.messages()):
-            info = msg.get("info") or {}
-            if info.get("role") != "assistant" or str(info.get("id")) not in run.assistant:
-                continue
-            texts = [
-                str(p.get("text", ""))
-                for p in msg.get("parts") or []
-                if p.get("type") == "text" and not p.get("synthetic")
-            ]
-            if any(texts):
-                return "".join(texts).strip()
+    try:
+        stored = api.messages()
+    except (httpx.HTTPError, OpenCodeError, ValueError, KeyError) as exc:
+        log.warning("chat turn text not read from the server (%s); using the streamed text", exc)
+        stored = []
+    for msg in reversed(stored):
+        info = msg.get("info") or {}
+        if info.get("role") != "assistant" or str(info.get("id")) not in run.assistant:
+            continue
+        texts = [
+            str(p.get("text", ""))
+            for p in msg.get("parts") or []
+            if p.get("type") == "text" and not p.get("synthetic")
+        ]
+        if any(texts):
+            return "".join(texts).strip()
     for mid in reversed(list(run.assistant)):
         parts = [t for (m, _), t in run.texts.items() if m == mid]
         if any(parts):

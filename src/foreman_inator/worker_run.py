@@ -16,6 +16,7 @@ from __future__ import annotations
 import logging
 import signal
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -25,6 +26,7 @@ from foreman_inator.db.store import Store
 from foreman_inator.runner.worktree import WorktreeManager
 from foreman_inator.spend import Spend
 from foreman_inator.worker import Worker
+from foreman_inator.worker_opencode import OPENCODE_RECHECK_SECONDS
 
 log = logging.getLogger("foreman_inator.worker")
 
@@ -89,7 +91,7 @@ def install_signal_handlers(worker: Worker) -> dict[int, Any]:
     return old
 
 
-def warm_up_opencode(driver: Any, cfg: Config, proxy: Any) -> bool:
+def warm_up_opencode(driver: Any, cfg: Config, proxy: Any, *, wrong_version: Any = None) -> bool:
     """Start one ``opencode serve`` in a throwaway directory, open one session, stop it.
     OpenCode installs its plugins into the shared state directory on its first start;
     two first starts at once can race. Never raises: a failure is only logged (the
@@ -103,7 +105,12 @@ def warm_up_opencode(driver: Any, cfg: Config, proxy: Any) -> bool:
     import shutil
     import tempfile
 
-    from foreman_inator.runner.opencode import OpenCodeServer, OpenCodeSession, build_config
+    from foreman_inator.runner.opencode import (
+        OpenCodeServer,
+        OpenCodeSession,
+        build_config,
+        require_version,
+    )
 
     state = driver.state_root / "attempts" / f"warm-up-{secrets.token_hex(3)}"
     try:
@@ -123,6 +130,7 @@ def warm_up_opencode(driver: Any, cfg: Config, proxy: Any) -> bool:
                 url = server.start()
                 api = OpenCodeSession(url, directory=work, auth=server.auth)
                 try:
+                    require_version(api.health().get("version"))  # the running server
                     api.create("foreman-inator warm-up")
                 finally:
                     api.close()
@@ -132,6 +140,10 @@ def warm_up_opencode(driver: Any, cfg: Config, proxy: Any) -> bool:
         return True
     except Exception as exc:
         log.warning("opencode warm-up failed: %s: %s", type(exc).__name__, exc)
+        from foreman_inator.runner.opencode import WrongVersion
+
+        if isinstance(exc, WrongVersion) and wrong_version is not None:
+            wrong_version(str(exc))  # the caller pauses the worker (``worker_opencode``)
         return False
     finally:
         shutil.rmtree(state, ignore_errors=True)
@@ -168,7 +180,47 @@ def build_proxy_and_driver(cfg: Config, store: Store, spend: Spend) -> tuple[Any
     proxy = ModelProxy(
         cfg.proxy_models(), store=store, spend_hook=spend.hook, local_slots=slots
     ).start()
-    return proxy, OpenCodeDriver(extra_time=proxy.queue_wait)
+    return proxy, OpenCodeDriver(opencode_bin=cfg.opencode_bin, extra_time=proxy.queue_wait)
+
+
+def wait_for_opencode(
+    cfg: Config,
+    *,
+    once: bool = False,
+    sleep: Any = time.sleep,
+    problem_of: Any = None,
+    reload: Any = None,
+) -> Config | None:
+    """Hold the worker until the configured OpenCode is 2.5.x (``opencode_bin``), saying
+    once, clearly, what is wrong, instead of starting attempts that would each fail the
+    driver's version check and flag ticket after ticket. Looks again every
+    ``OPENCODE_RECHECK_SECONDS``, re-reading config.toml first (``reload``: a changed
+    ``opencode_bin`` applies without a restart; a config that cannot be read keeps the
+    one in hand). Returns the config to run with, or None: ``once`` (``fman run
+    --once``) reports and returns at once. A wrong version found later pauses the
+    running worker the same way (``worker_opencode``)."""
+    from foreman_inator.runner.opencode import default_opencode_bin, version_problem
+
+    check = problem_of or version_problem
+    said = None
+    while True:
+        exe = default_opencode_bin(cfg)
+        problem = check(exe)
+        if problem is None:
+            if said is not None:
+                log.info("OpenCode is now %s: starting work", exe)
+            return cfg
+        if problem != said:
+            log.error("worker paused, no attempts will start: %s", problem)
+            said = problem
+        if once:
+            return None
+        sleep(OPENCODE_RECHECK_SECONDS)
+        if reload is not None:
+            try:
+                cfg = reload()
+            except Exception as exc:  # a half-written config.toml: keep the one in hand
+                log.warning("config.toml not re-read while paused: %s", exc)
 
 
 def run_worker(*, once: bool = False) -> int:
@@ -210,9 +262,14 @@ def run_worker(*, once: bool = False) -> int:
         chat_monthly_usd=cfg.spend_caps.chat_monthly_usd,
         chat_turn_budget_usd=cfg.chat_turn_budget,
     )
+    ready = wait_for_opencode(cfg, once=once, reload=config_mod.load)
+    if ready is None:
+        return 1
+    cfg = ready
     proxy, driver = build_proxy_and_driver(cfg, store, spend)
+    wrong: list[str] = []
     if not once:
-        warm_up_opencode(driver, cfg, proxy)
+        warm_up_opencode(driver, cfg, proxy, wrong_version=wrong.append)
     worker = Worker(
         api=api,
         store=store,
@@ -229,6 +286,8 @@ def run_worker(*, once: bool = False) -> int:
         ollama_watch=ollama_watch_for(cfg),  # #52
     )
     worker.watch_config(paths.config_path())  # #73 (GH #62): reload on change
+    for problem in wrong:  # the warm-up's server was not 2.5.x: hold work, re-check later
+        worker.pause_for_opencode(problem)
     old = install_signal_handlers(worker)
     try:
         worker.recover()

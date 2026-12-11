@@ -37,6 +37,7 @@ import base64
 import contextlib
 import fcntl
 import functools
+import logging
 import os
 import re
 import shutil
@@ -257,6 +258,9 @@ def _redact(text: str, token: str | None) -> str:
     return text
 
 
+log = logging.getLogger(__name__)
+
+
 def _git(
     args: Sequence[str],
     *,
@@ -292,6 +296,33 @@ def _git(
         msg = f"git {' '.join(args[:2])} failed ({proc.returncode}): {detail}"
         raise WorktreeError(_redact(msg, token))
     return proc
+
+
+def clear_index_skips(path: Path | str, env: Mapping[str, str] | None = None) -> list[str]:
+    """Clear every assume-unchanged and skip-worktree bit in ``path``'s index before
+    staging, so nothing changed in the worktree can stay out of a commit: not a bit the
+    writer set itself (``git update-index --assume-unchanged``) to keep a change out of
+    the commit the checks verified, nor one any tool left behind. Returns the paths it
+    cleared. ``env`` picks another index (``GIT_INDEX_FILE``), as ``_diff`` does."""
+    out = _git(["ls-files", "-v", "-z"], cwd=path, env=env, check=False).stdout
+    assumed, skipped = [], []
+    for entry in out.split("\0"):
+        if len(entry) < 3:
+            continue
+        tag, name = entry[0], entry[2:]
+        if tag.islower():
+            assumed.append(name)
+        if tag.upper() == "S":
+            skipped.append(name)
+    if assumed:
+        _git(["update-index", "--no-assume-unchanged", "--", *assumed], cwd=path, env=env,
+             check=False)  # fmt: skip
+    if skipped:
+        _git(["update-index", "--no-skip-worktree", "--", *skipped], cwd=path, env=env,
+             check=False)  # fmt: skip
+    if (assumed or skipped) and env is None:
+        log.warning("cleared git index bits before committing: %s", ", ".join(assumed + skipped))
+    return assumed + skipped
 
 
 def _validate_clone_url(url: str) -> None:
@@ -336,6 +367,9 @@ class Worktree:
                 # made a same-size edit in that second invisible (CI, whole-second git).
                 shutil.copy2(git_index, index)
             env = {"GIT_INDEX_FILE": str(index)}
+            # the copy keeps any assume-unchanged / skip-worktree bit, which would hide
+            # that file's change from the checks and review while the commit has it
+            clear_index_skips(self.path, env)
             _git(["add", "-A"], cwd=self.path, env=env)
             return _git(
                 ["diff", "--cached", "--no-renames", "--no-color", *args, self.base_sha],
@@ -346,6 +380,62 @@ class Worktree:
     def changed_files(self) -> list[str]:
         """Paths changed against the base commit (renames listed as delete + add)."""
         return sorted(p for p in self._diff(["--name-only", "-z"]).split("\0") if p)
+
+    def snapshot(self, ref: str) -> str:
+        """Record the whole worktree (committed, uncommitted and untracked, not ignored
+        files) as a commit on ``ref`` in the mirror, touching neither the branch nor the
+        index; returns its SHA. A chat takes one before each turn: a tool that deletes
+        the worktree mid-turn (``opencode_worktree_remove``, which the stop rule can be
+        too late for) then costs at most that turn's edits. Recover with ``git -C
+        <mirror> checkout <ref> -- .`` in a fresh checkout, or ``git archive <ref>``."""
+        git_index = Path(_git(["rev-parse", "--git-path", "index"], cwd=self.path).stdout.strip())
+        if not git_index.is_absolute():
+            git_index = self.path / git_index
+        with tempfile.TemporaryDirectory(prefix="fman-snap-") as tmp:
+            index = Path(tmp) / "index"
+            if git_index.exists():
+                shutil.copy2(git_index, index)
+            env = {"GIT_INDEX_FILE": str(index)}
+            clear_index_skips(self.path, env)
+            _git(["add", "-A"], cwd=self.path, env=env)
+            tree = _git(["write-tree"], cwd=self.path, env=env).stdout.strip()
+        ident = self.mirror.identity
+        env = {"GIT_AUTHOR_NAME": ident.name, "GIT_AUTHOR_EMAIL": ident.email,
+               "GIT_COMMITTER_NAME": ident.name, "GIT_COMMITTER_EMAIL": ident.email}  # fmt: skip
+        sha = _git(["commit-tree", tree, "-p", self.head_sha(), "-m", f"snapshot {ref}"],
+                   cwd=self.path, env=env).stdout.strip()  # fmt: skip
+        _git(["update-ref", ref, sha], cwd=self.path)
+        return sha
+
+    def restore_instruction_files(self) -> list[str]:
+        """Undo every change to a nested ``AGENTS.md`` / ``CLAUDE.md`` (any case, below
+        the root) against the base: a changed or deleted one is checked out from the base,
+        an added one (written blind, or brought in inside a moved folder or a package) is
+        removed. Returns the paths it undid.
+
+        For a sandboxed writer such a change is never legitimate: it cannot read those
+        files, and a ticket that owns one is refused before the run
+        (``worker_attempt.instruction_file_refusal``). Committed, it would reach later
+        writers through the repo's conventions. Undoing it, rather than failing the
+        attempt, keeps the rest of the work."""
+        from foreman_inator.runner.sandbox import nested_instruction_files
+
+        clear_index_skips(self.path)
+        undone = nested_instruction_files(self.changed_files())
+        for rel in undone:
+            in_base = _git(["cat-file", "-e", f"{self.base_sha}:{rel}"], cwd=self.path,
+                           check=False).returncode == 0  # fmt: skip
+            if in_base:
+                _git(["checkout", self.base_sha, "--", rel], cwd=self.path, check=False)
+                continue
+            target = self.path / rel
+            if target.is_symlink() or target.is_file():
+                target.unlink()
+            _git(["rm", "-q", "--cached", "--ignore-unmatch", "--", rel], cwd=self.path,
+                 check=False)  # fmt: skip
+        if undone:
+            log.warning("undid changes to nested instruction files: %s", ", ".join(undone))
+        return undone
 
     def diff_stats(self) -> DiffStats:
         files: list[str] = []
@@ -383,6 +473,7 @@ class Worktree:
                 f"refusing to commit: HEAD is {current or 'detached'!r}, expected {self.branch!r}"
             )
         check_branch(current)
+        clear_index_skips(self.path)
         _git(["add", "-A"], cwd=self.path)
         if _git(["diff", "--cached", "--quiet"], cwd=self.path, check=False).returncode == 0:
             return None
@@ -425,6 +516,10 @@ class Worktree:
         self.mirror._remove_path(self.path)
         if delete_branch and self.branch and self.branch.startswith(BRANCH_PREFIX):
             self.mirror._delete_local_branch(self.branch)
+            if self.branch.startswith("fman/chat/") and self.mirror._mirror_ok():
+                # the chat's pre-turn snapshot (``snapshot``) goes with its branch
+                ref = "refs/fman/chat-snapshots/" + self.branch.rsplit("/", 1)[-1]
+                _git(["update-ref", "-d", ref], cwd=self.mirror.mirror_path, check=False)
         self._removed = True
 
 
@@ -667,6 +762,7 @@ class RepoMirror:
             "GIT_COMMITTER_NAME": ident.name,
             "GIT_COMMITTER_EMAIL": ident.email,
         }
+        clear_index_skips(path)
         merge = _git(["merge", "--squash", "-q", start_sha], cwd=path, env=env, check=False)
         if merge.returncode != 0:
             _git(["reset", "-q", "--hard", base_sha], cwd=path, check=False)

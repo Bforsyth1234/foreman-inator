@@ -28,8 +28,9 @@ MIN_GIT = (2, 31)
 
 INSTALL_HINTS = {
     "git": "xcode-select --install   (or: brew install git)",
-    "opencode": "curl -fsSL https://opencode.ai/v2/install | bash   "
-    "(or: brew install anomalyco/tap/opencode-v2)",
+    "opencode": "brew install anomalyco/tap/opencode-v2   "
+    "(or: curl -fsSL https://opencode.ai/v2/install | bash; then `opencode --version` "
+    "should print 2.5.x)",
     "ollama": "brew install ollama   (or the app from https://ollama.com/download)",
 }
 
@@ -85,31 +86,37 @@ def check_tool(name: str, *, run: Runner = _run, which: Which = shutil.which) ->
     return Check(name, True, detail)
 
 
-def check_opencode(*, run: Runner = _run, which: Which = shutil.which) -> Check:
-    """``check_tool`` for OpenCode, plus a warning when the version is not the line the
-    driver was written and verified against (``runner.opencode.OPENCODE_VERSION``): the
-    config schema, HTTP API and context compaction it relies on are 1.18.x internals,
-    and OpenCode 2 changes all three."""
-    from foreman_inator.runner.opencode import OPENCODE_VERSION
+def check_opencode(
+    *, run: Runner = _run, which: Which = shutil.which, cfg: Config | None = None
+) -> Check:
+    """OpenCode 2.5.x, which the driver requires (``runner.opencode.OPENCODE_LINE``: its
+    ``/api`` HTTP API, v2 events, native config and compaction). Any other version is
+    MISSING with the install command: the driver refuses it at start too. The binary is
+    ``opencode_bin`` from config.toml (the same one the worker runs), else ``opencode``
+    on PATH; the report names it."""
+    from foreman_inator.runner.opencode import OPENCODE_LINE, default_opencode_bin
 
-    found = check_tool("opencode", run=run, which=which)
-    if not found.ok:
-        return found
-    m = re.search(r"(\d+)\.(\d+)\.(\d+)", found.detail)
-    line = ".".join(OPENCODE_VERSION.split(".")[:2])
-    if m is None or f"{m.group(1)}.{m.group(2)}" != line:
-        shown = m.group(0) if m else found.detail
+    exe = default_opencode_bin(cfg)
+    path = which(exe)
+    if not path:
+        return Check("opencode", False, f"{exe} not found", INSTALL_HINTS["opencode"])
+    try:
+        out = run([exe, "--version"]).strip().splitlines()
+    except (OSError, subprocess.SubprocessError) as exc:
+        return Check(
+            "opencode", False, f"`{exe} --version` failed: {exc}", INSTALL_HINTS["opencode"]
+        )
+    detail = out[0] if out else path
+    m = re.search(r"(\d+)\.(\d+)\.(\d+)", detail)
+    if m is None or f"{m.group(1)}.{m.group(2)}" != OPENCODE_LINE:
+        shown = m.group(0) if m else detail
         return Check(
             "opencode",
-            True,
-            found.detail,
-            warning=(
-                f"foreman-inator is built and tested against OpenCode {OPENCODE_VERSION} "
-                f"(the {line}.x line), not {shown}: writer attempts may fail or skip "
-                "context compaction. Install OpenCode " + OPENCODE_VERSION + "."
-            ),
+            False,
+            f"{shown} found; foreman-inator needs OpenCode {OPENCODE_LINE}.x",
+            INSTALL_HINTS["opencode"],
         )
-    return found
+    return Check("opencode", True, f"{m.group(0)} ({path})")
 
 
 def ollama_host(base_url: str) -> str:
@@ -187,7 +194,7 @@ def check_all(
 ) -> list[Check]:
     checks = [
         check_git(run=run, which=which),
-        check_opencode(run=run, which=which),
+        check_opencode(run=run, which=which, cfg=cfg),
         check_tool("ollama", run=run, which=which),
     ]
     return checks + check_models(cfg, transport=transport)

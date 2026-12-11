@@ -173,6 +173,7 @@ class RecordingDriver:
         self.inner = inner
         self.prompts: list[str] = []
         self.rules: list[str | None] = []  # the writer_rules each run was given
+        self.compaction: list[bool] = []  # whether each run may compact
         self.endpoints: list[str] = []
         self.crash_next = False
         self.in_flight = 0
@@ -181,9 +182,18 @@ class RecordingDriver:
         self.gate: threading.Event | None = None  # when set: each run waits for it
         self._lock = threading.Lock()
 
+    @property
+    def opencode_bin(self) -> str:  # the binary the wrapped driver runs
+        return self.inner.opencode_bin
+
+    @opencode_bin.setter
+    def opencode_bin(self, value: str) -> None:
+        self.inner.opencode_bin = value
+
     def run(self, **kw: Any) -> Any:
         self.prompts.append(kw["prompt"])
         self.rules.append(kw.get("writer_rules"))
+        self.compaction.append(kw.get("compaction", True))
         self.endpoints.append(kw["endpoint"].name)
         if self.crash_next:
             self.crash_next = False
@@ -207,9 +217,9 @@ def proxy_call() -> dict[str, Any]:
     OpenCode would (its provider baseURL is in OPENCODE_CONFIG)."""
     code = (
         "import json,os,urllib.request as u;"
-        "c=json.load(open(os.environ['OPENCODE_CONFIG']))['provider']['fman'];"
+        "c=json.load(open(os.environ['OPENCODE_CONFIG']))['providers']['fman'];"
         "m=list(c['models'])[0];"
-        "r=u.Request(c['options']['baseURL']+'/chat/completions',"
+        "r=u.Request(c['settings']['baseURL']+'/chat/completions',"
         "data=json.dumps({'model':m,'messages':[{'role':'user','content':'hi'}]}).encode(),"
         "headers={'Content-Type':'application/json'});"
         "print(u.urlopen(r).read()[:40])"
@@ -261,6 +271,7 @@ class Env:
         git("init", "-q", "-b", "main", cwd=seed)
         files = {"README.md": "# widgets\n", "status.txt": "fail\n", **(seed_files or {})}
         for name, text in files.items():
+            (seed / name).parent.mkdir(parents=True, exist_ok=True)
             (seed / name).write_text(text)
         git("add", "-A", cwd=seed)
         git("commit", "-q", "-m", "seed", cwd=seed)

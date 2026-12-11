@@ -382,3 +382,23 @@ def test_fork_roles() -> None:
     assert not replay.is_fork_role("fork_0") and not replay.is_fork_role("review")
     with pytest.raises(ValueError):
         replay.fork_role(0)
+
+
+def test_old_recordings_tool_names_read_as_the_2_5_names() -> None:
+    """A recording made on OpenCode 1.18 says ``bash``/``task``; the forked writer runs on
+    2.5, where they are ``shell``/``subagent``, and its edits name ``path``, not
+    ``filePath``: both replay (``apply_edit``) and both read the same in the summary."""
+    tool_row = {"kind": "tool", "name": "bash", "input": {"command": "pytest -q"},
+                "content": "1 passed"}  # fmt: skip
+    assert fork.step_line(3, tool_row) == "step 3: shell pytest -q: 1 passed"
+    llm_row = {"kind": "llm", "text": "run it", "tool_calls": [{"name": "task"}, {"name": "read"}]}
+    assert fork.step_line(4, llm_row) == "step 4: model: run it [calls subagent, read]"
+
+
+def test_a_2_5_relative_path_edit_replays(tmp_path: Path) -> None:
+    root = tmp_path / "wt"
+    root.mkdir()
+    out = fork.apply_edit(
+        root, None, fork.RecordedEdit(5, "write", {"path": "pkg/new.py", "content": "x = 1\n"})
+    )
+    assert out.applied and (root / "pkg/new.py").read_text() == "x = 1\n"
