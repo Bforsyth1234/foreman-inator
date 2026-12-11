@@ -79,6 +79,7 @@ class ChatManager(_HooksMixin, _LifecycleMixin, _TurnsMixin, _CommandsMixin, _Cl
         locks: Any = None,
         server_factory: ServerFactory | None = None,
         sandbox_ready: Callable[[], str | None] | None = None,
+        opencode_ready: Callable[[], str | None] | None = None,
         writer_policy: Callable[[int, Path], Any] | None = None,
         verifier: Callable[[ChatSession, Any], VerifyOutcome] | None = None,
         push: Callable[[Any, str | None], None] | None = None,
@@ -119,6 +120,11 @@ class ChatManager(_HooksMixin, _LifecycleMixin, _TurnsMixin, _CommandsMixin, _Cl
         self.locks = locks if locks is not None else Locks(store)
         self._server_factory = server_factory or self._default_server
         self._sandbox_ready = sandbox_ready or self._default_sandbox_ready
+        # the installed OpenCode is checked only for the real server (a given factory
+        # brings its own); a wrong version refuses the chat before anything is created
+        self._opencode_ready = opencode_ready or (
+            self._default_opencode_ready if server_factory is None else (lambda: None)
+        )
         self._writer_policy = writer_policy or self._default_writer_policy
         self._verifier = verifier or self._default_verify
         self._push = push or (lambda wt, token: wt.push(token))
@@ -177,12 +183,17 @@ class ChatManager(_HooksMixin, _LifecycleMixin, _TurnsMixin, _CommandsMixin, _Cl
             chat_id=session_id,
             config=config,
             state_dir=state_dir,
-            shared_dir=self.home / "opencode" / "shared",
+            shared_dir=self.home / oc.STATE_DIR / "shared",
+            opencode_bin=getattr(self.config, "opencode_bin", None),
             turn_timeout=float(getattr(self.config, "writer_timeout_seconds", oc.DEFAULT_TIMEOUT)),
             sandbox=sandbox,
             network=network,
             extra_time=extra_time,
         )
+
+    def _default_opencode_ready(self) -> str | None:
+        """Why the configured OpenCode cannot run a chat (not 2.5.x, missing), or None."""
+        return oc.version_problem(oc.default_opencode_bin(self.config))
 
     def _default_sandbox_ready(self) -> str | None:
         """As ``worker_sandbox.sandbox_ready``: None when a launch may go ahead (7g)."""

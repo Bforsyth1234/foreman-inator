@@ -188,6 +188,9 @@ def test_experiment_run_driver_gets_the_proxy_queue_wait(
 ) -> None:
     from foreman_inator import paths
 
+    # the installed OpenCode's version is not this test's subject (and differs by machine)
+    monkeypatch.setattr("foreman_inator.worker_experiments._require_opencode", lambda cfg: None)
+
     Store(paths.db_path()).close()
     proxy = SimpleNamespace(queue_wait=lambda attempt_id: 0.0, stop=lambda: None)
     made: list[dict[str, Any]] = []
@@ -197,7 +200,7 @@ def test_experiment_run_driver_gets_the_proxy_queue_wait(
     )
     monkeypatch.setattr(wx, "run_all", lambda env, echo: None)
     assert wx.run_command(role=None, challenger=None, all_=True, echo=lambda s: None) == 0
-    assert made == [{"extra_time": proxy.queue_wait}]
+    assert made == [{"opencode_bin": None, "extra_time": proxy.queue_wait}]
 
 
 # --------------------------------------------------------------------------- #51

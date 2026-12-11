@@ -31,10 +31,16 @@ Terms used below:
 | Cloud API keys | Tier 2 and 3 writers and the AI reviewer | a Z.ai GLM key and an Anthropic API key |
 
 The install commands for git, OpenCode and Ollama are the ones `fman setup`
-prints when a tool is missing. The OpenCode driver was built and smoke-tested
-against OpenCode 1.18.7. **Not yet checked live:** whether the version the
-`opencode-v2` install command gives you still accepts the configuration the
-driver writes (todo #52 notes that OpenCode's docs now show a newer schema).
+prints when a tool is missing. The worker needs **OpenCode 2.5.x** (built and
+checked against 2.5.0): `fman setup` reports any other version as missing, and
+the worker waits, with one log line saying why, until it is 2.5.x. To run a
+different OpenCode binary than the `opencode` on your PATH (a side-by-side
+install), set `opencode_bin = "/path/to/opencode"` in `config.toml`: the
+worker (launchd's included), chats, `fman setup` and `fman status` all use
+that one setting, and `fman status` shows the binary and its version. OpenCode
+2.5 keeps its own state under `~/.foreman-inator/opencode-v2`; the 1.18 state
+under `~/.foreman-inator/opencode` is left as it was, and chats started before
+the switch cannot be resumed (a chat says so and starts a new session).
 
 SPEC.md notes that Inkling 2 Mini needs Ollama 0.40.17 or newer and is about
 20 GB. Start Ollama before running setup, so setup can see which models are

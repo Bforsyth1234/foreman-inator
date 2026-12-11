@@ -184,7 +184,11 @@ def fake_run(outputs: dict[str, str]):
 
 
 TOOLS = {"git": "/usr/bin/git", "opencode": "/opt/bin/opencode", "ollama": "/opt/bin/ollama"}
-TOOL_OUT = {"git": "git version 2.50.1 (Apple Git-155)\n", "opencode": "1.2.3\n", "ollama": "0.9\n"}
+TOOL_OUT = {
+    "git": "git version 2.50.1 (Apple Git-155)\n",
+    "opencode": "opencode v2.5.0\n",
+    "ollama": "0.9\n",
+}
 
 
 def _fman(tmp_path: Path) -> Path:

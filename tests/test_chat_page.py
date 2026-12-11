@@ -583,11 +583,12 @@ def test_real_server_the_users_message_is_not_echoed_as_a_model_block(
     assert post(c, "/chat/1/send", {"text": "hello"}).status_code == 303
     turn = mgr.wait_turn(1, 60)
     assert turn is not None and turn.status == "finished"
-    spoken = [("user", "hello"), ("text", answer)]
     live = [
         (e.type, e.data.get("text")) for e in mgr.events(1, timeout=0) if e.type in ("user", "text")
     ]
-    assert live == spoken
+    # OpenCode 2.5 streams the answer in pieces: one user block, then only model text
+    assert live[0] == ("user", "hello") and all(k == "text" for k, _ in live[1:])
+    assert "".join(t for _, t in live[1:]) == answer
     page = c.get("/chat/1").text
     assert page.count('<div class="msg you">') == 1
     assert page.count('<div class="msg reply">') == 1
@@ -598,4 +599,4 @@ def test_real_server_the_users_message_is_not_echoed_as_a_model_block(
         for f in frames(c.get("/chat/1/events").text)
         if f["event"] in ("user", "text")
     ]
-    assert stream == spoken
+    assert stream == live

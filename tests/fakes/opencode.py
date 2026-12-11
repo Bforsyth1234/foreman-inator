@@ -1,4 +1,8 @@
-"""A scripted stand-in for `opencode serve` (OpenCode 1.18.7's classic HTTP API).
+"""A scripted stand-in for `opencode serve` (OpenCode 2.5's `/api` HTTP API and v2 events).
+
+Shapes copied from a real 2.5.0 server (its `GET /openapi.json` and the requests, events
+and stored messages it produced with a fake model, 2026-12-10); see
+`runner.opencode.EventParser` and `OpenCodeSession` for the list.
 
 Stdlib only, so it also runs as a separate process. Three ways to use it:
 
@@ -20,33 +24,35 @@ Stdlib only, so it also runs as a separate process. Three ways to use it:
    worker's diff, verify and PR steps see real changes.
 
 A script is a list of steps run in order after the prompt arrives, then the session
-finishes (assistant message completed with `tokens_in`/`tokens_out`, `session.idle`):
+finishes (`session.step.ended` with `tokens_in`/`tokens_out`, then
+`session.execution.succeeded`):
 
     say(text)                         assistant text part
     edit(path, content)               writes the file (tool "write" if new, else "edit")
     read(path)                        tool "read" with the file's content
-    bash(command)                     runs it in the directory, tool "bash" with its output
+    bash(command)                     runs it in the directory, tool "shell" with its output
     tool(name, input, output, error)  any tool part; error=... makes it a failed call
     ask_permission(permission, patterns)   emits permission.asked, waits for a reply
-    ask_question()                    emits question.asked, waits for reply/reject
+    ask_question()                    a no-op: 2.5 asks through forms and the driver denies
+                                      the question tool
     sleep(seconds)
     hang()                            blocks until the session is aborted (forever if
                                       Script(ignore_abort=True))
-    fail(message)                     session.error (UnknownError), then idle
+    fail(message)                     session.execution.failed (provider.error)
+    compact(summary="...", fail=False) a compaction: session.compaction.started, then
+                                      .ended (or .failed and the run fails)
     crash(code)                       the process exits at once (out-of-process only)
     spawn_child()                     starts `sleep 600` in the server's process group
 
 Setup failures (#53), as `Script` fields rather than steps (they happen before a prompt):
-`session_status=500` makes `POST /session` fail with that status, `prompt_status=500`
-makes `POST /session/<id>/prompt_async` fail, `startup_exit=4` makes the fake binary exit
+`session_status=500` makes `POST /api/session` fail with that status, `prompt_status=500`
+makes `POST /api/session/<id>/prompt` fail, `startup_exit=4` makes the fake binary exit
 before it listens; `fail_launches=N` limits any of them to the first N server launches
 (0: every launch), so a test can fail once and then succeed.
 
-The user's message (#86, GH #93): as the real server does, a prompt first publishes the
-*user* message's `message.updated` (role "user") and then its text part (the prompt
-itself) over `message.part.updated`, before the assistant message's. A `Script` with
-`part_before_role=True` swaps those two, for a consumer that holds a part until its
-message's role is known.
+2.5 publishes no text event for the user's message (only `session.inbox.delivered`); a
+`Script` with `part_before_role=True` sends the model's first text before its
+`session.step.started`, for a consumer that holds a part until its message's role is known.
 """
 
 from __future__ import annotations
@@ -68,7 +74,9 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "1.18.7"
+VERSION = "2.5.0"
+#: What a real 2.5.0 server offered under the driver's permissions (2026-12-10).
+OFFERED = ("edit", "glob", "grep", "opencode_worktree_remove", "read", "shell", "subagent", "write")
 
 # --------------------------------------------------------------------------- script
 
@@ -90,9 +98,17 @@ def bash(command: str) -> dict[str, Any]:
 
 
 def tool(
-    name: str, input: dict[str, Any] | None = None, output: str = "", error: str | None = None
+    name: str,
+    input: dict[str, Any] | None = None,
+    output: str = "",
+    error: str | None = None,
+    *,
+    effect: str | None = None,
 ) -> dict[str, Any]:
-    return {"op": "tool", "name": name, "input": input or {}, "output": output, "error": error}
+    """A tool call. ``effect``: a shell command run in the directory BEFORE the call's
+    events go out, as when a real tool finishes before the worker's abort lands."""
+    return {"op": "tool", "name": name, "input": input or {}, "output": output, "error": error,
+            "effect": effect}  # fmt: skip
 
 
 def ask_permission(permission: str = "bash", patterns: list[str] | None = None) -> dict[str, Any]:
@@ -123,6 +139,16 @@ def spawn_child() -> dict[str, Any]:
     return {"op": "spawn_child"}
 
 
+def drop_stream() -> dict[str, Any]:
+    """Close every open event stream once (the client reconnects); events sent while it
+    is away are lost, as on a real dropped connection."""
+    return {"op": "drop_stream"}
+
+
+def compact(summary: str = "## Objective\n- (fake)", *, fail: bool = False) -> dict[str, Any]:
+    return {"op": "compact", "summary": summary, "fail": fail}
+
+
 @dataclass
 class Script:
     steps: list[dict[str, Any]] = field(default_factory=list)
@@ -135,6 +161,15 @@ class Script:
     startup_exit: int | None = None  # #53: the binary exits with this code before listening
     fail_launches: int = 0  # #53: the failures above only on the first N launches (0: all)
     part_before_role: bool = False
+    #: The tool names the fake reports in a session's raw context (what a real 2.5.0
+    #: server offers under the driver's config, plus ``opencode_worktree_remove``).
+    offered_tools: list[str] = field(default_factory=lambda: list(OFFERED))
+    version: str = VERSION  # what ``GET /api/info`` reports
+    text_deltas: bool = True  # stream half the text as a delta before text.ended
+    #: ``GET /api/session/active`` leaves running sessions out of its first N answers (a
+    #: momentary gap), or answers ``active_status`` (an error) to every read when set.
+    active_misses: int = 0
+    active_status: int = 0
 
     def to_json(self) -> str:
         return json.dumps(asdict(self))
@@ -156,16 +191,17 @@ def _now_ms() -> int:
 
 
 class _Session:
-    def __init__(self, sid: str, directory: str, title: str):
+    def __init__(self, sid: str, directory: str, model: dict[str, Any] | None):
         self.id = sid
         self.info = {
             "id": sid,
-            "slug": "fake",
             "projectID": "global",
-            "directory": directory,
-            "title": title,
-            "version": VERSION,
+            "agent": "build",
+            "model": model,
+            "cost": 0,
+            "tokens": {"input": 0, "output": 0, "reasoning": 0, "cache": {"read": 0, "write": 0}},
             "time": {"created": _now_ms(), "updated": _now_ms()},
+            "location": {"directory": directory},
         }
         self.messages: list[dict[str, Any]] = []
         self.abort = threading.Event()
@@ -213,6 +249,7 @@ class FakeOpenCodeServer:
         self._waiters: dict[str, threading.Event] = {}
         self._subs: list[queue.Queue[dict[str, Any] | None]] = []
         self._lock = threading.Lock()
+        self.active_misses_left = script.active_misses
         self._stopping = threading.Event()
         self._httpd: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
@@ -226,7 +263,7 @@ class FakeOpenCodeServer:
 
     @property
     def aborted(self) -> bool:
-        return any(c["path"].endswith("/abort") for c in self.calls)
+        return any(c["path"].endswith("/interrupt") for c in self.calls)
 
     # ------------------------------------------------------------------ lifecycle
 
@@ -254,8 +291,8 @@ class FakeOpenCodeServer:
 
     # ------------------------------------------------------------------ events
 
-    def emit(self, type_: str, properties: dict[str, Any]) -> None:
-        ev = {"id": _id("evt"), "type": type_, "properties": properties}
+    def emit(self, type_: str, data: dict[str, Any]) -> None:
+        ev = {"id": _id("evt"), "created": _now_ms(), "type": type_, "data": data}
         with self._lock:
             for q in self._subs:
                 q.put(ev)
@@ -264,7 +301,7 @@ class FakeOpenCodeServer:
         q: queue.Queue[dict[str, Any] | None] = queue.Queue()
         with self._lock:
             self._subs.append(q)
-        q.put({"id": _id("evt"), "type": "server.connected", "properties": {}})
+        q.put({"id": _id("evt"), "type": "server.connected", "data": {"stream": _id("st")}})
         return q
 
     def unsubscribe(self, q: queue.Queue[dict[str, Any] | None]) -> None:
@@ -281,17 +318,25 @@ class FakeOpenCodeServer:
     # ------------------------------------------------------------------ handlers
 
     def create_session(self, body: dict[str, Any]) -> dict[str, Any]:
-        s = _Session(_id("ses"), self.directory, body.get("title") or "session")
+        s = _Session(_id("ses"), self.directory, body.get("model"))
         self.sessions[s.id] = s
-        self.emit("session.created", {"sessionID": s.id, "info": s.info})
-        self.emit("session.status", {"sessionID": s.id, "status": {"type": "idle"}})
-        self.emit("session.idle", {"sessionID": s.id})
+        self.emit("session.created", {"sessionID": s.id, "model": body.get("model")})
         return s.info
 
-    def prompt(self, sid: str, body: dict[str, Any]) -> None:
+    def set_model(self, sid: str, body: dict[str, Any]) -> None:
         s = self.sessions[sid]
-        text = "".join(p.get("text", "") for p in body.get("parts", []))
-        threading.Thread(target=self._run, args=(s, text, body), daemon=True).start()
+        s.info["model"] = body.get("model")
+        s.messages.append({"id": _id("msg"), "type": "model-switched", "model": body.get("model")})
+
+    def prompt(self, sid: str, body: dict[str, Any]) -> dict[str, Any]:
+        s = self.sessions[sid]
+        inbox = _id("msg")
+        threading.Thread(
+            target=self._run, args=(s, body.get("text", ""), inbox), daemon=True
+        ).start()
+        payload = {"text": body.get("text", "")}
+        return {"id": inbox, "sessionID": sid, "type": "user", "delivery": "steer",
+                "payload": payload, "time": {"created": _now_ms()}}  # fmt: skip
 
     def abort(self, sid: str) -> bool:
         s = self.sessions.get(sid)
@@ -308,40 +353,7 @@ class FakeOpenCodeServer:
             ev.set()
         return True
 
-    def reply_question(self, rid: str, answer: str) -> bool:
-        self.question_replies[rid] = answer
-        ev = self._waiters.get(rid)
-        if ev:
-            ev.set()
-        return True
-
     # ------------------------------------------------------------------ the scripted run
-
-    def _message(
-        self, s: _Session, role: str, announce: bool = True, **extra: Any
-    ) -> dict[str, Any]:
-        info = {
-            "id": _id("msg"),
-            "sessionID": s.id,
-            "role": role,
-            "time": {"created": _now_ms()},
-            **extra,
-        }
-        msg = {"info": info, "parts": []}
-        s.messages.append(msg)
-        if announce:
-            self.emit("message.updated", {"sessionID": s.id, "info": info})
-        return msg
-
-    def _part(self, s: _Session, msg: dict[str, Any], part: dict[str, Any]) -> None:
-        part = {"sessionID": s.id, "messageID": msg["info"]["id"], **part}
-        for i, old in enumerate(msg["parts"]):
-            if old["id"] == part["id"]:
-                msg["parts"][i] = part
-                break
-        else:
-            msg["parts"].append(part)
-        self.emit("message.part.updated", {"sessionID": s.id, "part": part, "time": _now_ms()})
 
     def _tool(
         self,
@@ -352,25 +364,21 @@ class FakeOpenCodeServer:
         output: str,
         error: str | None = None,
     ) -> None:
-        pid, call = _id("prt"), _id("call")
-        base = {"id": pid, "type": "tool", "callID": call, "tool": name}
-        start = _now_ms()
-        self._part(s, msg, {**base, "state": {"status": "pending", "input": {}, "raw": ""}})
-        running = {"status": "running", "input": input, "time": {"start": start}}
-        self._part(s, msg, {**base, "state": running})
-        t = {"start": start, "end": _now_ms()}
+        call = _id("call")
+        base = {"sessionID": s.id, "assistantMessageID": msg["id"], "id": call}
+        self.emit("session.tool.input.started", {**base, "name": name})
+        self.emit("session.tool.input.ended", {**base, "text": json.dumps(input)})
+        self.emit("session.tool.called", {**base, "input": input, "executed": False})
+        part: dict[str, Any] = {"type": "tool", "id": call, "name": name}
         if error is None:
-            state = {
-                "status": "completed",
-                "input": input,
-                "output": output,
-                "title": name,
-                "metadata": {},
-                "time": t,
-            }
+            content = [{"type": "text", "text": output}]
+            self.emit("session.tool.success", {**base, "content": content, "metadata": {}})
+            part["state"] = {"status": "completed", "input": input, "content": content}
         else:
-            state = {"status": "error", "input": input, "error": error, "time": t}
-        self._part(s, msg, {**base, "state": state})
+            err = {"type": "tool.execution", "message": error}
+            self.emit("session.tool.failed", {**base, "error": err})
+            part["state"] = {"status": "error", "input": input, "error": err}
+        msg["content"].append(part)
 
     def _wait(self, s: _Session, rid: str, seconds: float = 30.0) -> None:
         ev = threading.Event()
@@ -379,57 +387,59 @@ class FakeOpenCodeServer:
         while time.monotonic() < end and not ev.is_set() and not s.abort.is_set():
             ev.wait(0.05)
 
-    def _run(self, s: _Session, prompt_text: str, body: dict[str, Any]) -> None:
+    def _run(self, s: _Session, prompt_text: str, inbox: str) -> None:
         s.busy = True
-        late = self.script.part_before_role
-        user = self._message(
-            s, "user", announce=not late, agent=body.get("agent"), model=body.get("model")
-        )
-        self._part(s, user, {"id": _id("prt"), "type": "text", "text": prompt_text})
-        if late:
-            self.emit("message.updated", {"sessionID": s.id, "info": user["info"]})
-        self.emit("session.status", {"sessionID": s.id, "status": {"type": "busy"}})
-        model = body.get("model") or {}
-        asst = self._message(
-            s,
-            "assistant",
-            parentID=user["info"]["id"],
-            modelID=model.get("modelID", ""),
-            providerID=model.get("providerID", ""),
-            mode="build",
-            agent="build",
-            path={"cwd": self.directory, "root": self.directory},
-            cost=0,
-            tokens={"input": 0, "output": 0, "reasoning": 0, "cache": {"read": 0, "write": 0}},
-        )
+        s.abort.clear()
+        s.messages.append({"id": inbox, "type": "user", "text": prompt_text,
+                           "time": {"created": _now_ms()}})  # fmt: skip
+        self.emit("session.inbox.delivered", {"sessionID": s.id, "inboxID": inbox})
+        self.emit("session.execution.started", {"sessionID": s.id})
+        asst = {"id": _id("msg"), "type": "assistant", "agent": "build", "model": s.info["model"],
+                "content": [], "time": {"created": _now_ms()}}  # fmt: skip
+        s.messages.append(asst)
+        steps = list(self.script.steps)
+        if self.script.part_before_role and steps and steps[0]["op"] == "say":
+            self._say(s, asst, steps.pop(0)["text"])
+            self.emit("session.step.started", {"sessionID": s.id, "assistantMessageID": asst["id"]})
+        else:
+            self.emit("session.step.started", {"sessionID": s.id, "assistantMessageID": asst["id"]})
         error: dict[str, Any] | None = None
         try:
-            for step in self.script.steps:
+            for step in steps:
                 if s.abort.is_set():
                     break
                 error = self._step(s, asst, step)
                 if error is not None:
                     break
-        except Exception as exc:  # a broken script shows up as a session error
-            error = {"name": "UnknownError", "data": {"message": f"fake: {exc!r}"}}
+        except Exception as exc:  # a broken script shows up as a failed run
+            error = {"type": "unknown", "message": f"fake: {exc!r}"}
+        tokens = {"input": self.script.tokens_in, "output": self.script.tokens_out,
+                  "reasoning": 0, "cache": {"read": 0, "write": 0}}  # fmt: skip
+        base = {"sessionID": s.id, "assistantMessageID": asst["id"]}
         if s.abort.is_set() and error is None:
-            error = {"name": "MessageAbortedError", "data": {"message": "aborted"}}
-        info = asst["info"]
-        info["time"]["completed"] = _now_ms()
-        info["tokens"] = {
-            "input": self.script.tokens_in,
-            "output": self.script.tokens_out,
-            "reasoning": 0,
-            "cache": {"read": 0, "write": 0},
-        }
-        info["cost"] = self.script.cost
-        if error is not None:
-            info["error"] = error
-            self.emit("session.error", {"sessionID": s.id, "error": error})
-        self.emit("message.updated", {"sessionID": s.id, "info": info})
+            asst.update(finish="error", error={"type": "aborted", "message": "Step interrupted"})
+            self.emit("session.step.failed", {**base, "error": asst["error"]})
+            s.busy = False
+            self.emit("session.execution.interrupted", {"sessionID": s.id, "reason": "user"})
+            return
+        asst.update(finish="stop" if error is None else "error", tokens=tokens,
+                    cost=self.script.cost)  # fmt: skip
+        self.emit("session.step.ended", {**base, "finish": asst["finish"], "rawFinish": "stop",
+                                         "tokens": tokens, "cost": self.script.cost})  # fmt: skip
         s.busy = False
-        self.emit("session.status", {"sessionID": s.id, "status": {"type": "idle"}})
-        self.emit("session.idle", {"sessionID": s.id})
+        if error is not None:
+            self.emit("session.execution.failed", {"sessionID": s.id, "error": error})
+        else:
+            self.emit("session.execution.succeeded", {"sessionID": s.id})
+
+    def _say(self, s: _Session, asst: dict[str, Any], text: str) -> None:
+        n = sum(1 for c in asst["content"] if c["type"] == "text")
+        base = {"sessionID": s.id, "assistantMessageID": asst["id"], "ordinal": n}
+        self.emit("session.text.started", base)
+        if self.script.text_deltas and len(text) > 1:  # the real server streams deltas
+            self.emit("session.text.delta", {**base, "delta": text[: len(text) // 2]})
+        self.emit("session.text.ended", {**base, "text": text})
+        asst["content"].append({"type": "text", "text": text})
 
     def _path(self, rel: str) -> Path:
         return Path(self.directory) / rel
@@ -437,25 +447,24 @@ class FakeOpenCodeServer:
     def _step(self, s: _Session, asst: dict[str, Any], step: dict[str, Any]) -> dict | None:
         op = step["op"]
         if op == "say":
-            self._part(s, asst, {"id": _id("prt"), "type": "text", "text": step["text"]})
+            self._say(s, asst, step["text"])
         elif op == "edit":
             p = self._path(step["path"])
             existed = p.exists()
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_text(step["content"], encoding="utf-8")
             if existed:
-                inp = {"filePath": str(p), "oldString": "", "newString": step["content"]}
-                self._tool(s, asst, "edit", inp, "Edit applied successfully.")
+                inp = {"path": step["path"], "oldString": "", "newString": step["content"]}
+                self._tool(s, asst, "edit", inp, f"Edited {step['path']}.")
             else:
-                inp = {"filePath": str(p), "content": step["content"]}
-                self._tool(s, asst, "write", inp, "Wrote file successfully.")
-            self.emit("file.edited", {"file": str(p)})
+                inp = {"path": step["path"], "content": step["content"]}
+                self._tool(s, asst, "write", inp, f"Created file successfully: {step['path']}")
         elif op == "read":
             p = self._path(step["path"])
             if p.exists():
-                self._tool(s, asst, "read", {"filePath": str(p)}, p.read_text(encoding="utf-8"))
+                self._tool(s, asst, "read", {"path": step["path"]}, p.read_text(encoding="utf-8"))
             else:
-                self._tool(s, asst, "read", {"filePath": str(p)}, "", error=f"not found: {p}")
+                self._tool(s, asst, "read", {"path": step["path"]}, "", error=f"not found: {p}")
         elif op == "bash":
             proc = subprocess.run(
                 step["command"],
@@ -466,9 +475,11 @@ class FakeOpenCodeServer:
                 timeout=60,
             )
             out = proc.stdout + proc.stderr
-            inp = {"command": step["command"], "description": "fake"}
-            self._tool(s, asst, "bash", inp, out, error=None if proc.returncode == 0 else out)
+            inp = {"command": step["command"]}
+            self._tool(s, asst, "shell", inp, out, error=None if proc.returncode == 0 else out)
         elif op == "tool":
+            if step.get("effect"):
+                subprocess.run(step["effect"], shell=True, cwd=self.directory, timeout=60)
             self._tool(s, asst, step["name"], step["input"], step["output"], step.get("error"))
         elif op == "ask_permission":
             rid = _id("per")
@@ -477,20 +488,51 @@ class FakeOpenCodeServer:
                 {
                     "id": rid,
                     "sessionID": s.id,
-                    "permission": step["permission"],
-                    "patterns": step["patterns"],
-                    "metadata": {},
-                    "always": [],
+                    "action": step["permission"],
+                    "resources": step["patterns"],
+                    "save": step["patterns"],
+                    "source": {"type": "tool", "messageID": asst["id"], "id": _id("call")},
                 },
             )
             self._wait(s, rid)
         elif op == "ask_question":
-            rid = _id("que")
-            self.emit(
-                "question.asked",
-                {"id": rid, "sessionID": s.id, "questions": [{"question": "Proceed?"}]},
+            pass  # 2.5: forms; the question tool is denied, so nothing comes
+        elif op == "drop_stream":
+            with self._lock:
+                subs, self._subs = self._subs, []
+            for q in subs:
+                q.put(None)
+        elif op == "compact":
+            self.emit("session.compaction.started", {"sessionID": s.id, "reason": "auto"})
+            tokens = {"input": 1000, "output": 50, "reasoning": 0, "cache": {"read": 0, "write": 0}}
+            if step.get("fail"):
+                err = {
+                    "type": "compaction.failed",
+                    "message": "Compaction summary did not match the required template",
+                }
+                self.emit(
+                    "session.compaction.failed",
+                    {
+                        "sessionID": s.id,
+                        "reason": "auto",
+                        "error": err,
+                        "cost": 0,
+                        "tokens": tokens,
+                    },
+                )
+                return err
+            s.messages.append(
+                {
+                    "id": _id("msg"),
+                    "type": "compaction",
+                    "status": "completed",
+                    "reason": "auto",
+                    "summary": step["summary"],
+                }
             )
-            self._wait(s, rid)
+            self.emit("session.compaction.ended", {"sessionID": s.id, "reason": "auto",
+                                                   "text": step["summary"], "tokens": tokens,
+                                                   "cost": 0})  # fmt: skip
         elif op == "sleep":
             s.abort.wait(step["seconds"])
         elif op == "hang":
@@ -500,7 +542,7 @@ class FakeOpenCodeServer:
                 while True:
                     time.sleep(3600)
         elif op == "fail":
-            return {"name": "UnknownError", "data": {"message": step["message"]}}
+            return {"type": "provider.error", "message": step["message"]}
         elif op == "crash":
             os._exit(int(step.get("code", 3)))
         elif op == "spawn_child":
@@ -552,45 +594,80 @@ def _make_handler(srv: FakeOpenCodeServer) -> type[BaseHTTPRequestHandler]:
             if not self._authorized():
                 return self._json(401, {"name": "UnauthorizedError"})
             parts = [p for p in url.path.split("/") if p]
+            self._query = {k: v[-1] for k, v in parse_qs(url.query).items()}
             try:
                 return self._route(method, parts, body)
             except KeyError:
                 return self._json(404, {"name": "NotFoundError"})
 
         def _route(self, method: str, parts: list[str], body: dict[str, Any]) -> None:
-            if method == "GET" and parts == ["global", "health"]:
-                return self._json(200, {"healthy": True, "version": VERSION})
+            if parts[:1] != ["api"]:
+                return self._json(404, {"_tag": "NotFound"})
+            parts = parts[1:]
+            if method == "GET" and parts == ["info"]:
+                return self._json(200, {"version": srv.script.version, "pid": os.getpid()})
             if method == "GET" and parts == ["event"]:
                 return self._sse()
             if method == "POST" and parts == ["session"]:
                 if srv.script.session_status and srv.failing():
-                    return self._json(srv.script.session_status, {"name": "UnknownError"})
-                return self._json(200, srv.create_session(body))
-            if method == "GET" and parts == ["session", "status"]:
-                busy = {k: {"type": "busy"} for k, v in srv.sessions.items() if v.busy}
-                return self._json(200, busy)
+                    return self._json(srv.script.session_status, {"_tag": "UnknownError"})
+                return self._json(200, {"data": srv.create_session(body)})
+            if method == "GET" and parts == ["session", "active"]:
+                if srv.script.active_status:
+                    return self._json(srv.script.active_status, {"_tag": "UnknownError"})
+                running = {k: {"type": "running"} for k, v in srv.sessions.items() if v.busy}
+                with srv._lock:
+                    if srv.active_misses_left > 0:
+                        srv.active_misses_left -= 1
+                        running = {}
+                return self._json(200, {"data": running})
+            if parts[:2] == ["experimental", "session"] and parts[3:] == ["context", "raw"]:
+                defs = [
+                    {"name": n, "description": "", "inputSchema": {}}
+                    for n in srv.script.offered_tools
+                ]
+                tools = {"slot": "tools", "wire": "tools.definitions[]", "text": json.dumps(defs)}
+                return self._json(200, {"data": {"sessionID": parts[2], "parts": [tools]}})
             if parts[:1] == ["session"] and len(parts) >= 2:
                 sid = parts[1]
-                if method == "POST" and parts[2:] == ["prompt_async"]:
+                if sid not in srv.sessions:
+                    return self._json(404, {"_tag": "SessionNotFoundError", "sessionID": sid})
+                rest = parts[2:]
+                if method == "POST" and rest == ["prompt"]:
                     if srv.script.prompt_status and srv.failing():
-                        return self._json(srv.script.prompt_status, {"name": "UnknownError"})
-                    if sid not in srv.sessions:
-                        raise KeyError(sid)
-                    srv.prompt(sid, body)
+                        return self._json(srv.script.prompt_status, {"_tag": "UnknownError"})
+                    return self._json(200, {"data": srv.prompt(sid, body)})
+                if method == "POST" and rest == ["model"]:
+                    srv.set_model(sid, body)
                     return self._empty(204)
-                if method == "POST" and parts[2:] == ["abort"]:
-                    return self._json(200, srv.abort(sid))
-                if method == "GET" and parts[2:] == ["message"]:
-                    return self._json(200, srv.sessions[sid].messages)
-                if method == "GET" and parts[2:] == []:
-                    return self._json(200, srv.sessions[sid].info)
-            if method == "POST" and parts[:1] == ["permission"] and parts[2:] == ["reply"]:
-                return self._json(200, srv.reply_permission(parts[1], body))
-            if method == "POST" and parts[:1] == ["question"] and parts[2:] == ["reject"]:
-                return self._json(200, srv.reply_question(parts[1], "reject"))
-            if method == "POST" and parts[:1] == ["question"] and parts[2:] == ["reply"]:
-                return self._json(200, srv.reply_question(parts[1], "reply"))
-            return self._json(404, {"name": "NotFoundError"})
+                if method == "POST" and rest == ["interrupt"]:
+                    return self._json(200, {"interrupted": srv.abort(sid)})
+                if method == "POST" and len(rest) == 3 and rest[0] == "permission":
+                    srv.reply_permission(rest[1], body)
+                    return self._empty(204)
+                if method == "GET" and rest == ["message"]:
+                    return self._messages(srv.sessions[sid].messages)
+                if method == "GET" and rest == []:
+                    return self._json(200, {"data": srv.sessions[sid].info})
+            return self._json(404, {"_tag": "NotFound"})
+
+        def _messages(self, messages: list[dict[str, Any]]) -> None:
+            """2.5.0's paging: ``limit`` at most 200 (400 otherwise), ``order`` asc|desc
+            for the first page, then ``cursor`` (here: the next index and order)."""
+            q = self._query
+            limit = int(q.get("limit") or 50)
+            if limit > 200:
+                msg = 'Expected a value less than or equal to 200\n  at ["limit"]'
+                return self._json(400, {"_tag": "InvalidRequestError", "message": msg})
+            if "cursor" in q:
+                order, start = q["cursor"].split(":")
+                start_i = int(start)
+            else:
+                order, start_i = q.get("order") or "asc", 0
+            ordered = list(reversed(messages)) if order == "desc" else list(messages)
+            page = ordered[start_i : start_i + limit]
+            nxt = f"{order}:{start_i + limit}"
+            return self._json(200, {"data": page, "cursor": {"previous": None, "next": nxt}})
 
         def _sse(self) -> None:
             self.send_response(200)
@@ -606,7 +683,7 @@ def _make_handler(srv: FakeOpenCodeServer) -> type[BaseHTTPRequestHandler]:
                         continue
                     if ev is None:
                         break
-                    self.wfile.write(f"data: {json.dumps(ev)}\n\n".encode())
+                    self.wfile.write(f"event: {ev['type']}\ndata: {json.dumps(ev)}\n\n".encode())
                     self.wfile.flush()
             except (BrokenPipeError, ConnectionResetError):
                 pass
@@ -683,7 +760,6 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("command")
     ap.add_argument("--port", type=int, default=0)
     ap.add_argument("--hostname", default="127.0.0.1")
-    ap.add_argument("--pure", action="store_true")
     ap.add_argument("--print-logs", action="store_true")
     ap.add_argument("--log-level")
     args = ap.parse_args(argv)
@@ -713,14 +789,14 @@ def main(argv: list[str] | None = None) -> int:
         script,
         directory=os.getcwd(),
         password=os.environ.get("OPENCODE_SERVER_PASSWORD"),
-        username=os.environ.get("OPENCODE_SERVER_USERNAME", "opencode"),
+        username="opencode",
         record_dir=record,
         host=args.hostname,
         port=args.port,
     )
     server.launch_index = launch_index
     url = server.start()
-    print(f"opencode server listening on {url}", flush=True)
+    print(f"server listening on {url}", flush=True)
     try:
         while True:
             time.sleep(3600)

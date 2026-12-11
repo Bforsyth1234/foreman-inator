@@ -47,24 +47,24 @@ NOTICE = (
 )
 
 
-#: How OpenCode's compaction call ends: its last user message starts with one of these
-#: (OpenCode 1.18.7, the installed binary's compaction prompt, read 2026-12-09 and seen
-#: in the request a real ``opencode serve`` sent; the second is used when an earlier
-#: summary exists). The call also has no tools. Re-check on an OpenCode upgrade.
+#: How OpenCode's compaction call ends: its last user message (the last text block, for
+#: block content) starts with one of these. OpenCode 2.5.0 (the binary's summary prompt and
+#: its retry after a summary that missed the template, both seen in the requests a real
+#: 2.5.0 ``opencode serve`` sent, 2026-12-10). Unlike 1.18's, the 2.5 call keeps the
+#: system prompt and the tools (so it reads the prompt cache), so "no tools" no longer
+#: identifies it. Re-check on an OpenCode upgrade.
 COMPACTION_PROMPTS = (
-    "Create a new anchored summary from the conversation history.",
-    "Update the anchored summary below using the conversation history above.",
+    "You MUST summarize the conversation above into a structured summary",
+    "The previous response did not fill in the required summary template.",
 )
 
 
 def is_compaction_request(body: dict[str, Any]) -> bool:
     """Whether ``body`` (a ``chat/completions`` or ``messages`` request) is OpenCode's
-    compaction call: no tools, and the last message a user message whose text (its last
-    text block, for block content) starts with one of ``COMPACTION_PROMPTS``. Both, so
-    that neither a title call (no tools either) nor an issue quoting the prompt can pass
-    for one."""
-    if body.get("tools"):
-        return False
+    compaction call: the last message is a user message whose text (its last text block,
+    for block content) starts with one of ``COMPACTION_PROMPTS``. Issue text cannot pass
+    for one: it only ever sits inside the writer prompt, which starts with our own words,
+    and a tool result is a ``tool`` message or a ``tool_result`` block, never that text."""
     messages = body.get("messages")
     if not isinstance(messages, list) or not messages or not isinstance(messages[-1], dict):
         return False

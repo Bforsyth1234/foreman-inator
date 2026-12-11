@@ -29,7 +29,7 @@ All of these must hold:
      whether the server did not start (``opencode serve exited ...``, ``... did not start
      in Ns``, the state-dir check) → ``opencode_start``, or whether ``POST /session``
      failed (a 500, a dropped connection) → ``session_create``;
-   * or the error is the prompt request itself (``POST /session/<id>/prompt_async: ...``)
+   * or the error is the prompt request itself (``POST /api/session/<id>/prompt: ...``)
      → ``prompt_send``.
 
 Anything else stays as it is today: a timeout, a run the driver ended at the attempt's
@@ -126,12 +126,17 @@ def could_not_run(result: Any, *, proxy_tokens: int = 0) -> str | None:
         return None
     error = str(getattr(result, "error", None) or "")
     if getattr(result, "session_id", None) is None:
-        if error.startswith(("opencode serve", "the OpenCode state dir")):
+        if error.startswith(("opencode serve", "the OpenCode state dir", "OpenCode ")):
             return OPENCODE_START
         return SESSION_CREATE
     method, _, rest = error.partition(" ")
     path = rest.split(" ", 1)[0].rstrip(":")
-    if method == "POST" and path.startswith("/session/") and path.endswith("/prompt_async"):
+    # OpenCode 2.5: POST /api/session/<id>/prompt (1.18: /session/<id>/prompt_async)
+    if (
+        method == "POST"
+        and path.startswith(("/api/session/", "/session/"))
+        and path.endswith(("/prompt", "/prompt_async"))
+    ):
         return PROMPT_SEND
     return None
 

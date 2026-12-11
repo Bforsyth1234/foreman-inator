@@ -26,7 +26,9 @@ HELP = (
     "/pr [title]: open as a draft PR · /discard yes: drop the work · //text: send text "
     "starting with /"
 )
-STATE_DIR = ("opencode", "chats")  # <home>/opencode/chats/<id>: the ChatServer state dir
+# <home>/opencode-v2/chats/<id>: the ChatServer state dir (OpenCode 2.5's own state root,
+# ``runner.opencode.STATE_DIR``; 1.18's chats under <home>/opencode are left as they were)
+STATE_DIR = ("opencode-v2", "chats")
 HOST_FILE = "host.json"  # which process hosts a live session (crash recovery)
 #: States whose row still claims a live server (recovery looks at these).
 CLAIMED_STATES: tuple[str, ...] = ("starting", "idle", "busy", "closing")

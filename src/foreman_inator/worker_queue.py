@@ -366,6 +366,8 @@ class QueueSteps:
             return [r for r in self._running.values() if r.job.repo == repo]
 
     def dispatch(self, *, inline: bool) -> None:
+        if self.opencode_paused():  # type: ignore[attr-defined]  # not 2.5.x: no new jobs
+            return
         for repo in self.repos:
             if self._stop.is_set():
                 return

@@ -977,6 +977,8 @@ class ModelProxy:
         self._wait_lock = threading.Lock()
         # Attempt id -> whether its latest writer call stalled (see `last_call_stalled`).
         self._stalled: dict[int, bool] = {}
+        # Attempt id -> how many calls were recognised as OpenCode compaction calls.
+        self._compactions: dict[int, int] = {}
         self._stalled_lock = threading.Lock()
         self._client: httpx.AsyncClient | None = None
         self._server: uvicorn.Server | None = None
@@ -1115,6 +1117,13 @@ class ModelProxy:
     def url(self) -> str:
         """``http://127.0.0.1:<port>`` (the real port once started)."""
         return f"http://{self.host}:{self.port}"
+
+    def compaction_calls(self, attempt_id: int) -> int:
+        """How many of the attempt's calls were OpenCode compaction (summary) calls
+        (``budget_notice.is_compaction_request``); the worker checks this against the
+        compactions OpenCode reported, so a changed summary prompt shows up in the log."""
+        with self._stalled_lock:
+            return self._compactions.get(attempt_id, 0)
 
     def last_call_stalled(self, attempt_id: int) -> bool:
         """Whether the attempt's latest writer call stalled: its response stream ended
@@ -1334,6 +1343,21 @@ class ModelProxy:
 
         call = _Call(self, ctx, ep, rest, body, t0_ns)
         call.compaction = rest != "embeddings" and is_compaction_request(body)
+        if call.compaction and ctx.attempt_id is not None:
+            with self._stalled_lock:
+                self._compactions[ctx.attempt_id] = self._compactions.get(ctx.attempt_id, 0) + 1
+        if (
+            rest == "chat/completions"
+            and body.get("max_completion_tokens") is not None
+            and body.get("max_tokens") is None
+        ):
+            # OpenCode 2.5 caps a call's output with ``max_completion_tokens`` only, which
+            # neither z.ai's chat API (https://docs.z.ai/api-reference/llm/chat-completion)
+            # nor Ollama's OpenAI layer (https://docs.ollama.com/api/openai-compatibility)
+            # lists; both take ``max_tokens`` (both read 2026-12-10). Forward both, same
+            # value; an upstream that refuses one gets the usual resend without it.
+            body = {**body, "max_tokens": body["max_completion_tokens"]}
+            raw = json.dumps(body, separators=(",", ":")).encode()
         if use is not None and use.near and not call.compaction:
             # Near its attempt budget: the wrap-up notice goes after the conversation in
             # what is forwarded only; `call.body` (span, recording) keeps the client's.

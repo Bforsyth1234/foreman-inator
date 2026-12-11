@@ -13,6 +13,7 @@ included) and 7d (no secrets in events or recordings).
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import gzip
 import json
 import os
@@ -246,6 +247,8 @@ class Harness:
         seed.mkdir()
         git("init", "-q", "--initial-branch=trunk", cwd=seed)
         (seed / "app.py").write_text("x = 0\n")
+        (seed / "pkg").mkdir()
+        (seed / "pkg" / "AGENTS.md").write_text("pkg rules\n")  # a nested instruction file
         git("add", "-A", cwd=seed)
         git("commit", "-q", "--no-gpg-sign", "-m", "first", cwd=seed)
         git("push", "-q", str(remote), "trunk", cwd=seed)
@@ -341,7 +344,7 @@ def test_start_opens_a_local_tier_1_session_on_its_chat_branch(h: Harness):
     (srv,) = h.servers
     assert srv.kw["network"] is False  # decision 4: closed by default
     assert set(config_models(srv.config)) == {"qwen3:8b", "qwen3:32b", "claude-opus-4-5"}
-    assert srv.config["small_model"].endswith("qwen3:8b")
+    assert srv.config["agents"]["title"]["model"]["model"] == "qwen3:8b"
     assert config_proxy_url(srv.config).startswith(h.proxy.url + "/c/")
     assert of(mgr, 1, "tier") == [{"tier": 1, "model": "qwen-small", "kind": "local"}]
     assert (srv.kw["state_dir"] / chat.HOST_FILE).exists()
@@ -374,6 +377,23 @@ def test_no_sandbox_backend_fails_closed_with_nothing_created(h: Harness):
         mgr.start(REPO)
     assert h.store.list_chat_sessions() == [] and h.servers == []
     assert not (h.tmp / "wts" / "acme" / "widgets" / "chat-1").exists()
+
+
+def test_a_wrong_opencode_refuses_the_chat_with_nothing_created(h: Harness, tmp_path: Path):
+    """OpenCode is not 2.5.x: the chat is refused with a clear message (no ticket is
+    involved, nothing flagged), before any row, worktree or server; the default check
+    reads ``opencode_bin``'s version."""
+    mgr = h.manager(opencode_ready=lambda: "OpenCode 1.18.7 found, 2.5.x needed")
+    with pytest.raises(ChatError, match="no chat can start: OpenCode 1.18.7 found, 2.5.x"):
+        mgr.start(REPO)
+    assert h.store.list_chat_sessions() == [] and h.servers == []
+    old = tmp_path / "old opencode"
+    old.write_text("#!/bin/sh\necho 1.18.7\n")
+    old.chmod(0o755)
+    real = ChatManager(
+        dataclasses.replace(h.config, opencode_bin=str(old)), h.store, spend=h.spend, home=h.home
+    )
+    assert "OpenCode 1.18.7 found, 2.5.x needed" in (real._opencode_ready() or "")
 
 
 def test_one_open_session_at_a_time(h: Harness):
@@ -698,6 +718,62 @@ def test_open_pr_is_a_draft_with_no_ai_review_and_nothing_merges(h: Harness):
         mgr.discard(1)
 
 
+def test_a_chat_pr_commits_a_nested_instruction_file_even_with_index_bits_set(h: Harness):
+    """A chat that changes a nested ``AGENTS.md`` gets it into the PR: nothing the app or
+    the model left in git's index (an assume-unchanged or skip-worktree bit) keeps a
+    change out of the commit."""
+    mgr = h.manager()
+    mgr.start(REPO)
+    h.run(mgr, 1, "rules", ("edit", "pkg/AGENTS.md", "new rules\n"), ("edit", "app.py", "x = 5\n"))
+    wt = Path(mgr.get(1).worktree)
+    git("update-index", "--assume-unchanged", "pkg/AGENTS.md", cwd=wt)
+    git("update-index", "--skip-worktree", "app.py", cwd=wt)
+    assert git("status", "--porcelain", cwd=wt) == ""  # git alone would commit nothing
+    assert mgr.open_pr(1).state == "opened_pr"
+    assert git("show", "fman/chat/1:pkg/AGENTS.md", cwd=h.remote) == "new rules"
+    assert git("show", "fman/chat/1:app.py", cwd=h.remote) == "x = 5"
+
+
+def test_a_chat_pr_undoes_changes_to_nested_instruction_files_and_says_so(h: Harness):
+    """Sandbox on: the chat's writer cannot read nested instruction files, so its
+    changes to them (an overwrite, an added one) are undone before the PR's commit; the
+    user is told in the chat and in the PR body, and the rest of the work goes in."""
+    mgr = h.manager(config=dataclasses.replace(h.config, sandbox="on"))
+    mgr.start(REPO)
+    h.run(mgr, 1, "edit", ("edit", "pkg/AGENTS.md", "blind\n"), ("edit", "lib/AGENTS.md", "x\n"),
+          ("edit", "app.py", "x = 6\n"))  # fmt: skip
+    s = mgr.open_pr(1)
+    assert git("show", "fman/chat/1:pkg/AGENTS.md", cwd=h.remote) == "pkg rules"
+    files = git("ls-tree", "-r", "--name-only", "fman/chat/1", cwd=h.remote).split()
+    assert (
+        "lib/AGENTS.md" not in files and git("show", "fman/chat/1:app.py", cwd=h.remote) == "x = 6"
+    )
+    (warn,) = [w for w in of(mgr, 1, "warning") if w.get("kind") == "instruction_files"]
+    assert warn["paths"] == ["lib/AGENTS.md", "pkg/AGENTS.md"]
+    body = h.github.writes[0].args["body"]
+    assert body.startswith("**Changes to nested instruction files were undone") and s.pr_number
+
+
+def test_each_turn_starts_with_a_snapshot_of_the_worktree(h: Harness):
+    """A tool that deletes the worktree mid-turn can run before the stop rule interrupts
+    it: the worktree as it was before each turn (uncommitted and new files too) is kept
+    on a ref in the mirror, so at most that turn's edits are lost. It goes with the PR."""
+    mgr = h.manager()
+    mgr.start(REPO)
+    h.run(mgr, 1, "one", ("edit", "app.py", "x = 1\n"), ("edit", "new.py", "n = 1\n"))
+    wt = mgr.get(1).worktree
+    h.run(mgr, 1, "two", ("edit", "app.py", "x = 2\n"))
+    mirror = Path(git("rev-parse", "--git-common-dir", cwd=Path(wt)))
+    if not mirror.is_absolute():
+        mirror = Path(wt) / mirror
+    ref = "refs/fman/chat-snapshots/1"
+    assert git("show", f"{ref}:app.py", cwd=mirror) == "x = 1"  # before turn two
+    assert git("show", f"{ref}:new.py", cwd=mirror) == "n = 1"
+    assert git("status", "--porcelain", cwd=Path(wt)) != ""  # branch and index untouched
+    mgr.open_pr(1)
+    assert git("for-each-ref", ref, cwd=mirror) == ""
+
+
 def test_failing_verify_does_not_block_but_leads_the_body(h: Harness):
     h.verify = VerifyOutcome(False, "pytest: FAILED", "1 failed ghp_" + "a" * 36)
     mgr = h.manager()
@@ -812,7 +888,7 @@ def test_restart_leaves_a_session_another_live_process_hosts(h: Harness, tmp_pat
     pids = [os.getppid(), dead.pid, os.getpid()]  # alive elsewhere, dead, "us" (not hosted)
     for sid, pid in zip(sids, pids, strict=True):
         st.set_chat_state(sid, "idle")
-        d = h.home / "opencode" / "chats" / str(sid)
+        d = h.home.joinpath(*chat.STATE_DIR, str(sid))  # OpenCode 2.5: <home>/opencode-v2
         d.mkdir(parents=True)
         (d / chat.HOST_FILE).write_text(json.dumps({"pid": pid}))
     st.insert_chat_locks(sids[0], REPO, ["app.py"])

@@ -96,6 +96,40 @@ def test_unavailable_sandbox_flags_the_ticket_and_runs_nothing(tmp_path: Path) -
         e.close()
 
 
+@macos
+def test_a_writers_changes_to_nested_instruction_files_are_not_committed(tmp_path: Path) -> None:
+    """Real sandbox: the writer cannot read a nested AGENTS.md but appends to it blind and
+    brings another in inside a folder moved from its scratch dir. Both are undone before
+    the commit (the rest of the work is kept), and the attempt's output says so."""
+    e = Env(tmp_path, sandbox="on", seed_files={"pkg/AGENTS.md": "rules\n"})
+    real = e.worker._sandbox_policy
+
+    def policy(t, wt_path, key, *, writer):  # the test's fake opencode lives in tests/
+        return real(t, wt_path, key, writer=writer).bind(
+            reads=[FAKES], writes=[e.oc.root], argv0=sys.executable
+        )
+
+    e.worker._sandbox_policy = policy  # type: ignore[method-assign]
+    try:
+        n = e.label()
+        sneak = (
+            "echo injected >> pkg/AGENTS.md; mkdir -p $TMPDIR/d && "
+            "echo x > $TMPDIR/d/AGENTS.md && echo y > $TMPDIR/d/util.py && mv $TMPDIR/d moved"
+        )
+        e.once(Script([bash(sneak), *passing().steps]))
+        (a,) = e.attempts(n)
+        assert a.tests_passed, e.ticket(n).flag_reason
+        files = git("ls-tree", "-r", "--name-only", a.branch, cwd=e.remote).split()
+        assert "moved/util.py" in files and "feature.py" in files
+        assert "moved/AGENTS.md" not in files
+        assert git("show", f"{a.branch}:pkg/AGENTS.md", cwd=e.remote) == "rules"
+        note = Path(a.verify_output_path).read_text()
+        assert note.startswith("Changes to nested instruction files were undone")
+        assert "moved/AGENTS.md" in note and "pkg/AGENTS.md" in note
+    finally:
+        e.close()
+
+
 def test_sandbox_off_is_shown_loudly_in_status_and_the_pr(env: Env) -> None:
     n = env.label()
     env.once(passing())

@@ -919,3 +919,20 @@ async def test_a_local_and_an_off_mac_model_sharing_an_id_stay_refused(fake):
     async with client_for(proxy) as c:
         r = await c.post("/a/1/v1/chat/completions", json=chat("qwen3.6:35b-a3b"))
     assert r.status_code == 404 and fake.requests == []
+
+
+async def test_opencode_2_5s_output_cap_also_goes_as_max_tokens(fake, spans):
+    """OpenCode 2.5 sends only ``max_completion_tokens`` on the OpenAI wire (seen on the
+    real 2.5.0 server); z.ai and Ollama document only ``max_tokens``. The proxy forwards
+    both with the same value, and leaves a request that already names ``max_tokens``."""
+    proxy = make_proxy(fake)
+    async with client_for(proxy) as c:
+        fake.queue_reply("ok", tokens=(5, 2))
+        r = await c.post("/a/42/v1/chat/completions", json=chat(max_completion_tokens=64000))
+        assert r.status_code == 200
+        up = fake.requests[-1].json
+        assert (up["max_tokens"], up["max_completion_tokens"]) == (64000, 64000)
+        fake.queue_reply("ok", tokens=(5, 2))
+        await c.post("/a/42/v1/chat/completions", json=chat(max_tokens=100))
+        assert "max_completion_tokens" not in fake.requests[-1].json
+        assert fake.requests[-1].json["max_tokens"] == 100

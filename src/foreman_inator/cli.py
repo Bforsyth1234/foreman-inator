@@ -16,7 +16,7 @@ never changes how `--version` works.
 
 import contextlib
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Any
 
 import typer
 
@@ -106,6 +106,23 @@ def run_command(
     raise typer.Exit(worker.run(once=once))
 
 
+def opencode_line(cfg: Any) -> str:
+    """``OpenCode: <binary> <version>``, the one the worker runs (config ``opencode_bin``),
+    with what is wrong when it is not 2.5.x."""
+    from foreman_inator.runner.opencode import (
+        default_opencode_bin,
+        opencode_version,
+        version_problem,
+    )
+
+    exe = default_opencode_bin(cfg)
+    problem = version_problem(exe)
+    shown = f"OpenCode: {exe} {opencode_version(exe) or '(not found)'}"
+    if problem is None:
+        return shown
+    return f"!!! {shown}: worker paused, no attempts start: {problem} !!!"
+
+
 @app.command("status")
 def status_command(
     closed: Annotated[
@@ -135,6 +152,7 @@ def status_command(
             host = local_ollama_host(c)  # #35
             if host is not None:
                 typer.echo(ollama_line(host))
+            typer.echo(opencode_line(c))
         for pline in plugin_status_lines(plugins):
             typer.echo(pline)
         return
@@ -148,6 +166,7 @@ def status_command(
         typer.echo(
             render_status(store, closed_limit=closed, config=cfg, ollama_host=host, plugins=plugins)
         )
+    typer.echo(opencode_line(cfg))
 
 
 @app.command("metrics")

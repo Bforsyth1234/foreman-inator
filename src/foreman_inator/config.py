@@ -10,6 +10,7 @@ Layout (every key optional; missing keys take the defaults below)::
 
     app_id = 123456
     app_slug = "foreman-inator-you"
+    # opencode_bin = "/opt/homebrew/bin/opencode"  # OpenCode 2.5.x; default: opencode on PATH
     installation_ids = [7890]
     allowed_users = ["you"]
     repos = ["you/project"]
@@ -382,6 +383,10 @@ class Config:
 
     app_id: int | None = None
     app_slug: str | None = None
+    #: The OpenCode binary the worker, chats, ``fman setup`` and ``fman status`` all use
+    #: (OpenCode 2.5.x); None: ``opencode`` on PATH. One setting, read by every process,
+    #: launchd's included, so they cannot disagree about which OpenCode runs.
+    opencode_bin: str | None = None
     installation_ids: tuple[int, ...] = ()
     allowed_users: tuple[str, ...] = ()
     repos: tuple[str, ...] = ()  # "owner/name"
@@ -1012,6 +1017,10 @@ def from_dict(data: Mapping[str, Any]) -> Config:
         kw["app_id"] = _typed(data["app_id"], int, "app_id")
     if "app_slug" in data:
         kw["app_slug"] = _typed(data["app_slug"], str, "app_slug")
+    if "opencode_bin" in data:
+        kw["opencode_bin"] = _typed(data["opencode_bin"], str, "opencode_bin") or None
+        if kw["opencode_bin"] and not kw["opencode_bin"].startswith("/"):
+            raise ConfigError("opencode_bin must be an absolute path")
     if "installation_ids" in data:
         ids = _typed(data["installation_ids"], list, "installation_ids")
         kw["installation_ids"] = tuple(_typed(i, int, "installation_ids[]") for i in ids)
@@ -1144,6 +1153,8 @@ def to_dict(cfg: Config) -> dict[str, Any]:
         out["app_id"] = cfg.app_id
     if cfg.app_slug is not None:
         out["app_slug"] = cfg.app_slug
+    if cfg.opencode_bin is not None:
+        out["opencode_bin"] = cfg.opencode_bin
     out["installation_ids"] = list(cfg.installation_ids)
     out["allowed_users"] = list(cfg.allowed_users)
     out["repos"] = list(cfg.repos)

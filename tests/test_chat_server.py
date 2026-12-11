@@ -49,25 +49,23 @@ LADDER = tier_ladder([LOCAL, MID, CLOUD])
 
 def test_chat_config_lists_the_ladder_per_wire_and_stays_as_closed_as_an_attempt():
     cfg = build_chat_config(LADDER, LOCAL, PROXY + "/")
-    assert cfg["provider"] == {
-        "fman": {
-            "npm": "@ai-sdk/openai-compatible",
-            "name": "foreman-inator proxy",
-            "options": {"baseURL": PROXY, "apiKey": "fman-proxy"},
-            "models": {
-                "qwen3:8b": {"name": "qwen-small", "tool_call": True},
-                "qwen3:32b": {"name": "qwen-big", "tool_call": True},
-            },
-        },
-        "fman-anthropic": {
-            "npm": "@ai-sdk/anthropic",
-            "name": "foreman-inator proxy",
-            "options": {"baseURL": PROXY, "apiKey": "fman-proxy"},
-            "models": {"claude-sonnet-5": {"name": "sonnet", "tool_call": True}},
-        },
+    provs = cfg["providers"]
+    assert {pid: p["package"] for pid, p in provs.items()} == {
+        "fman": "aisdk:@ai-sdk/openai-compatible",
+        "fman-anthropic": "aisdk:@ai-sdk/anthropic",
     }
-    assert cfg["model"] == cfg["small_model"] == "fman/qwen3:8b"
-    assert cfg["enabled_providers"] == ["fman", "fman-anthropic"]
+    assert all(p["settings"] == {"baseURL": PROXY, "apiKey": "fman-proxy"} for p in provs.values())
+    assert {m: e["name"] for m, e in provs["fman"]["models"].items()} == {
+        "qwen3:8b": "qwen-small",
+        "qwen3:32b": "qwen-big",
+    }
+    assert list(provs["fman-anthropic"]["models"]) == ["claude-sonnet-5"]
+    assert cfg["model"] == {"providerID": "fman", "model": "qwen3:8b"}
+    assert cfg["agents"]["title"]["model"] == {"providerID": "fman", "model": "qwen3:8b"}
+    assert [r["resource"] for r in cfg["policies"] if r["effect"] == "allow"] == [
+        "fman",
+        "fman-anthropic",
+    ]
     assert oc.config_models(cfg) == {
         "qwen3:8b": "fman",
         "qwen3:32b": "fman",
@@ -75,18 +73,19 @@ def test_chat_config_lists_the_ladder_per_wire_and_stays_as_closed_as_an_attempt
     }
     # Everything but the models is the attempt's config: same permissions, nothing on.
     attempt = build_config(LOCAL, PROXY)
-    for key in ("$schema", "share", "autoupdate", "snapshot", "lsp", "formatter"):
-        assert cfg[key] == attempt[key]
-    assert cfg["permission"] is PERMISSIONS
+    for key in ("$schema", "share", "update", "snapshots", "lsp", "formatter", "warming",
+                "websearch", "automations", "compaction"):  # fmt: skip
+        assert cfg[key] == attempt[key], key
+    assert cfg["permissions"] is PERMISSIONS
     assert "instructions" not in cfg
 
 
 def test_chat_config_takes_endpoints_adds_a_missing_small_model_and_refuses_bad_ladders():
     cfg = build_chat_config([CLOUD], LOCAL, PROXY)
-    assert cfg["model"] == "fman-anthropic/claude-sonnet-5"
-    assert cfg["small_model"] == "fman/qwen3:8b"
+    assert cfg["model"] == {"providerID": "fman-anthropic", "model": "claude-sonnet-5"}
+    assert cfg["agents"]["title"]["model"] == {"providerID": "fman", "model": "qwen3:8b"}
     assert set(oc.config_models(cfg)) == {"claude-sonnet-5", "qwen3:8b"}
-    assert build_chat_config([Rung(1, LOCAL)], LOCAL, PROXY)["enabled_providers"] == ["fman"]
+    assert list(build_chat_config([Rung(1, LOCAL)], LOCAL, PROXY)["providers"]) == ["fman"]
     with pytest.raises(ValueError):
         build_chat_config([], LOCAL, PROXY)
     clash = ModelEndpoint(
@@ -177,13 +176,17 @@ def make(fake: FakeOpenCode, wt: Path, tmp_path: Path, **kw) -> ChatServer:
 
 
 def prompts(fake: FakeOpenCode) -> list[dict]:
-    return [c for c in fake.calls() if c["path"].endswith("/prompt_async")]
+    return [c for c in fake.calls() if c["path"].endswith("/prompt")]
+
+
+def model_moves(fake: FakeOpenCode) -> list[dict]:
+    return [c["body"]["model"] for c in fake.calls() if c["path"].endswith("/model")]
 
 
 def test_one_server_many_turns_each_with_its_own_model_and_tally(tmp_path: Path, wt: Path):
-    """Verify (#71): one `opencode serve` and one OpenCode session for the whole chat; each
-    message names the current tier's model (a tier move = the next prompt's modelID); each
-    turn's counts are its own, and its final text is its own."""
+    """Verify (#71): one `opencode serve` and one OpenCode session for the whole chat; a
+    tier move is ``POST /api/session/{id}/model`` before the next prompt (2.5 keeps the
+    model on the session); each turn's counts are its own, and its final text is its own."""
     fake = FakeOpenCode(tmp_path / "oc", Script([edit("app.py", "x = 1\n"), say("did it")]))
     server = make(fake, wt, tmp_path)
     rec = Recorder(tmp_path / "rec", None, 3, role="chat")
@@ -204,13 +207,16 @@ def test_one_server_many_turns_each_with_its_own_model_and_tally(tmp_path: Path,
         server.stop()
         rec.close()
     assert len(fake.launches()) == 1
-    assert [c["path"] for c in fake.calls()].count("/session") == 1
-    bodies = [c["body"] for c in prompts(fake)]
-    assert [b["model"] for b in bodies] == [
-        {"providerID": "fman", "modelID": "qwen3:8b"},
-        {"providerID": "fman-anthropic", "modelID": "claude-sonnet-5"},
+    assert [c["path"] for c in fake.calls()].count("/api/session") == 1
+    assert model_moves(fake) == [
+        {"id": "qwen3:8b", "providerID": "fman"},
+        {"id": "claude-sonnet-5", "providerID": "fman-anthropic"},
     ]
-    assert {c["path"] for c in prompts(fake)} == {f"/session/{sid}/prompt_async"}
+    assert [c["body"] for c in prompts(fake)] == [
+        {"text": "make x one"},
+        {"text": "now on the cloud tier"},
+    ]
+    assert {c["path"] for c in prompts(fake)} == {f"/api/session/{sid}/prompt"}
     assert (wt / "app.py").read_text() == "x = 1\n"
     # The default tool recorder wrote one `tool` row per call into the chat recording.
     with gzip.open(rec.path, "rt") as fh:
@@ -241,6 +247,26 @@ def test_a_model_outside_the_config_and_a_send_while_busy_are_refused(tmp_path: 
     assert len(prompts(fake)) == 1
 
 
+def test_a_reconnect_mid_turn_waits_for_a_turn_still_running(tmp_path: Path, wt):
+    """The event stream drops mid-turn and comes back while the turn still runs, at a
+    moment when ``/api/session/active`` leaves it out once: the turn is not ended there
+    (the absence must persist), and its end after the reconnect is seen."""
+    from fakes.opencode import drop_stream, sleep
+
+    script = Script([say("a"), drop_stream(), sleep(3), say("b")], active_misses=1)
+    fake = FakeOpenCode(tmp_path / "oc", script)
+    server = make(fake, wt, tmp_path)
+    try:
+        server.start()
+        turn = server.send("go", "qwen3:8b")
+        kinds = [type(e).__name__ for e in turn]
+        result = turn.result
+        assert "TextEvent" in kinds
+        assert result is not None and result.finished and result.final_message == "ab"
+    finally:
+        server.stop()
+
+
 def test_abort_from_another_thread_ends_the_turn_and_keeps_the_server(tmp_path: Path, wt):
     fake = FakeOpenCode(tmp_path / "oc", Script([hang()]))
     server = make(fake, wt, tmp_path, abort_grace=10.0)
@@ -255,7 +281,7 @@ def test_abort_from_another_thread_ends_the_turn_and_keeps_the_server(tmp_path: 
         assert not server.abort()  # nothing running now
     finally:
         server.stop()
-    assert any(c["path"].endswith("/abort") for c in fake.calls())
+    assert any(c["path"].endswith("/interrupt") for c in fake.calls())
 
 
 def test_turn_timeout_aborts_and_an_ignored_abort_stops_the_server(tmp_path: Path, wt):
@@ -300,7 +326,7 @@ def test_leaving_a_turn_early_aborts_it(tmp_path: Path, wt):
         assert not server.busy
     finally:
         server.stop()
-    assert any(c["path"].endswith("/abort") for c in fake.calls())
+    assert any(c["path"].endswith("/interrupt") for c in fake.calls())
 
 
 def test_permission_asks_are_rejected_with_the_chat_message(tmp_path: Path, wt):
@@ -312,8 +338,8 @@ def test_permission_asks_are_rejected_with_the_chat_message(tmp_path: Path, wt):
     finally:
         server.stop()
     assert result.finished and result.permission_rejections == 1
-    replies = [c for c in fake.calls() if c["path"].startswith("/permission/")]
-    assert [c["body"] for c in replies] == [{"reply": "reject", "message": CHAT_REJECT}]
+    replies = [c for c in fake.calls() if "/permission/" in c["path"]]
+    assert [c["body"] for c in replies] == [{"decision": "reject", "message": CHAT_REJECT}]
 
 
 def test_a_failed_prompt_is_an_errored_turn_not_an_exception(tmp_path: Path, wt):
@@ -341,7 +367,7 @@ def test_startup_failure_raises_and_leaves_nothing_running(tmp_path: Path, wt):
 # --------------------------------------------------------------------------- resume
 
 # The fake keeps sessions in memory; this shim persists them under XDG_DATA_HOME the way
-# OpenCode 1.18.7 does (its opencode.db), so a second launch can reopen one.
+# OpenCode 2.5.0 does (its opencode.db), so a second launch can reopen one.
 PERSIST = r"""
 import json, os, sys
 from pathlib import Path
@@ -352,7 +378,7 @@ _init, _create = fo.FakeOpenCodeServer.__init__, fo.FakeOpenCodeServer.create_se
 def init(self, *a, **k):
     _init(self, *a, **k)
     for sid, info in (json.loads(store.read_text()) if store.exists() else {{}}).items():
-        self.sessions[sid] = fo._Session(sid, info["directory"], info["title"])
+        self.sessions[sid] = fo._Session(sid, info["location"]["directory"], info["model"])
 def create(self, body):
     info = _create(self, body)
     data = json.loads(store.read_text()) if store.exists() else {{}}
@@ -394,8 +420,10 @@ def test_resume_reopens_the_session_on_a_new_server(tmp_path: Path, wt):
     finally:
         second.stop()
     assert len(fake.launches()) == 2
-    assert [c["path"] for c in fake.calls()].count("/session") == 1  # created once
-    assert [c["path"] for c in prompts(fake)] == [f"/session/{sid}/prompt_async"] * 2
+    assert [c["path"] for c in fake.calls()].count("/api/session") == 1  # created once
+    assert [c["path"] for c in prompts(fake)] == [f"/api/session/{sid}/prompt"] * 2
+    # the resumed session moved to the second turn's model
+    assert model_moves(fake)[-1] == {"id": "qwen3:32b", "providerID": "fman"}
 
 
 def test_resume_of_an_unknown_session_starts_a_new_one(tmp_path: Path, wt):

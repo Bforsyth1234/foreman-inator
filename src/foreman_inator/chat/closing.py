@@ -30,6 +30,7 @@ from foreman_inator.chat.live import (
     _view,
 )
 from foreman_inator.db.store import NotFoundError, StoreError
+from foreman_inator.runner import sandbox as sb
 from foreman_inator.runner.worktree import Worktree
 from foreman_inator.tracing.recorder import chat_recording_path
 
@@ -91,11 +92,23 @@ class _ClosingMixin:
             self.store.set_chat_state(session_id, "closing")
             wt = live.worktree if live else self._mirror(row.repo).open_chat(session_id)
             pr_title = self._pr_title(session_id, title, live)
-            head = wt.commit_all(f"{pr_title}\n\nFrom foreman-inator chat session {session_id}.")
+            # as for an attempt (``worker_attempt``): under the sandbox the writer cannot
+            # read nested instruction files, so its changes to them are undone, and said
+            undone: list[str] = []
+            if getattr(self.config, "sandbox", "on") != "off":
+                undone = wt.restore_instruction_files()
+            note = sb.instruction_note(undone)
+            if note:
+                self._emit(session_id, "warning", {"kind": "instruction_files",
+                                                   "paths": undone, "message": note})  # fmt: skip
+            msg = f"{pr_title}\n\nFrom foreman-inator chat session {session_id}."
+            head = wt.commit_all(msg + (f"\n\n{note}" if note else ""))
             if wt.head_sha() == wt.base_sha:
                 raise ChatError("nothing to open: the session changed no files")
             outcome = self._verifier(_view(row), wt)
             body = self._pr_body(_view(row), outcome)
+            if note:
+                body = f"**{note}**\n\n{body}"
             self._push(wt, self._token())
             pr = self.github.create_draft_pr(
                 row.repo, head=row.branch, base=row.base_branch, title=pr_title, body=body

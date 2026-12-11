@@ -12,6 +12,7 @@ import time
 from dataclasses import replace
 from pathlib import Path
 
+import httpx
 import pytest
 
 from fakes.opencode import (
@@ -19,8 +20,8 @@ from fakes.opencode import (
     FakeOpenCodeServer,
     Script,
     ask_permission,
-    ask_question,
     bash,
+    compact,
     crash,
     edit,
     fail,
@@ -57,6 +58,8 @@ from foreman_inator.worker_setup import could_not_run
 ENDPOINT = ModelEndpoint(
     "qwen3.6-35b-a3b", 1, "local", "qwen3.6:35b-a3b", "http://127.0.0.1:11434/v1", "qwen"
 )
+#: A cloud model: compaction is only for cloud models (a local one may miss the template).
+CLOUD = replace(ENDPOINT, name="glm", kind="cloud", model="glm-5.4")
 PROXY = "http://127.0.0.1:47999/a/7/v1"
 SEED = {
     "GIT_AUTHOR_NAME": "Seed",
@@ -166,7 +169,7 @@ def test_scripted_edit_yields_tool_spans_rows_and_diff(tmp_path: Path, worktree:
     assert any(f.endswith("app.py") for f in result.files_edited)
 
     tools = sorted((s for s in spans if s.name == "tool.call"), key=lambda s: s.start_time)
-    assert [s.attributes["tool.name"] for s in tools] == ["read", "grep", "edit", "bash", "bash"]
+    assert [s.attributes["tool.name"] for s in tools] == ["read", "grep", "edit", "shell", "bash"]
     assert [s.attributes["tool.kind"] for s in tools] == [
         "read",
         "search",
@@ -208,7 +211,7 @@ def test_timeout_aborts_the_session_and_marks_failed_checks(tmp_path: Path, work
     assert result.outcome == OUTCOME_FAILED == "failed_checks"
     assert "timed out" in (result.error or "")
     assert time.monotonic() - t0 < 30
-    assert any(c["path"].endswith("/abort") for c in fake.calls())
+    assert any(c["path"].endswith("/interrupt") for c in fake.calls())
     assert result.tool_calls == 1  # work before the timeout is still reported
     (launch,) = fake.launches()
     assert wait_dead(launch["pid"])
@@ -256,7 +259,7 @@ def test_a_budget_stop_aborts_the_session_promptly(tmp_path: Path, worktree):
     assert result.outcome == OUTCOME_FAILED and not result.cancelled
     assert result.error == "stopped at the per-attempt budget (sent 9 input tokens of 5)"
     assert elapsed < 30  # the timeout is 120 s and the abort grace 120 s
-    assert any(c["path"].endswith("/abort") for c in fake.calls())
+    assert any(c["path"].endswith("/interrupt") for c in fake.calls())
     assert result.tool_calls == 1  # the work before the stop is still reported
     # Polled often: the loop asks at most 1 s apart (the margin is for a loaded machine).
     assert max(b - a for a, b in zip(asked, asked[1:], strict=False)) < 5.0
@@ -269,7 +272,7 @@ def test_a_budget_stop_that_never_fires_changes_nothing(tmp_path: Path, worktree
     fake = FakeOpenCode(tmp_path / "oc", Script([edit("app.py", "x = 1\n"), say("Done.")]))
     result = run_with_budget(fake, worktree, lambda: None)
     assert result.status == "finished" and result.error is None and result.outcome is None
-    assert not any(c["path"].endswith("/abort") for c in fake.calls())
+    assert not any(c["path"].endswith("/interrupt") for c in fake.calls())
 
 
 def test_default_timeout_is_twenty_minutes():
@@ -327,20 +330,23 @@ def test_config_env_and_isolation(tmp_path: Path, worktree, monkeypatch):
     assert result.finished
     (launch,) = fake.launches()
     assert Path(launch["cwd"]).resolve() == worktree.path.resolve()
-    assert launch["argv"][-6:] == ["serve", "--pure", "--hostname", "127.0.0.1", "--port", "0"]
+    # 2.5 has no --pure; the driver picks the port (the sandbox keeps the writer off it)
+    assert launch["argv"][-5:-1] == ["serve", "--hostname", "127.0.0.1", "--port"]
+    assert launch["argv"][-1].isdigit() and int(launch["argv"][-1]) > 0
 
     cfg = launch["config"]
-    prov = cfg["provider"]["fman"]
-    assert prov["options"]["baseURL"] == PROXY
-    assert prov["npm"] == "@ai-sdk/openai-compatible"
+    prov = cfg["providers"]["fman"]
+    assert prov["settings"]["baseURL"] == PROXY
+    assert prov["package"] == "aisdk:@ai-sdk/openai-compatible"
     assert list(prov["models"]) == ["qwen3.6:35b-a3b"]
-    assert cfg["model"] == "fman/qwen3.6:35b-a3b" and cfg["enabled_providers"] == ["fman"]
-    assert cfg["share"] == "disabled" and cfg["autoupdate"] is False
-    perms = json.dumps(cfg["permission"])
+    assert cfg["model"] == {"providerID": "fman", "model": "qwen3.6:35b-a3b"}
+    assert cfg["policies"][-1] == {"action": "provider.use", "resource": "fman", "effect": "allow"}
+    assert cfg["share"] == "disabled" and cfg["update"] == "disable"
+    assert cfg["warming"] is False and cfg["websearch"] is False and cfg["automations"] is False
+    perms = json.dumps(cfg["permissions"])
     assert '"ask"' not in perms  # an unattended run never waits for a human
-    assert cfg["permission"]["external_directory"] == "deny"
-    assert cfg["permission"]["question"] == "deny"
-    assert cfg["permission"]["doom_loop"] == "deny"
+    denied = {r["action"] for r in cfg["permissions"] if r["effect"] == "deny"}
+    assert {"external_directory", "question", "doom_loop", "execute", "skill"} <= denied
 
     env = launch["env"]
     assert env["OPENCODE_CONFIG"] == launch["config_path"] != "/user/global/opencode.json"
@@ -354,21 +360,21 @@ def test_config_env_and_isolation(tmp_path: Path, worktree, monkeypatch):
         assert gone not in launch["env_names"]
     assert not Path(launch["config_path"]).resolve().is_relative_to(worktree.path.resolve())
 
-    # every request carried the password (the fake answers 401 otherwise) and the directory
+    # every request carried the password (the fake answers 401 otherwise); 2.5 keeps the
+    # directory and the model on the session
     calls = fake.calls()
-    assert {c["path"] for c in calls} >= {"/session", "/event"}
-    assert all(c["query"].get("directory") == [str(worktree.path.resolve())] for c in calls)
-    prompt = next(c for c in calls if c["path"].endswith("/prompt_async"))
-    assert prompt["body"]["model"] == {"providerID": "fman", "modelID": "qwen3.6:35b-a3b"}
-    assert prompt["body"]["parts"] == [
-        {"type": "text", "text": "Change hello() to return 'hello'."}
-    ]
+    assert {c["path"] for c in calls} >= {"/api/info", "/api/session", "/api/event"}
+    create = next(c for c in calls if c["path"] == "/api/session")
+    assert create["body"]["location"] == {"directory": str(worktree.path.resolve())}
+    assert create["body"]["model"] == {"id": "qwen3.6:35b-a3b", "providerID": "fman"}
+    prompt = next(c for c in calls if c["path"].endswith("/prompt"))
+    assert prompt["body"] == {"text": "Change hello() to return 'hello'."}
     assert worktree.changed_files() == []  # nothing of ours lands in the PR diff
 
 
 def test_build_config_strips_trailing_slash():
     cfg = build_config(ENDPOINT, "http://127.0.0.1:1/a/9/v1/")
-    assert cfg["provider"]["fman"]["options"]["baseURL"] == "http://127.0.0.1:1/a/9/v1"
+    assert cfg["providers"]["fman"]["settings"]["baseURL"] == "http://127.0.0.1:1/a/9/v1"
 
 
 def test_state_dir_inside_the_worktree_is_refused(worktree):
@@ -382,17 +388,18 @@ def test_state_dir_inside_the_worktree_is_refused(worktree):
         server.start()
 
 
-def test_permission_and_question_asks_are_rejected(tmp_path: Path, worktree):
-    fake = FakeOpenCode(
-        tmp_path / "oc", Script([ask_permission("bash", ["rm -rf /"]), ask_question(), say("ok")])
-    )
+def test_permission_asks_are_rejected(tmp_path: Path, worktree):
+    """2.5's reply route and body (``decision: reject``), on the asking session; the
+    question tool is denied in 2.5, so only permission asks come."""
+    fake = FakeOpenCode(tmp_path / "oc", Script([ask_permission("shell", ["rm -rf /"]), say("ok")]))
     t0 = time.monotonic()
     result = run(fake, worktree)
-    assert result.finished and result.permission_rejections == 2
+    assert result.finished and result.permission_rejections == 1
     assert time.monotonic() - t0 < 15  # no 30 s wait in the fake: we answered at once
-    replies = [c for c in fake.calls() if c["path"].startswith("/permission/")]
-    assert replies and replies[0]["body"]["reply"] == "reject"
-    assert any(c["path"].endswith("/reject") and "/question/" in c["path"] for c in fake.calls())
+    replies = [c for c in fake.calls() if "/permission/" in c["path"]]
+    assert len(replies) == 1 and replies[0]["path"].endswith("/reply")
+    assert replies[0]["path"].startswith(f"/api/session/{result.session_id}/permission/")
+    assert replies[0]["body"]["decision"] == "reject"
 
 
 # --------------------------------------------------------------------------- failures
@@ -425,23 +432,20 @@ def test_startup_failure_is_errored(tmp_path: Path, worktree):
 
 def test_a_models_output_limit_reaches_the_opencode_process(tmp_path: Path, worktree):
     """Issue #159 (2026-12-10): OpenCode's default of 32,000 output tokens went to
-    reasoning four times and the reply came back empty. The env var is the only way to
-    raise it (see ``server_env``)."""
-    echo = tmp_path / "echo-opencode"
-    echo.write_text('#!/bin/sh\necho "cap=[$OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX]" >&2\nexit 1\n')
-    echo.chmod(0o755)
-    base = {k: v for k, v in os.environ.items() if k != "OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX"}
-    driver = OpenCodeDriver(opencode_bin=str(echo), state_root=tmp_path / "state", base_env=base)
-
-    def cap(endpoint: ModelEndpoint, attempt_id: int) -> str:
-        result = driver.run(
-            attempt_id=attempt_id, worktree=worktree, prompt="x", endpoint=endpoint,
-            proxy_base_url=PROXY,
-        )  # fmt: skip
-        return result.error or ""
-
-    assert "cap=[64000]" in cap(replace(ENDPOINT, max_output_tokens=64_000), 1)
-    assert "cap=[]" in cap(ENDPOINT, 2)  # unset: OpenCode's own default
+    reasoning four times and the reply came back empty. In 2.5 a model's ``limit.output``
+    is its call's output cap (checked on the real 2.5.0 server: the request's
+    ``max_completion_tokens`` follows it), so the model entry carries it."""
+    fake = FakeOpenCode(tmp_path / "oc", Script([say("ok")]))
+    run(fake, worktree)
+    fake.driver().run(
+        attempt_id=8, worktree=worktree, prompt="x",
+        endpoint=replace(ENDPOINT, max_output_tokens=64_000), proxy_base_url=PROXY,
+    )  # fmt: skip
+    default, raised = (
+        launch["config"]["providers"]["fman"]["models"][ENDPOINT.model]["limit"]["output"]
+        for launch in fake.launches()
+    )
+    assert (default, raised) == (32_000, 64_000)
 
 
 # --------------------------------------------------------------------------- the HTTP adapter
@@ -459,7 +463,7 @@ def test_adapter_against_fake_server_in_process(tmp_path: Path):
             bad.health()
         bad.close()
         api = OpenCodeSession(url, directory=tmp_path / "w", auth=("opencode", "pw"))
-        assert api.health()["version"] == "1.18.7"
+        assert api.health()["version"] == "2.5.0"
         stop = threading.Event()
         got: list = []
         events = api.events(stop)
@@ -484,50 +488,75 @@ def test_adapter_against_fake_server_in_process(tmp_path: Path):
         server.stop()
 
 
-def test_parse_event_shapes_from_opencode_1_18_7():
-    # Shapes as seen from the real server (GET /event) and its OpenAPI document.
-    assert parse_event({"id": "evt_1", "type": "server.connected", "properties": {}}) == (
+def _v2(type_: str, created: int = 0, **data) -> dict:
+    """A 2.5 event as the real 2.5.0 server sends it on ``GET /api/event``."""
+    return {"id": "evt_1", "created": created, "type": type_, "data": data}
+
+
+def test_parse_event_shapes_from_opencode_2_5():
+    """Shapes as a real 2.5.0 server sent them with a fake model (2026-12-10)."""
+    p = oc.EventParser()
+    assert p.parse({"id": "e", "type": "server.connected", "data": {"stream": "s"}}) == [
         oc.Connected()
+    ]
+    assert p.parse(_v2("session.execution.started", sessionID="ses_1")) == [
+        oc.StatusEvent("ses_1", "busy")
+    ]
+    assert p.parse(_v2("session.step.started", sessionID="ses_1", assistantMessageID="msg_1")) == [
+        oc.MessageEvent("ses_1", "msg_1", "assistant", False)
+    ]
+    base = {"sessionID": "ses_1", "assistantMessageID": "msg_1", "id": "call_1"}
+    assert p.parse(_v2("session.tool.input.started", **base, name="shell")) == []
+    started = p.parse(_v2("session.tool.called", 1000, **base, input={"command": "false"}))
+    assert started == [oc.ToolStartedEvent("call_1", "msg_1", "ses_1", "shell")]
+    failed = p.parse(
+        _v2(
+            "session.tool.failed",
+            2000,
+            **base,
+            error={"type": "tool.execution", "message": "exit 1"},
+        )
     )
-    assert parse_event(
-        {"type": "session.status", "properties": {"sessionID": "ses_1", "status": {"type": "idle"}}}
-    ) == oc.StatusEvent("ses_1", "idle")
-    assert parse_event({"type": "session.idle", "properties": {"sessionID": "ses_1"}}) == (
-        oc.IdleEvent("ses_1")
-    )
-    part = {
-        "id": "prt_1",
-        "sessionID": "ses_1",
-        "messageID": "msg_1",
-        "type": "tool",
-        "callID": "call_1",
-        "tool": "bash",
-        "state": {
-            "status": "error",
-            "input": {"command": "false"},
-            "error": "exit 1",
-            "time": {"start": 1000, "end": 2000},
-        },
-    }
-    ev = parse_event({"type": "message.part.updated", "properties": {"part": part, "time": 1}})
-    assert ev == ToolEvent(
-        "call_1", "bash", {"command": "false"}, "exit 1", True, "ses_1", 1000, 2000, "msg_1"
-    )
-    part["state"] = {"status": "running", "input": {}, "time": {"start": 1}}
-    assert parse_event({"type": "message.part.updated", "properties": {"part": part}}) == (
-        oc.ToolStartedEvent("call_1", "msg_1", "ses_1")
-    )
-    err = parse_event(
-        {
-            "type": "session.error",
-            "properties": {
-                "sessionID": "ses_1",
-                "error": {"name": "MessageAbortedError", "data": {"message": "aborted"}},
-            },
-        }
-    )
-    assert err == oc.ErrorEvent("ses_1", "MessageAbortedError", "MessageAbortedError: aborted")
-    assert parse_event({"type": "lsp.updated", "properties": {}}) is None
+    assert failed == [
+        ToolEvent(
+            "call_1", "shell", {"command": "false"}, "exit 1", True, "ses_1", 1000, 2000, "msg_1"
+        )
+    ]
+    text = {"sessionID": "ses_1", "assistantMessageID": "msg_1", "ordinal": 0}
+    assert p.parse(_v2("session.text.delta", **text, delta="He")) == [
+        TextEvent("ses_1", "msg_1", "msg_1:0", "He")
+    ]
+    assert p.parse(_v2("session.text.ended", **text, text="Hello")) == [
+        TextEvent("ses_1", "msg_1", "msg_1:0", "Hello")
+    ]
+    tokens = {"input": 5000, "output": 20, "reasoning": 0, "cache": {"read": 0, "write": 0}}
+    ended = p.parse(
+        _v2("session.step.ended", sessionID="ses_1", assistantMessageID="msg_1", finish="stop",
+            tokens=tokens, cost=0.25)
+    )  # fmt: skip
+    assert ended == [
+        oc.MessageEvent("ses_1", "msg_1", "assistant", True, 5000, 20, 0.25, finish="stop")
+    ]
+    assert p.parse(_v2("session.execution.succeeded", sessionID="ses_1")) == [oc.IdleEvent("ses_1")]
+    interrupted = p.parse(_v2("session.execution.interrupted", sessionID="ses_1", reason="user"))
+    assert interrupted == [
+        oc.ErrorEvent("ses_1", oc.ABORTED, f"{oc.ABORTED}: user"),
+        oc.IdleEvent("ses_1"),
+    ]
+    err = {"type": "provider.invalid-request", "message": "refused at the per-attempt budget"}
+    assert p.parse(_v2("session.execution.failed", sessionID="ses_1", error=err)) == [
+        oc.ErrorEvent(
+            "ses_1",
+            "provider.invalid-request",
+            "provider.invalid-request: refused at the per-attempt budget",
+        ),
+        oc.IdleEvent("ses_1"),
+    ]
+    asked = {"id": "per_1", "sessionID": "ses_2", "action": "shell", "resources": ["echo hi"]}
+    assert p.parse(_v2("permission.asked", **asked)) == [
+        oc.PermissionEvent("per_1", "ses_2", "shell", ("echo hi",))
+    ]
+    assert p.parse(_v2("lsp.updated")) == []
 
 
 class _NoStoredSession:
@@ -580,23 +609,20 @@ def _msg(role: str, *texts: str, **info) -> dict:
 
 
 def test_a_compaction_summary_is_never_the_attempts_final_text():
-    """Shapes from the real 1.18.7 server after an auto compaction (2026-12-09): a user
-    message with a ``compaction`` part, the summary as an assistant message with
-    ``summary: true`` / ``mode: "compaction"``, then a synthetic "Continue" user message.
-    A run stopped right there (budget, timeout) ends on the summary; its final text is
-    the writer's last own words, from the stored session and from the event stream."""
+    """2.5 (real 2.5.0 server, 2026-12-10): a compaction is ``session.compaction.started``
+    then ``.ended`` with the summary text; the summary is stored as a ``compaction``
+    message (``OpenCodeSession.messages`` gives it as an assistant message with
+    ``summary``). A run stopped right there (budget, timeout) ends on the summary; its
+    final text is the writer's last own words, from the stored session and from the
+    event stream."""
     work = _msg("assistant", "Reading the tests first.", mode="build")
-    summary = _msg("assistant", "## Objective\n- fix it", mode="compaction", summary=True)
+    summary = _msg("assistant", "## Objective\n- fix it", summary=True)
     api = _StoredMessages([_msg("user", "Fix it."), work, summary])
     assert api.final_text() == "Reading the tests first."
 
     ev = parse_event(
-        {
-            "type": "message.updated",
-            "properties": {"info": {"id": "msg_s", "sessionID": "ses_1", "role": "assistant",
-                                    "summary": True, "mode": "compaction", "time": {},
-                                    "finish": "stop"}},
-        }
+        _v2("session.compaction.ended", sessionID="ses_1", reason="auto", text="## Objective",
+            tokens={"input": 900, "output": 50}, cost=0)
     )  # fmt: skip
     assert isinstance(ev, oc.MessageEvent) and ev.summary is True and ev.finish == "stop"
     run = oc._Run(session_id="ses_1")
@@ -644,11 +670,11 @@ def test_the_writer_rules_go_to_a_read_only_file_outside_the_writers_reach(
     policy = _sandbox_on(tmp_path, worktree, monkeypatch)
     fake = FakeOpenCode(tmp_path / "oc", Script([say("Done.")]))
     fake.driver(keep_state=True).run(
-        attempt_id=7, worktree=worktree, prompt=wp.text, endpoint=ENDPOINT,
+        attempt_id=7, worktree=worktree, prompt=wp.text, endpoint=CLOUD,
         proxy_base_url=PROXY, timeout=20.0, writer_rules=wp.rules, sandbox=policy,
     )  # fmt: skip
     (launch,) = fake.launches()
-    assert launch["config"]["compaction"] == {"auto": True}
+    assert launch["config"]["compaction"] == oc.ATTEMPT_COMPACTION
     (rules,) = launch["config"]["instructions"]
     path = Path(rules)
     state = Path(launch["env"]["OPENCODE_CONFIG"]).parent
@@ -664,7 +690,7 @@ def test_the_writer_rules_go_to_a_read_only_file_outside_the_writers_reach(
     # Without keep_state the rules go with the state dir.
     gone = FakeOpenCode(tmp_path / "oc3", Script([say("Done.")]))
     gone.driver().run(
-        attempt_id=8, worktree=worktree, prompt=wp.text, endpoint=ENDPOINT,
+        attempt_id=8, worktree=worktree, prompt=wp.text, endpoint=CLOUD,
         proxy_base_url=PROXY, timeout=20.0, writer_rules=wp.rules, sandbox=policy,
     )  # fmt: skip
     (launch,) = gone.launches()
@@ -852,3 +878,192 @@ def test_an_answer_whose_message_made_tool_calls_never_ends_the_run():
         oc.handle_event(e, run2, api, lambda t: None)
     assert oc.handle_event(_msg_ev("u4", "user"), run2, api, lambda t: None) is False
     assert api.aborts == 0
+
+
+# --------------------------------------------------------------------------- OpenCode 2.5
+
+
+def test_a_tool_outside_the_intended_set_ends_the_attempt(tmp_path: Path, worktree):
+    """An OpenCode update that adds a tool must not reach the model silently: at the
+    first model call the offered tools are checked (``check_tools``) and the run ends."""
+    from fakes.opencode import OFFERED
+
+    fake = FakeOpenCode(
+        tmp_path / "oc", Script([say("hi"), hang()], offered_tools=[*OFFERED, "execute"])
+    )
+    result = run(fake, worktree)
+    assert result.status == "errored"
+    assert result.error == "OpenCode offered tools the worker does not allow: execute"
+    assert result.forbidden_tool == "execute"  # set aside by the worker, not counted
+    assert any(c["path"].endswith("/interrupt") for c in fake.calls())
+    ok = FakeOpenCode(tmp_path / "oc2", Script([say("hi")]))
+    assert run(ok, worktree).finished
+
+
+def test_a_failed_compaction_is_reported_as_such(tmp_path: Path, worktree):
+    """2.5 fails the session when its summary misses the template twice (seen on the real
+    2.5.0 server); the result says so, and the worker sets the attempt aside."""
+    fake = FakeOpenCode(tmp_path / "oc", Script([read("app.py"), compact(fail=True), say("x")]))
+    result = run(fake, worktree)
+    assert result.status == "errored" and result.compaction_failed
+    assert result.error and result.error.startswith("compaction.failed")
+    plain = FakeOpenCode(tmp_path / "oc2", Script([fail("upstream model error")]))
+    assert not run(plain, worktree).compaction_failed
+
+
+def test_a_compaction_keeps_the_writers_own_final_text(tmp_path: Path, worktree):
+    fake = FakeOpenCode(tmp_path / "oc", Script([read("app.py"), compact(), say("Done it.")]))
+    result = run(fake, worktree)
+    assert result.finished and result.final_message == "Done it."
+    assert result.assistant_messages == 1  # the summary is not one of the writer's
+
+
+def test_another_opencode_version_is_refused_at_start(tmp_path: Path, worktree):
+    fake = FakeOpenCode(tmp_path / "oc", Script([say("hi")], version="1.18.7"))
+    result = run(fake, worktree)
+    assert result.status == "errored" and result.session_id is None
+    assert result.error and "OpenCode 1.18.7 found, 2.5.x needed" in result.error
+    assert not any(c["path"] == "/api/session" for c in fake.calls())
+
+
+def test_stored_messages_are_read_page_by_page_newest_first(tmp_path: Path):
+    """2.5.0 refuses a page over 200 and pages with ``order=desc`` + ``cursor.next``
+    (the fake does the same): all 450 messages come back, oldest first."""
+    (tmp_path / "w").mkdir()
+    server = FakeOpenCodeServer(Script([]), directory=tmp_path / "w", password="pw")
+    url = server.start()
+    try:
+        api = OpenCodeSession(url, directory=tmp_path / "w", auth=("opencode", "pw"))
+        sid = api.create("t", model_id="m")
+        server.sessions[sid].messages.extend(
+            {"id": f"msg_{i:04d}", "type": "user", "text": f"q{i}"} for i in range(450)
+        )
+        got = api.messages()
+        assert [m["info"]["id"] for m in got] == [f"msg_{i:04d}" for i in range(450)]
+        pages = [c for c in server.calls if c["path"].endswith("/message")]
+        assert len(pages) == 3 and all(int(c["query"]["limit"][0]) <= 200 for c in pages)
+        assert pages[0]["query"]["order"] == ["desc"]
+        # as the real 2.5.0 server (checked with 233 stored messages, 2026-12-11)
+        big = httpx.get(f"{url}/api/session/{sid}/message", params={"limit": "201"},
+                        auth=("opencode", "pw"))  # fmt: skip
+        assert big.status_code == 400 and "less than or equal to 200" in big.text
+        api.close()
+    finally:
+        server.stop()
+
+
+def test_a_call_to_a_tool_the_worker_does_not_allow_ends_the_run(tmp_path: Path, worktree):
+    """OpenCode checks ``opencode_worktree_remove``'s permission on the path as written
+    but removes the resolved one (a symlink ``self -> .`` passed on the real 2.5.0
+    server): any call to it, or to a tool outside the set, interrupts the session.
+    A name OpenCode repairs (``bash``) or refuses itself (``todowrite``) does not."""
+    fake = FakeOpenCode(
+        tmp_path / "oc",
+        Script([tool("opencode_worktree_remove", {"directory": "self"}, "x"), hang()]),
+    )
+    result = run(fake, worktree)
+    assert result.status == "errored" and result.forbidden_tool == "opencode_worktree_remove"
+    assert "does not allow: opencode_worktree_remove" in (result.error or "")
+    assert any(c["path"].endswith("/interrupt") for c in fake.calls())
+    assert oc.forbidden_start("opencode_worktree_remove") and not oc.forbidden_start("x")
+
+
+def test_a_wrong_tool_name_is_a_harmless_mistake_but_a_new_tool_that_ran_is_not(
+    tmp_path: Path, worktree
+):
+    """2.5.0 answers a name it does not offer ("Read", "Bash", "todowrite") with "No tool
+    named ..." and runs nothing: the model sees that and goes on. A tool outside the set
+    that OpenCode really ran (one a later version adds) ends the run."""
+    refused = 'No tool named "Read" is currently available. Please use a tool from the list.'
+    fake = FakeOpenCode(
+        tmp_path / "oc",
+        Script([tool("Read", {"path": "app.py"}, error=refused),
+                tool("todowrite", {}, error=refused), say("ok")]),
+    )  # fmt: skip
+    result = run(fake, worktree)
+    assert result.finished and result.forbidden_tool is None
+    ran = FakeOpenCode(tmp_path / "oc2", Script([tool("deploy_tool", {}, "deployed"), hang()]))
+    result = run(ran, worktree)
+    assert result.status == "errored" and result.forbidden_tool == "deploy_tool"
+    assert any(c["path"].endswith("/interrupt") for c in ran.calls())
+
+
+def test_commit_all_commits_a_change_the_writer_hid_with_an_index_bit(worktree):
+    """A writer that runs ``git update-index --assume-unchanged`` on a file it changed
+    cannot keep that change out of the commit the checks verify."""
+    (worktree.path / "app.py").write_text("def hello():\n    return 'hidden'\n")
+    subprocess.run(["git", "update-index", "--assume-unchanged", "app.py"], cwd=worktree.path,
+                   check=True)  # fmt: skip
+    assert worktree.commit_all("attempt") is not None
+    assert "return 'hidden'" in worktree.diff_text()
+
+
+def test_a_run_that_ends_while_the_stream_is_down_is_not_waited_out(tmp_path: Path, worktree):
+    """The event stream drops and the session finishes before it reconnects (its
+    ``session.execution.succeeded`` is lost): after the reconnect the driver asks whether
+    the session still runs instead of waiting for the timeout."""
+    from fakes.opencode import drop_stream, sleep
+
+    fake = FakeOpenCode(tmp_path / "oc", Script([say("working"), drop_stream(), say("done")]))
+    t0 = time.monotonic()
+    result = run(fake, worktree, timeout=60.0)
+    assert result.finished and time.monotonic() - t0 < 30
+    # the stream saw only "working": the rest of the message came from the stored session
+    assert result.final_message == "workingdone"
+    busy = FakeOpenCode(
+        tmp_path / "oc2", Script([say("working"), drop_stream(), sleep(3), say("done")])
+    )
+    assert run(busy, worktree, timeout=60.0).final_message == "workingdone"  # still running
+
+
+def test_separate_stream_drops_over_one_attempt_do_not_add_up(tmp_path, worktree):
+    """Four drops, each followed by a good reconnect, over one attempt: the count of
+    failed connections starts over at each reconnect, so the run goes on to its end
+    rather than stopping at the third drop."""
+    from fakes.opencode import drop_stream, sleep
+
+    steps = [say("a")]
+    for _ in range(4):
+        steps += [drop_stream(), sleep(1.5), say("b")]
+    result = run(FakeOpenCode(tmp_path / "oc", Script(steps)), worktree, timeout=60.0)
+    assert result.finished and result.error is None, result.error
+    assert result.final_message == "abbbb"
+
+
+def test_a_reconnect_during_a_gap_in_the_active_list_does_not_end_the_run(tmp_path, worktree):
+    """``/api/session/active`` leaves the running session out of one answer right after
+    the reconnect: the run is not taken as finished (the absence must persist)."""
+    from fakes.opencode import drop_stream, sleep
+
+    script = Script([say("working"), drop_stream(), sleep(3), say("done")], active_misses=1)
+    result = run(FakeOpenCode(tmp_path / "oc", script), worktree, timeout=60.0)
+    assert result.finished and result.final_message == "workingdone"
+
+
+def test_a_failing_status_read_after_a_reconnect_keeps_the_run_going(tmp_path, worktree, caplog):
+    """The status read fails after the reconnect: the run goes on (logged) and ends on
+    the next event, not as finished early nor as an error."""
+    from fakes.opencode import drop_stream, sleep
+
+    script = Script([say("working"), drop_stream(), sleep(2), say("done")], active_status=500)
+    with caplog.at_level("WARNING", logger="foreman_inator.runner.opencode"):
+        result = run(FakeOpenCode(tmp_path / "oc", script), worktree, timeout=60.0)
+    assert result.finished and result.final_message == "workingdone"
+    assert "session status not read after a reconnect" in caplog.text
+
+
+def test_run_ended_needs_two_reads_and_survives_a_failing_one():
+    class Api:
+        def __init__(self, answers):
+            self.answers = list(answers)
+
+        def status(self):
+            a = self.answers.pop(0)
+            if isinstance(a, Exception):
+                raise a
+            return a
+
+    assert oc.run_ended(Api([{}, {}]), "ses_1", confirm_after=0)
+    assert not oc.run_ended(Api([{}, {"ses_1": {"type": "busy"}}]), "ses_1", confirm_after=0)
+    assert not oc.run_ended(Api([OpenCodeError("500")]), "ses_1", confirm_after=0)
+    assert not oc.run_ended(Api([{}, OpenCodeError("500")]), "ses_1", confirm_after=0)

@@ -128,6 +128,23 @@ EXCLUDES = (
 )
 
 
+def instruction_file_refusal(owned_files: Any, sandbox_mode: str) -> SetupFailed | None:
+    """OpenCode 2.5: the writer's sandbox refuses nested ``AGENTS.md`` / ``CLAUDE.md``
+    (``runner.sandbox``), so an issue that must change one cannot be done by the writer.
+    The attempt is not run and the ticket is flagged with this, rather than failing
+    silently. None when nothing is in the way (or the sandbox is off)."""
+    if sandbox_mode == "off":
+        return None
+    blocked = sandbox.nested_instruction_files(owned_files or ())
+    if not blocked:
+        return None
+    return SetupFailed(
+        "instruction_file",
+        "the writer cannot read or edit nested instruction files under the sandbox: "
+        f"{', '.join(blocked)}; change them yourself",
+    )
+
+
 class _Cancelled(Exception):
     pass
 
@@ -138,6 +155,16 @@ class _Stalled(_Cancelled):
     cut short by a crash: the policy re-runs it on the same model, at most
     ``MAX_INTERRUPTED`` times per ticket, and it never counts against the model or moves
     the ticket up the ladder."""
+
+
+class _SetAside(_Stalled):
+    """An attempt OpenCode ended for a reason that is not the model failing the task
+    (OpenCode 2.5: a context summary that missed its template, or a call to a tool the
+    worker does not allow). Set aside like a stalled reply; ``why`` goes in the log."""
+
+    def __init__(self, why: str) -> None:
+        super().__init__(why)
+        self.why = why
 
 
 class AttemptSteps:
@@ -430,6 +457,10 @@ class AttemptSteps:
             att, passed, vr, diff = self._run_attempt(
                 ticket, att, wt, endpoint, cmd, cancel, conflicted=conflicted, template=template
             )
+        except _SetAside as exc:
+            log.warning("ticket %d: attempt %d set aside, not counted: %s", ticket.id, att.id,
+                        exc.why)  # fmt: skip
+            return None
         except _Stalled:
             log.warning(
                 "ticket %d: attempt %d ended on a %s reply that stalled (no output); set "
@@ -597,6 +628,9 @@ class AttemptSteps:
         ):
             span.set_attribute("conventions.sha256", conv.sha256)  # #38: which rules
             try:
+                refusal = instruction_file_refusal(ticket.owned_files, self.config.sandbox)
+                if refusal is not None:
+                    raise refusal
                 self.prepare_worktree(ticket, att, wt)
                 result = self._launch_writer_once_more(
                     ticket=ticket,
@@ -609,6 +643,8 @@ class AttemptSteps:
                     timeout=self.attempt_timeout,
                     cancel=cancel,
                     budget_stop=lambda: self._budget_spent(att.id),
+                    # once with compaction off after OpenCode's summary failed (#2.5)
+                    compaction=not self._take_no_compaction(ticket.id),
                 )
             except SetupFailed as exc:
                 span.set_attribute("attempt.outcome", "setup_failed")
@@ -616,15 +652,52 @@ class AttemptSteps:
                 raise
             if cancel.is_set() or getattr(result, "cancelled", False):
                 self._supersede(att, rec)
+            self._check_compactions(att.id, result)
+            set_aside = None
+            if getattr(result, "wrong_version", False):
+                # The OpenCode that ran is not 2.5.x (changed under the running worker):
+                # pause all work until it is, without counting this or flagging the ticket.
+                self.pause_for_opencode(result.error or "OpenCode is not 2.5.x")  # type: ignore[attr-defined]
+                set_aside = ("opencode_version", result.error or "OpenCode is not 2.5.x")
+            elif getattr(result, "compaction_failed", False):
+                # OpenCode 2.5 fails the session when its context summary misses the
+                # template twice: not the model failing the task. Re-run once, on the
+                # same model, with compaction off (a second summary would likely fail the
+                # same way and pay the whole context again).
+                self._no_compaction().add(ticket.id)
+                set_aside = (
+                    "compaction_failed",
+                    "OpenCode's context summary failed; re-run with compaction off",
+                )
+            elif getattr(result, "forbidden_tool", None):
+                set_aside = (
+                    "forbidden_tool",
+                    f"the model called {result.forbidden_tool}, "
+                    "which the worker does not allow; the session was stopped",
+                )
+            if set_aside is not None:
+                self.store.finish_attempt(att.id, "superseded")
+                span.set_attribute("attempt.outcome", "superseded")
+                span.set_attribute("attempt.stopped_reason", set_aside[0])
+                rec.close("superseded", stopped_reason=set_aside[0])
+                raise _SetAside(set_aside[1])
             if result.finished and self._stalled(att.id):
                 self.store.finish_attempt(att.id, "superseded")
                 span.set_attribute("attempt.outcome", "superseded")
                 span.set_attribute("attempt.stopped_reason", "model_stalled")
                 rec.close("superseded", stopped_reason="model_stalled")
                 raise _Stalled
+            # Under the sandbox the writer cannot read nested instruction files, and a
+            # ticket that owns one never gets here: any change to one is undone, not
+            # committed (it would reach later writers through the repo's conventions).
+            undone = wt.restore_instruction_files() if self.config.sandbox != "off" else []
+            undone_note = sandbox.instruction_note(undone)
+            if undone_note:
+                span.set_attribute("attempt.instruction_files_undone", len(undone))
             head = wt.commit_all(
                 f"foreman-inator: issue #{ticket.issue_number}, attempt {att.id}\n\n"
                 f"Model {endpoint.name} (tier {att.tier}). Refs #{ticket.issue_number}."
+                + (f"\n\n{undone_note}" if undone_note else "")
             )
             diff = wt.diff_stats()
             unfinished = None
@@ -679,6 +752,8 @@ class AttemptSteps:
                 passed = vr.passed
                 if unfinished and not passed:  # the reason first, then the test output
                     _write(out_path, _after(unfinished, _read(out_path)))
+            if undone_note:  # said first in the attempt's output (and kept on a pass)
+                _write(out_path, _after(undone_note, _read(out_path)))
             outcome = None if passed else "failed_checks"
             att = self.store.finish_attempt(
                 att.id,
@@ -687,7 +762,9 @@ class AttemptSteps:
                 diff_files=diff.diff_files,
                 diff_lines=diff.diff_lines,
                 # A pass with failures set aside keeps its output: it says which and why.
-                verify_output_path=None if passed and not _set_aside(vr) else str(out_path),
+                verify_output_path=(
+                    None if passed and not _set_aside(vr) and not undone_note else str(out_path)
+                ),
             )
             span.set_attribute("attempt.outcome", outcome or "checks_passed")
             span.set_attribute("attempt.diff_lines", diff.diff_lines)
@@ -793,6 +870,8 @@ class AttemptSteps:
             cancel = kw.get("cancel")
             if cancel is not None and cancel.is_set():
                 return result
+            if getattr(result, "wrong_version", False):
+                return result  # not a setup failure of this ticket: the worker pauses
             failure = setup_failure(result, proxy_tokens=self._proxy_tokens(kw["attempt_id"]))
             if failure is None:
                 return result
@@ -814,6 +893,36 @@ class AttemptSteps:
         usage adds to the row)."""
         a = self.store.get_attempt(attempt_id)
         return int(a.tokens_in or 0) + int(a.tokens_out or 0)
+
+    def _no_compaction(self) -> set[int]:
+        """Tickets whose NEXT attempt runs with compaction off (after a failed summary)."""
+        if not hasattr(self, "_no_compaction_tickets"):
+            self._no_compaction_tickets: set[int] = set()
+        return self._no_compaction_tickets
+
+    def _take_no_compaction(self, ticket_id: int) -> bool:
+        """Whether this attempt runs with compaction off: once, for the one re-run after a
+        failed summary; every later attempt (an escalation included) compacts again."""
+        if ticket_id in self._no_compaction():
+            self._no_compaction().discard(ticket_id)
+            return True
+        return False
+
+    def _check_compactions(self, attempt_id: int, result: Any) -> None:
+        """The driver's count of OpenCode compactions against the proxy's count of calls
+        it recognised as compaction calls (``budget_notice.COMPACTION_PROMPTS``): a
+        mismatch means OpenCode changed its summary prompt (or its events), so the budget
+        notice and the stall rule no longer see the summary call."""
+        count = getattr(self.proxy, "compaction_calls", None)
+        if count is None:
+            return
+        seen, calls = int(getattr(result, "compactions", 0) or 0), int(count(attempt_id))
+        if (seen > 0) != (calls > 0):
+            log.warning(
+                "attempt %d: OpenCode compacted %d time(s) but the proxy saw %d compaction "
+                "call(s); check budget_notice.COMPACTION_PROMPTS against this OpenCode",
+                attempt_id, seen, calls,
+            )  # fmt: skip
 
     def _stalled(self, attempt_id: int) -> bool:
         """The proxy saw the attempt's last writer call stall (``_Stalled``)."""

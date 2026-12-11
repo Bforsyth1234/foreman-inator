@@ -170,6 +170,7 @@ from foreman_inator.worker_attempt import AttemptSteps
 from foreman_inator.worker_background import BackgroundSteps
 from foreman_inator.worker_config_reload import ConfigReloadSteps
 from foreman_inator.worker_install import InstallSteps
+from foreman_inator.worker_opencode import OpenCodeVersionSteps
 from foreman_inator.worker_pause import PauseSteps
 from foreman_inator.worker_prune import PruneSteps
 from foreman_inator.worker_publish import PublishSteps
@@ -188,6 +189,7 @@ Policy = Callable[[escalation.History], escalation.Step | None]
 
 
 class Worker(
+    OpenCodeVersionSteps,
     ActionHandlers,
     RouteSteps,
     InstallSteps,  # before AttemptSteps: it overrides prepare_worktree (#45)
