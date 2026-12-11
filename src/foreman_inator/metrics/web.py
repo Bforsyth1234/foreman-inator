@@ -6,7 +6,9 @@
   repo, date range, trend bucket), the writer table (6 core metrics plus AI kickbacks
   per ticket, one row per writer model), the reviewer miss rate per reviewer model,
   writer + reviewer vs. strong writer alone, the two trend lines as inline SVG, and the
-  latest closed tickets. No JavaScript, no external fonts, scripts or styles.
+  latest closed tickets. No JavaScript, no external fonts, scripts or styles. With no
+  local writer model configured (#167) the local-share line and the "Solved locally"
+  headline part are left out.
 * ``GET /api/metrics``: the same numbers as JSON (both come from ``queries.report``).
 
 Each request opens its own ``Store(path, read_only=True)`` (the worker writes
@@ -758,21 +760,52 @@ def _spend_block(rep: q.Report) -> str:
     )
 
 
+def has_local_writer(cfg: Any) -> bool:
+    """#167: whether a ``[[models]]`` entry is ``kind = "local"``. Only writers count:
+    the embedding model and a ``classifier_model`` that is not also a ``[[models]]`` entry
+    never write a change, so they do not make the page show a local share."""
+    return any(m.kind == "local" for m in cfg.models)
+
+
 def render_report(
     rep: q.Report,
     opts: q.FilterOptions,
     *,
     nav: Sequence[tuple[str, str]] = (),
     resources: res.Reading | None = None,
+    show_local: bool = True,
 ) -> str:
+    """The main page. ``show_local`` False (no local writer model is configured, #167)
+    leaves out the local-share chart and the "Solved locally" part of the headline: with
+    no local model the share can only be 0% from now on. The cost chart stays and fills
+    the row on its own (``.charts`` is an auto-fit grid)."""
     cost_points = [(p.bucket, p.cost_per_accepted) for p in rep.trend]
-    local_points = [(p.bucket, p.local_share) for p in rep.trend]
     counts = [p.accepted for p in rep.trend]
-    ls = rep.local_share
+    cost = f"Cost per accepted ticket: {fmt_cost(rep.overall.cost_per_accepted_ticket)}"
     headline = (
-        f'<p class="headline">Solved locally: {fmt_rate(ls)} · Cost per accepted ticket: '
-        f"{fmt_cost(rep.overall.cost_per_accepted_ticket)}</p>"
+        f'<p class="headline">Solved locally: {fmt_rate(rep.local_share)} · {cost}</p>'
+        if show_local
+        else f'<p class="headline">{cost}</p>'
     )
+    charts = (
+        '<div class="charts"><div><h3>Cost per accepted ticket</h3>'
+        + line_chart(cost_points, label="Cost per accepted ticket", fmt=format_cost, counts=counts)
+        + "</div>"
+    )
+    if show_local:
+        local_points = [(p.bucket, p.local_share) for p in rep.trend]
+        charts += (
+            "<div><h3>Share of tickets solved locally</h3>"
+            + line_chart(
+                local_points,
+                label="Share of tickets solved locally",
+                fmt=lambda v: f"{v * 100:.0f}%",
+                y_max=1.0,
+                counts=counts,
+            )
+            + "</div>"
+        )
+    charts += "</div>"
     body = (
         "<h1>foreman-inator metrics</h1>"
         '<p class="lede">Which model should handle which kind of work, and what each '
@@ -794,17 +827,8 @@ def render_report(
         + "<h2>Head-to-head (ab:pair)</h2>"
         + _pairs(rep)
         + f"<h2>Trends (by {e(rep.bucket)} the ticket was accepted)</h2>"
-        + '<div class="charts"><div><h3>Cost per accepted ticket</h3>'
-        + line_chart(cost_points, label="Cost per accepted ticket", fmt=format_cost, counts=counts)
-        + "</div><div><h3>Share of tickets solved locally</h3>"
-        + line_chart(
-            local_points,
-            label="Share of tickets solved locally",
-            fmt=lambda v: f"{v * 100:.0f}%",
-            y_max=1.0,
-            counts=counts,
-        )
-        + "</div></div><h2>Latest closed tickets</h2>"
+        + charts
+        + "<h2>Latest closed tickets</h2>"
         + _recent(rep)
     )
     return render_page("foreman-inator metrics", body, nav=nav)
@@ -830,11 +854,14 @@ def metrics_routes(
 ) -> list[BaseRoute]:
     """``GET /`` and ``GET /api/metrics``. With ``resources_path`` the page shows the
     short resource block (#60) read from that snapshot file. ``config`` (default
-    ``Config()``) gives the spend block its chat sub-cap and the caps' local month."""
+    ``Config()``) gives the spend block its chat sub-cap and the caps' local month, and
+    decides whether the page shows the local share at all (#167: only with a local
+    writer model; ``/api/metrics`` returns it whatever the config)."""
     from foreman_inator.config import Config
     from foreman_inator.spend import Spend
 
     cfg = config if config is not None else Config()
+    show_local = has_local_writer(cfg)
 
     def load(request: Request) -> tuple[q.Report, q.FilterOptions]:
         filt, bucket = parse_filter(request.query_params)
@@ -861,7 +888,9 @@ def metrics_routes(
             body = "<h1>foreman-inator metrics</h1><p>No database yet: run the worker first.</p>"
             return HTMLResponse(render_page("No data", body, nav=nav), 503)
         reading = res.load(resources_path) if resources_path is not None else None
-        return HTMLResponse(render_report(rep, opts, nav=nav, resources=reading))
+        return HTMLResponse(
+            render_report(rep, opts, nav=nav, resources=reading, show_local=show_local)
+        )
 
     def api(request: Request) -> Response:
         try:
@@ -1379,6 +1408,7 @@ __all__ = [
     "create_app",
     "fmt_bytes",
     "full_app",
+    "has_local_writer",
     "is_loopback",
     "line_chart",
     "metrics_routes",

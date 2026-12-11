@@ -29,6 +29,7 @@ T9 acme/lib  11-06 10:00 routed 2: small EXPLORE → rev approve $0.10 → accep
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import re
 from dataclasses import dataclass
@@ -40,11 +41,14 @@ import pytest
 from starlette.testclient import TestClient
 
 from fakes.github import BOT_LOGIN, FakeGitHub
+from foreman_inator import config as cfgmod
+from foreman_inator.config import Config
 from foreman_inator.db.store import Store
 from foreman_inator.metrics import queries as q
 from foreman_inator.metrics.web import (
     MetricsServer,
     create_app,
+    has_local_writer,
     line_chart,
     nice_max,
     serve,
@@ -635,6 +639,88 @@ def test_page_shows_every_metric_and_escapes_db_text(client: TestClient) -> None
     assert "<script" not in body  # no JavaScript at all
     assert "http://" not in body.replace('xmlns="http://www.w3.org/2000/svg"', "")
     assert "secret note text" not in body
+
+
+def _cloud_only(classifier_model: str | None = None) -> Config:
+    """Every writer on a cloud model (tier 1 is GLM under its own name), as a user with
+    no local model has it (#167)."""
+    _inkling, glm, *claude = cfgmod.default_models()
+    models = (dataclasses.replace(glm, name="glm-small", tier=1), glm, *claude)
+    return Config(models=models, classifier_model=classifier_model)
+
+
+def _page(cfg: Config, fx: Fixture) -> str:
+    return TestClient(create_app(fx.path, config=cfg), base_url=BASE).get("/").text
+
+
+def _headline(body: str) -> str:
+    """The page's one headline paragraph, without its ``<p>`` tags."""
+    (inner,) = re.findall(r'<p class="headline">(.*?)</p>', body)
+    return inner
+
+
+def test_page_hides_the_local_share_with_a_cloud_only_config(fx: Fixture, ro: Store) -> None:
+    """#167: with no local writer model the share can only be 0% from now on, so the page
+    shows neither the chart nor the "Solved locally" headline part. The cost chart is the
+    one child of the ``.charts`` grid: no empty gap where the chart was."""
+    body = _page(_cloud_only(), fx)
+    assert "Share of tickets solved locally" not in body
+    assert "Solved locally" not in body
+    assert '<div class="charts"><div><h3>Cost per accepted ticket</h3><svg' in body
+    assert "</svg></div></div><h2>Latest closed tickets</h2>" in body
+    assert body.count("<svg") == 1
+    m = q.report(ro, F()).overall.cost_per_accepted_ticket
+    assert _headline(body) == (
+        f"Cost per accepted ticket: {format_cost(m.value)} <small>({m.count} accepted)</small>"
+    )
+
+
+def test_page_shows_the_local_share_with_one_local_model(fx: Fixture, ro: Store) -> None:
+    """#167: one local ``[[models]]`` entry is enough: the page shows the chart and the
+    headline part, as before."""
+    inkling, *_ = cfgmod.default_models()
+    body = _page(Config(models=(inkling, *_cloud_only().models[1:])), fx)
+    assert "<h3>Share of tickets solved locally</h3><svg" in body
+    assert body.count("<svg") == 2
+    ls = q.report(ro, F()).local_share
+    assert (ls.numerator, ls.denominator) == (5, 7)  # T5 and T6 were accepted on cloud
+    assert _headline(body).startswith(
+        f"Solved locally: {ls.value * 100:.0f}% <small>(5/7)</small> · Cost per accepted ticket: "
+    )
+
+
+@pytest.mark.parametrize("classifier", [None, "inkling-2-mini"])
+def test_a_local_classifier_or_embedder_does_not_count(fx: Fixture, classifier: str | None) -> None:
+    """#167: the config's only local models are the embedder and, with ``classifier``, a
+    classifier that is no ``[[models]]`` entry. Neither writes a change, so the page
+    still hides the chart and the headline part."""
+    cfg = _cloud_only(classifier)
+    assert cfg.embedder().kind == "local"
+    assert (cfg.classifier() is not None) == (classifier is not None)
+    body = _page(cfg, fx)
+    assert "Share of tickets solved locally" not in body
+    assert "Solved locally" not in body
+
+
+def test_has_local_writer_counts_writers_only() -> None:
+    """#167: a classifier that is also a ``[[models]]`` entry is a writer, so it counts."""
+    assert has_local_writer(_cloud_only()) is False
+    assert has_local_writer(_cloud_only("inkling-2-mini")) is False
+    assert has_local_writer(Config(classifier_model="inkling-2-mini")) is True
+
+
+def test_json_keeps_the_local_share_with_a_cloud_only_config(fx: Fixture, ro: Store) -> None:
+    """#167: only the page hides the local share; ``/api/metrics`` still returns it."""
+    c = TestClient(create_app(fx.path, config=_cloud_only()), base_url=BASE)
+    rep = c.get("/api/metrics").json()["report"]
+    want = q.report(ro, F())
+    got = rep["local_share"]
+    assert (got["numerator"], got["denominator"], got["value"]) == (
+        want.local_share.numerator,
+        want.local_share.denominator,
+        want.local_share.value,
+    )
+    assert [p["local_share"] for p in rep["trend"]] == [p.local_share for p in want.trend]
 
 
 def test_page_escapes_model_and_repo_names(tmp_path: Path) -> None:
