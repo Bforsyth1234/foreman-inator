@@ -149,11 +149,19 @@ def test_attempts_compact_at_80k_on_cloud_models_with_a_rules_file():
     assert ATTEMPT_COMPACTION["background"] is False and ATTEMPT_COMPACTION["auto"] is True
     _, entry = _model(cfg)
     limit = entry["limit"]
-    assert limit["context"] - max(limit["output"], COMPACTION_BUFFER) == COMPACT_AT_TOKENS
+    # OpenCode 2.5 compacts at the window less the buffer; the output cap is not part of it.
+    assert limit["context"] - cfg["compaction"]["buffer"] == COMPACT_AT_TOKENS
+    assert cfg["compaction"]["buffer"] >= max(limit["output"], COMPACTION_BUFFER)
+    # The live case that compacted at 120K: an output cap above the least buffer.
     raised = build_config(replace(GLM, max_output_tokens=64_000), PROXY, rules_file=RULES)
     _, entry = _model(raised)
-    assert entry["limit"]["output"] == 64_000
-    assert entry["limit"]["context"] - max(64_000, COMPACTION_BUFFER) == COMPACT_AT_TOKENS
+    assert entry["limit"] == {"context": 144_000, "output": 64_000}
+    assert raised["compaction"]["buffer"] == 64_000
+    assert entry["limit"]["context"] - raised["compaction"]["buffer"] == COMPACT_AT_TOKENS
+    small = build_config(replace(GLM, max_output_tokens=8_000), PROXY, rules_file=RULES)
+    _, entry = _model(small)
+    assert small["compaction"]["buffer"] == COMPACTION_BUFFER
+    assert entry["limit"]["context"] - small["compaction"]["buffer"] == COMPACT_AT_TOKENS
 
 
 def test_no_compaction_without_rules_or_on_a_local_model():
