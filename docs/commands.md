@@ -167,7 +167,12 @@ chat · experiments" block for the range, with chat's share of this month agains
 `chat_monthly_usd`. A cost of a flat-fee plan call is shown as plan credits plus
 its list price, never as money paid (see [`fman status`](#fman-status)), with a
 note under the table that says so; the cost per accepted ticket (headline,
-tables and trend) still counts plan calls at list price. Every page lists all the others in its nav. Buttons are the
+tables and trend) still counts plan calls at list price. The "Share of tickets
+solved locally" trend chart and the "Solved locally" part of the headline
+appear only while a `[[models]]` entry is `kind = "local"`: with cloud models
+alone the page shows the cost trend and "Cost per accepted ticket" only
+(`/api/metrics` still returns the local share; `classifier_model` and the
+embedding model do not count, since neither writes changes). Every page lists all the others in its nav. Buttons are the
 only writes, each behind a form token and a loopback check.
 
 `/chat` is the one page with a script: a small inline one (per-response nonce,
