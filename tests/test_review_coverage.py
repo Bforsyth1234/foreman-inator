@@ -210,12 +210,13 @@ def test_multiprocessing_pool_workers_are_measured(tmp_path, target_python, meth
         "        assert p.map(ops.double, [1]) == [2]\n",
     )
     res = _check(repo, target_python, tmp_path / "work", MP_DIFF)
-    # Never a hard finding. A spawn worker can still be stopped before it saves its data
-    # (a race ``sigterm`` narrows but does not close); the test names the function on an
-    # executed line, so it is then reported as unconfirmed, not as untested.
+    # Never a hard finding. A pool worker can still be stopped before it saves its data
+    # (a race ``sigterm`` narrows but does not close: seen with spawn on macOS and with
+    # fork on Linux CI); the test names the function on an executed line, so it is then
+    # reported as unconfirmed, not as untested.
     assert res.uncovered_functions == (), res
-    if method == "fork" or res.percent == 100.0:
-        assert res.percent == 100.0 and res.unconfirmed_functions == (), res
+    if res.percent == 100.0:
+        assert res.unconfirmed_functions == (), res
     else:
         assert res.unconfirmed_functions == ("calc/ops.py:double",), res
 
