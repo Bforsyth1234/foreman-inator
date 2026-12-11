@@ -376,7 +376,15 @@ def _headless(model_ref: dict[str, str], providers: Iterable[str]) -> dict[str, 
 #:
 #: * A model without a ``limit`` is never compacted (provider unknown to OpenCode: no
 #:   window). With one, a session compacts once a call's context passes
-#:   ``limit.context - max(limit.output, compaction.buffer)``.
+#:   ``limit.context - compaction.buffer`` (the window less the room kept free;
+#:   https://opencode.ai/docs/compaction, read 2026-12-11). ``limit.output`` is not part
+#:   of it: the first live attempt (ticket 61 attempt 192, 2026-12-11), with context
+#:   144,000, output 64,000 and buffer 20,000, compacted at about 120K, not 80K. The
+#:   output cap of a call shrinks to the room left in the window, down to the buffer.
+#:   Measured on the real 2.5.0 server with a fake model (2026-12-11), context 144,000
+#:   and output 64,000: with buffer 20,000 it compacted between 126K and 135K; with the
+#:   buffer set to the output cap (64,000, ``attempt_compaction``) between 82K and 86K.
+#:   So the point is a few thousand tokens above ``COMPACT_AT_TOKENS``, not exactly on it.
 #: * The summary call keeps the system prompt, the tools and the conversation as they
 #:   were and adds one user message ("You MUST summarize the conversation above ..."), so
 #:   it reads the provider's prompt cache like any other call (1.18.7's had no tools and
@@ -402,8 +410,10 @@ COMPACT_AT_TOKENS = 80_000
 #: OpenCode sends when nothing says otherwise: ``max_tokens`` / ``max_completion_tokens``
 #: 32,000, seen on the real 2.5.0 server). ``limit.output`` sets the cap in 2.5.
 OUTPUT_TOKEN_MAX = 32_000
-#: Tokens kept verbatim after a summary, and the margin OpenCode keeps free below the
-#: window (``compaction.keep.tokens`` / ``compaction.buffer``; the binary's defaults).
+#: Tokens kept verbatim after a summary (``compaction.keep.tokens``), and the least room
+#: kept free below the window (``compaction.buffer``). The buffer an attempt gets is the
+#: larger of this and the call's output cap (``attempt_compaction``), so a full-length
+#: reply always fits before the compaction point.
 COMPACTION_KEEP_TOKENS = 8_000
 COMPACTION_BUFFER = 20_000
 
@@ -411,10 +421,29 @@ COMPACTION_BUFFER = 20_000
 def attempt_model_limit(max_output_tokens: int | None = None) -> dict[str, int]:
     """The ``limit`` of an attempt model entry. ``output`` is the call's output cap (the
     model's own ``max_output_tokens``, else ``OUTPUT_TOKEN_MAX``) and ``context`` is set so
-    the compaction point, ``context - max(output, COMPACTION_BUFFER)``, is
+    the compaction point, ``context`` less the buffer ``attempt_compaction`` sets, is
     ``COMPACT_AT_TOKENS``."""
     output = OUTPUT_TOKEN_MAX if max_output_tokens is None else int(max_output_tokens)
-    return {"context": COMPACT_AT_TOKENS + max(output, COMPACTION_BUFFER), "output": output}
+    return {"context": COMPACT_AT_TOKENS + _buffer(output), "output": output}
+
+
+def _buffer(output: int) -> int:
+    """The room kept free below the window: the call's output cap, at least
+    ``COMPACTION_BUFFER``. OpenCode compacts at ``limit.context`` less this."""
+    return max(int(output), COMPACTION_BUFFER)
+
+
+def attempt_compaction(max_output_tokens: int | None = None) -> dict[str, Any]:
+    """The ``compaction`` setting of an attempt that compacts. Its ``buffer`` and the
+    model's ``limit.context`` (``attempt_model_limit``) are set together, so the session
+    compacts at ``COMPACT_AT_TOKENS`` whatever the model's output cap."""
+    output = OUTPUT_TOKEN_MAX if max_output_tokens is None else int(max_output_tokens)
+    return {
+        "auto": True,
+        "background": False,
+        "keep": {"tokens": COMPACTION_KEEP_TOKENS},
+        "buffer": _buffer(output),
+    }
 
 
 #: The ``limit`` of an attempt model entry with the default output cap.
@@ -423,12 +452,7 @@ ATTEMPT_MODEL_LIMIT = attempt_model_limit()
 #: only under a sandbox (``OpenCodeDriver.run``: unsandboxed, the writer could chmod and
 #: rewrite the file) and only on a cloud model (a summary that misses OpenCode's template
 #: fails the run, and small local models are the likeliest to miss it).
-ATTEMPT_COMPACTION = {
-    "auto": True,
-    "background": False,
-    "keep": {"tokens": COMPACTION_KEEP_TOKENS},
-    "buffer": COMPACTION_BUFFER,
-}
+ATTEMPT_COMPACTION = attempt_compaction()
 
 
 def _model_entry(endpoint: ModelEndpoint, limit: dict[str, int] | None) -> dict[str, Any]:
@@ -477,7 +501,11 @@ def build_config(
         )
     }
     compact = compact and rules_file is not None and getattr(endpoint, "kind", "") != "local"
-    config["compaction"] = dict(ATTEMPT_COMPACTION) if compact else {"auto": False}
+    config["compaction"] = (
+        attempt_compaction(getattr(endpoint, "max_output_tokens", None))
+        if compact
+        else {"auto": False}
+    )
     if rules_file is not None:
         config["instructions"] = [str(Path(rules_file).resolve())]
     return config
