@@ -44,7 +44,7 @@ from foreman_inator.review.reviewer import MODEL_MAX_TOKENS
 from foreman_inator.routing.rules import MAX_TOKENS as ROUTER_MAX_TOKENS
 from foreman_inator.runner.worktree import GitIdentity, WorktreeManager
 from foreman_inator.spend import Spend
-from foreman_inator.tickets import clarify
+from foreman_inator.tickets import clarify, plan
 from foreman_inator.worker import Worker
 
 REPO = "acme/widgets"
@@ -278,6 +278,9 @@ class Env:
         # call per kickback, on a background thread); tests/test_worker_v3.py turns them on.
         config_kw.setdefault("explore_rate", 0.0)
         config_kw.setdefault("failure_labels", False)
+        # #164: no plan before the first attempt here by default (one more model call per
+        # wave scenario); tests/test_plan.py turns it on.
+        config_kw.setdefault("plan_first_attempt", False)
         # #70: the default ladder's tier 2 became GLM (cloud); these scenarios were written
         # against the five-rung ladder with a local tier 2, which stays as an opt-in.
         config_kw.setdefault("models", local_tier2_models())
@@ -299,6 +302,9 @@ class Env:
         self.route_calls = 0
         self.clarify_reply = "clear"
         self.clarify_calls = 0
+        #: #164: the planner's answer (a str, or fn(request body) -> str).
+        self.plan_reply: Any = "1. Read x.\n2. Change y."
+        self.plan_calls = 0
         #: #27: the failure labeler's answer (a str, or fn(request body) -> str).
         self.label_reply: Any = "no label"
         self.label_calls = 0
@@ -326,6 +332,9 @@ class Env:
         if body.get("max_tokens") == clarify.MAX_TOKENS:
             self.clarify_calls += 1
             return self.clarify_reply
+        if body.get("max_tokens") == plan.MAX_TOKENS:
+            self.plan_calls += 1
+            return self.plan_reply(body) if callable(self.plan_reply) else self.plan_reply
         if body.get("max_tokens") == ROUTER_MAX_TOKENS and _is_label_call(body):
             self.label_calls += 1
             return self.label_reply(body) if callable(self.label_reply) else self.label_reply

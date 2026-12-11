@@ -86,7 +86,12 @@ from foreman_inator.runner.worktree import RepoMirror, Worktree, WorktreeError
 from foreman_inator.tickets import conventions as conventions_mod
 from foreman_inator.tickets import images as images_mod
 from foreman_inator.tickets import lifecycle
-from foreman_inator.tickets.lifecycle import AttemptStarted, ChecksFailed, clarify_qa_cursor
+from foreman_inator.tickets.lifecycle import (
+    AttemptStarted,
+    ChecksFailed,
+    clarify_qa_cursor,
+    plan_cursor,
+)
 from foreman_inator.tickets.prompt import (
     WRITER_PROMPT_NAME,
     EarlierChange,
@@ -558,6 +563,7 @@ class AttemptSteps:
             template=template,
             conflicted_files=conflicted,
             clarification=qa,
+            plan=self.store.get_cursor(ticket.repo, plan_cursor(ticket.id)),  # #164
             issue_comments=fetch_issue_comments(  # #25: allowed users' comments, not the Q&A
                 self.api, ticket, is_allowed=self.config.is_allowed_user, clarification=qa
             ),

@@ -276,6 +276,8 @@ class Worker(
         self.ollama_watch = ollama_watch
         #: #50/#49: a local-only repo's issue is never sent to a cloud splitter.
         self.split_cloud_allowed = lambda repo: self.store.repo_allows_cloud(repo)
+        #: #164: ...nor to a cloud model for the plan before the first attempt.
+        self.plan_cloud_allowed = lambda repo: self.store.repo_allows_cloud(repo)
         self._init_background()
         self._ensure_variants()
         self.actions: dict[Action, Callable[[Ctx], None]] = {

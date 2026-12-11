@@ -385,6 +385,11 @@ def clarify_qa_cursor(ticket_id: int) -> str:
     return f"clarify-qa:{int(ticket_id)}"
 
 
+def plan_cursor(ticket_id: int) -> str:
+    """#164: the ``poll_cursors`` name holding the plan written before the first attempt."""
+    return f"plan:{int(ticket_id)}"
+
+
 @dataclass(frozen=True)
 class NeedsInfoAnswered(GitHubEvent):
     """#44: the worker asked on the issue (``needs-info``) and an allowed user answered in
@@ -835,6 +840,7 @@ __all__ = [
     "count_rebase_attempts",
     "decide_ci",
     "format_line_comments",
+    "plan_cursor",
     "rebase_allowed",
     "rebase_uncounted",
     "split_kickback_note",
