@@ -204,7 +204,9 @@ AI review adds three more:
 Two trend lines on the page:
 
 - Cost per accepted ticket over time, which should fall as the router learns
-- Share of tickets solved locally, the number that tells you whether Max can go
+- Share of tickets solved locally, the number that tells you whether Max can go. A ticket counts as solved locally when the model that wrote its accepted change is a local one (`kind = "local"`, recorded on the attempt when it starts), whatever its tier: tier 2 is cloud by default, and a model may since have left `[[models]]`.
+
+Both lines bucket tickets by the date they were accepted, not the date they were created.
 
 Per writer model it also shows changes accepted then reverted, and follow-up fixes within 7 days; reverted tickets never count as neighbours for the kNN router.
 
