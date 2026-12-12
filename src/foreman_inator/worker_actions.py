@@ -41,11 +41,17 @@ from dataclasses import dataclass
 from typing import Any
 
 from foreman_inator import tracing
-from foreman_inator.db.store import Attempt, Pair, Review, Ticket
+from foreman_inator.db.store import OPEN_COLUMNS, Attempt, Pair, Review, Ticket
 from foreman_inator.experiments import pair as pair_mod
 from foreman_inator.experiments import split
 from foreman_inator.github.app_auth import GitHubNotFound
-from foreman_inator.locks import DORMANT_FLAGS, clean_paths, flag_kind, predict_files
+from foreman_inator.locks import (
+    DORMANT_FLAGS,
+    clean_paths,
+    flag_kind,
+    overlapped_with,
+    predict_files,
+)
 from foreman_inator.pr.publisher import pr_head_branch
 from foreman_inator.pr.summary import post_summary
 from foreman_inator.retry import FLAG_RETRY_ROUND, RETRYABLE_FLAGS
@@ -197,7 +203,10 @@ class ActionHandlers:
             wanted = clean_paths([*ctx.ticket.owned_files, *files])
             ctx.ticket = self.store.update_ticket(ctx.ticket.id, owned_files=wanted)
         elif files:
-            r = self.locks.acquire(ctx.ticket, files)  # wanted only grows (#19)
+            if self.optimistic_locks():  # type: ignore[attr-defined]  # #196: nobody yields
+                r = self.locks.acquire(ctx.ticket, files, optimistic=True)
+            else:
+                r = self.locks.acquire(ctx.ticket, files)  # wanted only grows (#19)
             ctx.ticket = self.store.get_ticket(ctx.ticket.id)
             if not r.ok and not r.closed:
                 log.info("ticket %d: the edited issue names files others hold", ctx.ticket.id)
@@ -218,6 +227,7 @@ class ActionHandlers:
         if res.action == "created":
             self.status_update(ctx.ticket, "pr_opened", pr_number=res.pr.number)  # type: ignore[attr-defined]  # #77
             self._pair_line_on_sibling(ctx.ticket)  # #16: A's body names B's new PR
+            self._overlap_block_on_others(ctx.ticket)  # #196: and overlapping PRs name it
         if res.action in ("closed", "merged"):
             ctx.stop = True  # a person closed or merged it; the poller reports that next
 
@@ -630,6 +640,25 @@ class ActionHandlers:
                 log.warning("ticket %d: pair line not added: %s", sibling.id, exc)
 
         self._gh(sibling, "pair_line", update, pr_number=sibling.pr_number)  # type: ignore[attr-defined]
+
+    def _overlap_block_on_others(self, t: Ticket) -> None:
+        """#196: this ticket's PR just opened: the open PRs of the tickets it overlaps
+        (optimistic file locks) name it now (``Publisher.set_overlap_block``)."""
+        setter = getattr(self.publisher, "set_overlap_block", None)
+        for oid in overlapped_with(self.store, t) if setter is not None else ():
+            other = self.store.get_ticket(oid)
+            if other.pr_number is None or other.column not in OPEN_COLUMNS:
+                continue
+
+            def update(other: Ticket = other) -> None:
+                try:
+                    if setter(other) is not None:
+                        log.info("ticket %d: PR #%d names PR #%s (overlapping files)",
+                                 other.id, other.pr_number, t.pr_number)  # fmt: skip
+                except Exception as exc:  # the next full publish renders the block anyway
+                    log.warning("ticket %d: overlap block not updated: %s", other.id, exc)
+
+            self._gh(other, "overlap_block", update, pr_number=other.pr_number)  # type: ignore[attr-defined]
 
     # ------------------------------------------------------------------ helpers
 

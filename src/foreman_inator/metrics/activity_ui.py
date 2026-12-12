@@ -347,6 +347,8 @@ def _columns(
     locks = Locks(store)
     waiters = [w for repo in sorted({t.repo for t in tickets}) for w in locks.waiting(repo)]
     waits = {w.ticket_id: w.blockers for w in waiters}  # () when only a chat holds the files
+    if getattr(config, "file_locks", "strict") == "optimistic":  # #196: no ticket waits
+        waits = {w.ticket_id: () for w in waiters if w.chats}
     chat_waits = {w.ticket_id: w.chats for w in waiters if w.chats}
     budget = config.attempt_budget_for if config is not None else None
     models = config.models if config is not None else ()

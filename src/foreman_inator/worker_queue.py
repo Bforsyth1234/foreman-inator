@@ -31,7 +31,10 @@ reviews it owes the running challenger are queued on the shadow lane
 (``worker_background``), which runs beside the job slots and never takes one.
 
 A ticket whose lock gate fails *waits*: no attempt is counted and nothing is flagged; it
-starts as soon as the holder releases. Per repo at most ``config.max_parallel_per_repo``
+starts as soon as the holder releases. With ``file_locks = "optimistic"`` (#196) the gate
+lets a ticket through when only other *tickets* hold files it wants (a chat's lock still
+holds it), records the overlap on both tickets (``locks.record_overlap``) and logs it
+once; see ``locks``'s "Optimistic mode". Per repo at most ``config.max_parallel_per_repo``
 jobs run at once (one per ticket); mirror operations stay serialised per repo
 (``SerialMirror``), whatever the cap.
 
@@ -62,7 +65,7 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from foreman_inator.db.store import Store, Ticket
-from foreman_inator.locks import flag_kind, holders_text
+from foreman_inator.locks import flag_kind, holders_text, record_overlap
 from foreman_inator.routing import escalation
 from foreman_inator.runner.worktree import RepoMirror, parse_attempt_dir
 from foreman_inator.tickets import depends
@@ -77,6 +80,12 @@ _ORDER = {"in_progress": 0, "testing": 1, "todo": 2}
 _OPEN = tuple(_ORDER)
 #: #77: ``Config.max_open_prs_per_repo``'s default, for configs (test fakes) without it.
 DEFAULT_MAX_OPEN_PRS = 5
+
+
+def optimistic_locks(config: Any) -> bool:
+    """#196: is ``config`` (or a test's stand-in without the key) ``file_locks =
+    "optimistic"``?"""
+    return getattr(config, "file_locks", "strict") == "optimistic"
 
 
 def open_fman_prs(store: Store, repo: str) -> int:
@@ -345,10 +354,34 @@ class QueueSteps:
         with self._lock:
             return self._pr_open_locks.setdefault(repo, threading.Lock())
 
+    def optimistic_locks(self) -> bool:
+        """#196: ``file_locks = "optimistic"`` (read on every decision: a reload applies)."""
+        return optimistic_locks(getattr(self, "config", None))
+
+    def allow_overlap(self, t: Ticket, r: Any) -> bool:
+        """#196: in optimistic mode, a lock result whose only holders are tickets lets
+        ``t`` go on; the overlap is recorded on both tickets. False otherwise."""
+        if not self.optimistic_locks() or r.closed or r.chats or not r.blockers:
+            return False
+        new = record_overlap(self.store, t, r.blockers)
+        if new:
+            log.info(
+                "ticket %d: going on beside %s, which hold files it wants (file_locks = "
+                "optimistic); whichever merges second is rebased or re-checked",
+                t.id,
+                holders_text(new),
+            )
+        return True
+
     def _lock_gate(self, t: Ticket) -> bool:
         """May ``t`` start (or publish) now? Locks its wanted files if so (#19)."""
-        r = self.locks.may_start(t)
-        if r.ok:
+        if optimistic_locks(getattr(self, "config", None)):
+            r = self.locks.may_start(t, optimistic=True)
+            go = r.ok or self.allow_overlap(t, r)
+        else:
+            r = self.locks.may_start(t)
+            go = r.ok
+        if go:
             if self._waiting.pop(t.id, None) is not None:
                 log.info("ticket %d: file locks free; resuming", t.id)
             return True
@@ -477,4 +510,5 @@ __all__ = [
     "open_fman_prs",
     "open_pr_cap_wait",
     "open_pr_wait_text",
+    "optimistic_locks",
 ]

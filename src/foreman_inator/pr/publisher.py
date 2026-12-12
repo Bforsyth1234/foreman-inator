@@ -4,6 +4,9 @@ One PR per ticket. Its head branch is the first attempt's branch (``pr_head_bran
 because a PR's head cannot change; later attempts are force-pushed onto it by the worker.
 This module never pushes and never merges. An ``ab:pair`` side B (#16) has its own head
 (``fman/issue-<n>-b/a1``); while the pair runs, each side's body names the other's PR.
+#196: a ticket let run beside others under ``file_locks = "optimistic"`` names the open
+ones (and their PRs) between ``OVERLAP_START``/``OVERLAP_END``, right under ``Closes``;
+when its PR opens, theirs get the block too (``set_overlap_block``).
 
 Invariant 7a: ``Publisher.open_or_update_draft`` only creates drafts and edits bodies. It
 never marks a PR ready. ``Publisher.mark_ready`` exists for the worker alone, after the AI
@@ -50,6 +53,8 @@ HANDOVER_START = "<!-- foreman-inator:handover:start -->"
 HANDOVER_END = "<!-- foreman-inator:handover:end -->"
 REVIEW_START = "<!-- foreman-inator:review:start -->"
 REVIEW_END = "<!-- foreman-inator:review:end -->"
+OVERLAP_START = "<!-- foreman-inator:overlap:start -->"
+OVERLAP_END = "<!-- foreman-inator:overlap:end -->"
 
 _MARKER_RE = re.compile(r"<!-- foreman-inator:pr ticket=(\d+) -->")
 MAX_FILES_LISTED = 50
@@ -109,6 +114,26 @@ def pair_line(sibling_pr: int) -> str:
         f"Head-to-head with #{int(sibling_pr)} (ab:pair): merge the one you prefer; "
         "the other is closed."
     )
+
+
+def overlap_block(overlaps: Sequence[tuple[int, int | None]]) -> list[str]:
+    """#196: the lines naming the open tickets this one overlaps, as ``(issue number, PR
+    number or None)``; [] for none (strict mode bodies are unchanged)."""
+    if not overlaps:
+        return []
+    names = ", ".join(
+        f"PR #{int(pr)} (issue #{int(issue)})"
+        if pr is not None
+        else f"issue #{int(issue)} (no PR yet)"
+        for issue, pr in overlaps
+    )
+    return [
+        OVERLAP_START,
+        f"**Touches files another open ticket also changes**: {names} "
+        '(`file_locks = "optimistic"`). Whichever merges second is rebased or re-checked '
+        "on top of the first before it is ready.",
+        OVERLAP_END,
+    ]
 
 
 # --------------------------------------------------------------------------- rendering
@@ -381,6 +406,7 @@ def render_body(
     sibling_pr: int | None = None,
     plans: Mapping[int, PlanSpend] | None = None,
     review_plan: PlanSpend | None = None,
+    overlaps: Sequence[tuple[int, int | None]] = (),
 ) -> str:
     """The full PR body. Pure: same inputs, same text.
 
@@ -394,6 +420,7 @@ def render_body(
     ``plans`` (attempt id -> its writer's flat-fee plan calls, ``Store.attempt_plan_spend``)
     and ``review_plan`` (the review's) make those figures plan credits plus list price
     (``format_spend``) instead of dollars; without them every figure is dollars, as before.
+    ``overlaps`` (#196): ``overlap_block``'s open tickets this one runs beside.
     """
     ids = [a.id for a in attempts]
     if current.id not in ids:
@@ -405,6 +432,7 @@ def render_body(
         BODY_MARKER.format(ticket_id=ticket.id),
         f"Closes #{ticket.issue_number}",
         *(["", pair_line(sibling_pr)] if sibling_pr is not None else []),
+        *(["", *overlap_block(overlaps)] if overlaps else []),
         "",
         *_handover(handover),
         "",
@@ -482,6 +510,7 @@ class Publisher:
             sandbox=self.sandbox_line,
             profile=self._profile_line(ticket.repo),
             sibling_pr=self._sibling_pr(ticket),
+            overlaps=self.overlaps(ticket),
             plans=self.store.attempt_plan_spend(a.id for a in attempts),
             review_plan=(
                 self.store.attempt_plan_spend([review.attempt_id], review=True).get(
@@ -538,6 +567,45 @@ class Publisher:
             new = body.replace(closes, f"{closes}\n\n{line}", 1)
         else:
             new = f"{line}\n\n{body}"
+        return self.gh.update_pr(ticket.repo, pr.number, body=new)
+
+    def overlaps(self, ticket: Ticket) -> tuple[tuple[int, int | None], ...]:
+        """#196: ``(issue number, PR number)`` of the open tickets ``ticket`` was let run
+        beside (``locks.overlapped_with``), oldest first."""
+        from foreman_inator.locks import overlapped_with
+
+        out = []
+        for tid in overlapped_with(self.store, ticket):
+            try:
+                o = self.store.get_ticket(tid)
+            except NotFoundError:
+                continue
+            if o.column in OPEN_COLUMNS:
+                out.append((o.issue_number, o.pr_number))
+        return tuple(out)
+
+    def set_overlap_block(self, ticket: Ticket) -> PullRequest | None:
+        """#196: bring the overlap block of ``ticket``'s open PR up to date now (another
+        overlapping ticket's PR just opened), without re-rendering the rest. None when
+        there is nothing to change; the next full publish renders it anyway."""
+        ticket = self.store.get_ticket(ticket.id)
+        block = "\n".join(overlap_block(self.overlaps(ticket)))
+        if ticket.pr_number is None or not block:
+            return None
+        pr = self.gh.get_pr(ticket.repo, ticket.pr_number)
+        body = pr.body or ""
+        if pr.state != "open":
+            return None
+        start, end = body.find(OVERLAP_START), body.find(OVERLAP_END)
+        closes = f"Closes #{ticket.issue_number}"
+        if 0 <= start < end:
+            new = body[:start] + block + body[end + len(OVERLAP_END) :]
+        elif closes in body:
+            new = body.replace(closes, f"{closes}\n\n{block}", 1)
+        else:
+            new = f"{block}\n\n{body}"
+        if new == body:
+            return None
         return self.gh.update_pr(ticket.repo, pr.number, body=new)
 
     def _profile_line(self, repo: str) -> str | None:
