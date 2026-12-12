@@ -529,7 +529,7 @@ def judge(
         confirm = _attempt(run, confirm_cmd, worktree, "confirm", notes)
         out_of_time = confirm is None and _for_time(notes[-1])
     if confirm is not None and confirm.passed and confirm.exit_code == 0:
-        text = _read_tail(confirm.output_path, PARSE_TAIL_BYTES)
+        text = _read_tail(confirm.output_path, CONFIRM_BYTES)
         mismatch = _counts_mismatch(head_text, confirm, len(at_base))
         if mismatch is None:
             passed = _passed_ids(text)
@@ -545,7 +545,7 @@ def judge(
     if confirm is not None:
         notes.append(f"the full checks failed again (exit code {confirm.exit_code})")
         again = adapter.failures(
-            _read_tail(confirm.output_path, PARSE_TAIL_BYTES), confirm.tests_failed
+            _read_tail(confirm.output_path, CONFIRM_BYTES), confirm.tests_failed
         )
         if again is not None:
             charged = tuple(f"{i} - {r}" if r else i for i, r in again if i not in at_base)
@@ -588,6 +588,13 @@ def _once_refused(ids: Sequence[str], changed: Sequence[str] | None) -> str | No
     return None
 
 
+#: How much of the confirmation run's log is read. It runs with ``-rA``, which lists
+#: every passing test, so its log is far longer than a normal run's: on this repo about
+#: 450 KB for 3,100 tests, against ``PARSE_TAIL_BYTES`` of 256 KB. Reading only that tail
+#: lost the xdist header at the top (so the counts "did not add up") and could lose the
+#: ``PASSED`` line of a test that had to be shown passing (seen live 2026-12-12: three
+#: failures that also failed at the base stood, twice).
+CONFIRM_BYTES = 64 * 1024 * 1024
 _XDIST = re.compile(r"^\d+ workers? \[\d+ items?\]", re.MULTILINE)
 _SEED = re.compile(r"--randomly-seed=(\d+)")
 
@@ -618,13 +625,14 @@ def _counts_mismatch(head_text: str, confirm: VerifyResult, left_out: int) -> st
     ``--deselect`` matches node-id prefixes (``test_ps`` also drops ``test_ps_tree``),
     and nothing else may quietly run fewer tests. None when the counts add up."""
     head = _summary_counts(head_text)
-    again = _summary_counts(_read_tail(confirm.output_path, PARSE_TAIL_BYTES))
+    confirm_text = _read_tail(confirm.output_path, CONFIRM_BYTES)
+    again = _summary_counts(confirm_text)
     if head is None or again is None:
         return "the full checks' test counts could not be read"
     want_ran = _ran(head) - left_out
     want_deselected = head.get("deselected", 0) + left_out
     got = (_ran(again), again.get("deselected", 0), again.get("skipped", 0))
-    if _XDIST.search(_ANSI.sub("", _read_tail(confirm.output_path, PARSE_TAIL_BYTES))):
+    if _XDIST.search(_ANSI.sub("", confirm_text)):
         # pytest-xdist's summary never says "deselected"; the tests run must still add up
         got, want_deselected = (got[0], 0, got[2]), 0
     if got != (want_ran, want_deselected, head.get("skipped", 0)):
