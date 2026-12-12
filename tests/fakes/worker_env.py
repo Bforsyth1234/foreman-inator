@@ -105,12 +105,12 @@ class LinkedFakeGitHub(FakeGitHub):
         out = git("for-each-ref", "--format=%(refname:short) %(objectname)", cwd=self.remotes[repo])
         for line in out.splitlines():
             name, sha = line.split()
-            if name.startswith("fman/"):
-                if self.repos[repo].branches.get(name) != sha:
-                    for item in self.repos[repo].items.values():
-                        if item.is_pr and item.head == name:
-                            item.mergeable = None  # GitHub recomputes after a push
-                self.repos[repo].branches[name] = sha
+            # fman/ heads, and the base branch (#194 reads its head)
+            if name.startswith("fman/") and self.repos[repo].branches.get(name) != sha:
+                for item in self.repos[repo].items.values():
+                    if item.is_pr and item.head == name:
+                        item.mergeable = None  # GitHub recomputes after a push
+            self.repos[repo].branches[name] = sha
 
     def get_pr(self, repo: str, number: int) -> Any:
         self.sync(repo)  # the poller reads the PR head (CI #41, conflicts #43) here
@@ -371,6 +371,7 @@ class Env:
                 self.config,
                 ci=self.ci,
                 conflicts=True,
+                rechecks=True,  # #194, as the worker's own default poller
                 clock=lambda: datetime.now(UTC) + self.ci_offset,
             ),
         )

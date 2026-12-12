@@ -454,15 +454,18 @@ class AttemptSteps:
         *,
         conflicted: Sequence[str] = (),
         template: PromptRef | None = None,
+        base_check: str | None = None,
     ) -> bool | None:
         """Run a started attempt (``_run_attempt``), then what follows it: a spend pause,
         file locks, ``ChecksFailed``, or the publish. Returns whether the checks passed
         (None: cancelled, set aside or refused). ``template``: the writer prompt (#34's
-        split challenger); None is the champion's."""
+        split challenger); None is the champion's. ``base_check``: a failed re-check's
+        output (#194), for a rebase attempt's prompt."""
         try:
             att, passed, vr, diff = self._run_attempt(
-                ticket, att, wt, endpoint, cmd, cancel, conflicted=conflicted, template=template
-            )
+                ticket, att, wt, endpoint, cmd, cancel, conflicted=conflicted, template=template,
+                base_check=base_check,
+            )  # fmt: skip
         except _SetAside as exc:
             log.warning("ticket %d: attempt %d set aside, not counted: %s", ticket.id, att.id,
                         exc.why)  # fmt: skip
@@ -577,6 +580,7 @@ class AttemptSteps:
         *,
         conflicted: Sequence[str] = (),
         template: PromptRef | None = None,
+        base_check: str | None = None,
     ) -> tuple[Attempt, bool, Any, Any]:
         if template is None:
             template = self.writer_template()
@@ -594,6 +598,7 @@ class AttemptSteps:
             conventions=conv,
             template=template,
             conflicted_files=conflicted,
+            base_check_output=base_check,
             clarification=qa,
             issue_comments=fetch_issue_comments(  # #25: allowed users' comments, not the Q&A
                 self.api, ticket, is_allowed=self.config.is_allowed_user, clarification=qa

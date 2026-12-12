@@ -37,6 +37,8 @@ Loop order (``tick``)
    ``review``    the AI review of the PR's attempt (``testing``, no review row yet),
                  once the CI gate is open
    ``rebase``    replay the PR's change onto the moved base, resolve, verify (#43)
+   ``recheck``   the base moved but the PR merges cleanly: replay it, verify, no model;
+                 pass → force-push, fail → a ``rebase`` attempt (#194, ``worker_rebase``)
    ``finalize``  the GitHub side of a stored review: the COMMENT review, the PR body,
                  marking ready, the hand-over (after a crash, or right after the review)
 
@@ -246,7 +248,7 @@ class Worker(
             ),
         )
         #: CI (#41) and base conflicts (#43) on: their handlers are in ``self.actions``.
-        self.poller = poller or Poller(api, store, config, ci=True, conflicts=True)
+        self.poller = poller or Poller(api, store, config, ci=True, conflicts=True, rechecks=True)
         #: Must be the instance whose ``hook`` the proxy calls (``worker_run`` builds both).
         self.spend = spend or Spend(store, config)
         self.locks = locks or Locks(store)
@@ -302,6 +304,7 @@ class Worker(
             Action.FLAG_TICKET: self._a_flag_ticket,
             Action.RECORD_CI: self._a_record_ci,
             Action.START_REBASE: self._a_start_rebase,
+            Action.START_RECHECK: self._a_start_recheck,  # #194
             # #16 ab:pair (wave 24 wiring)
             Action.CREATE_PAIR_SIDE: self._a_create_pair_side,
             Action.CLOSE_OWN_PR: self._a_close_own_pr,

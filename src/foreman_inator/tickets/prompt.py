@@ -28,6 +28,8 @@ with ``git log``.
   was replayed onto the new base (``worktree.replay_onto_base``). Plus the list of files
   with conflict markers (``conflicted_files``), and the check output when the previous
   rebase attempt failed its checks. No history or notes: the job is to keep the change.
+  A rebase started by a failed re-check on the moved base (#194) gets that re-check's
+  output instead (``base_check_output``), in the same check-output block.
 
 A user's kickback note can carry the review's line comments (#42): the stored note is the
 review body, ``lifecycle.LINE_COMMENTS_MARKER``, then the comments already rendered as
@@ -265,6 +267,7 @@ def build_writer_prompt(
     issue_comments: str | None = None,
     images: str | None = None,
     earlier_change: EarlierChange | None = None,
+    base_check_output: str | None = None,
 ) -> WriterPrompt:
     """Render the writer's session prompt for ``attempt`` of ``ticket``.
 
@@ -275,6 +278,9 @@ def build_writer_prompt(
     or, the legacy form, the text of one file from ``read_conventions``.
     ``template`` defaults to the packaged ``writer-v1``; replays pass a recorded one.
     ``conflicted_files`` is ``Replay.conflicted`` for a ``rebase`` attempt (#43).
+    ``base_check_output`` (#194) is the output of the checks the change failed when
+    re-run on the moved base; a ``rebase`` attempt shows it unless the previous attempt
+    failed its own checks (that output is shown instead).
     ``clarification`` is the Q&A text of the worker's clarifying questions (#44,
     ``clarify.answered``), shown right after the issue on every attempt.
     ``issue_comments`` is ``issue_comments_text``'s result (#25, todo #48): the allowed
@@ -365,6 +371,9 @@ def build_writer_prompt(
             blocks.append(s["rebase_clean"].substitute())
         if last is not None and last.attempt.outcome == "failed_checks":
             blocks.append(s["escalation_failure"].substitute(failure_output=_failure(last)))
+        elif base_check_output and base_check_output.strip():
+            text = defuse(clip_tail(base_check_output, FAILURE_OUTPUT_BUDGET))
+            blocks.append(s["escalation_failure"].substitute(failure_output=text))
     else:
         blocks.append(s["escalation"].substitute())
         if last is not None and last.attempt.outcome == "failed_checks":
