@@ -71,6 +71,7 @@ from foreman_inator.experiments import variants
 from foreman_inator.github.client import IssueEvent
 from foreman_inator.github.poller import REVIEW_SKIP_LABEL
 from foreman_inator.pr.publisher import Handover, PublishError, pr_head_branch
+from foreman_inator.review import merged
 from foreman_inator.review import reviewer as rv
 from foreman_inator.routing import profile as prof
 from foreman_inator.runner import sandbox
@@ -191,6 +192,7 @@ class ReviewSteps:
                 return
         mirror = self._mirror(t.repo)  # type: ignore[attr-defined]
         head = self._head_sha(mirror, t, att)
+        tip = self._fresh_base_tip(mirror, t)  # #195: what merged in since
         settings = self.store.get_repo_settings(t.repo)
         log.info(
             "ticket %d: %s review of attempt %d by %s",
@@ -205,7 +207,7 @@ class ReviewSteps:
                 config=self.config,
                 order=order,
                 issue=rv.IssueText(t.issue_number, t.title, t.request),
-                change=rv.ChangeRef(mirror, att.base_commit or "", head),
+                change=rv.ChangeRef(mirror, att.base_commit or "", head, tip),
                 writer=writer,
                 reviewer=reviewer,
                 proxy=self.proxy,
@@ -456,6 +458,24 @@ class ReviewSteps:
             return self.config.model(att.model)
         except Exception:
             return self.config.models_for_tier(att.tier)[0]
+
+    def _fresh_base_tip(self, mirror: Any, t: Ticket) -> str | None:
+        """#195: the base branch's tip for the review's merged-in section, after a
+        best-effort fetch (the attempt's own fetch is often older than the merges that
+        matter). A failed fetch is logged and the mirror's last-known tip is used; it
+        never fails the review and waits no longer than the fetch's own timeout."""
+        try:
+            mirror.fetch(self._token(t.repo))  # type: ignore[attr-defined]
+        except Exception as exc:
+            log.warning(
+                "ticket %d: could not refresh %s before the review (%s: %s); using the "
+                "mirror's last-known base",
+                t.id,
+                t.base_branch,
+                type(exc).__name__,
+                str(exc)[:200],
+            )
+        return merged.base_tip(mirror, t.base_branch)
 
     def _head_sha(self, mirror: Any, t: Ticket, att: Attempt) -> str:
         """The attempt's commit: its local branch in the mirror, else the PR head."""

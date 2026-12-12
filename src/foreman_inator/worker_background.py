@@ -333,6 +333,10 @@ class BackgroundSteps:
             return
         settings = self.store.get_repo_settings(t.repo)
         champion = self._champion_outcomes.get(att.id)
+        # #195: the base tip the champion compared against, so both see the same section.
+        tip = champion.base_tip if champion is not None else None
+        if tip is None:  # no champion tip to share: fetch (best effort) and read it
+            tip = self._fresh_base_tip(mirror, t)  # type: ignore[attr-defined]
         extra: dict[str, Any] = {}
         if champion is not None and champion.read_diff != "skipped" and champion.tests:
             extra["precomputed"] = (
@@ -345,7 +349,7 @@ class BackgroundSteps:
             res = shadow.shadow_review(
                 store=self.store,
                 issue=rv.IssueText(t.issue_number, t.title, t.request),
-                change=rv.ChangeRef(mirror, att.base_commit or "", head),
+                change=rv.ChangeRef(mirror, att.base_commit or "", head, tip),
                 writer=writer,
                 challenger=ch.endpoint,
                 challenger_prompt=ch.prompt_name,
