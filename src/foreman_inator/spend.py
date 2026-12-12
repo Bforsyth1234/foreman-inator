@@ -22,9 +22,11 @@ Rules as implemented:
   reservation released, so N parallel calls cannot each see the same headroom. A
   reservation the proxy never settles expires after ``reservation_ttl``. Worst-case
   overshoot: the sum over in-flight calls of (actual - estimate) where positive. The
-  proxy's estimate is deliberately high (prompt chars/3 tokens in, ``max_tokens`` or
-  4,096 out), so it is only exceeded by output past 4,096 tokens with no ``max_tokens``
-  set; plus whatever a user approval grants (below). Reservations are per process: a
+  proxy's estimate is deliberately high (prompt chars/3 tokens in, the request's whole
+  ``max_tokens`` or 4,096 out; 4,096 for a review call although it asks for 16,000, #165),
+  so it is only exceeded by output past that reserve: 4,096 tokens with no ``max_tokens``
+  set, or a review's past 4,096 (its verdict is a few hundred; all 16,000 is $0.24 more
+  on Opus 5.5); plus whatever a user approval grants (below). Reservations are per process: a
   second process with its own proxy sees the ledger but not this one's reservations.
 * **Approval** (invariant 7e). At the live cap, a call is refused before it is sent and
   the refusal is remembered (``refusal_for_attempt`` / ``refusal_for_ticket``). The

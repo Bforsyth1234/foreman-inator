@@ -557,6 +557,7 @@ def test_reviewer_signature_cannot_take_writer_reasoning():
         "depth",  # #51: "full" or "light" (checks 1-3, no model)
         "rules_file", "global_rules",  # #39: repo rules, read at the base commit
         "conventions",  # #43: a replayed rules file (repo input, never writer text)
+        "effort",  # #165: how hard the reviewer's model thinks (the config's; not writer text)
     }  # fmt: skip
     assert [f.name for f in R.dataclasses.fields(ReviewInput)] == [
         "issue",
@@ -963,6 +964,72 @@ def test_a_deprecated_temperature_is_dropped_and_the_review_gets_a_verdict(
         assert spans2[-1].attributes["llm.dropped_params"] == "temperature"
         assert "llm.resends" not in spans2[-1].attributes
     assert phases == ["estimate", "actual"] * 2 and spend._state.reservations == {}
+
+
+EFFORT_REFUSED = {
+    "error": {
+        "code": "invalid_request_error",
+        "message": "Unknown parameter: 'output_config'.",
+        "type": "invalid_request_error",
+        "param": "output_config",
+    }
+}
+
+
+def test_check_5_asks_for_high_effort_and_a_provider_refusing_it_still_gets_a_verdict(
+    make_pr, models, cov_python
+):
+    """#165: check 5 asks for 16,000 output tokens and high effort. For a model on the
+    Anthropic wire the proxy carries the effort in ``output_config``; a provider that
+    refuses the field gets the call once more without it and the review still ends in the
+    model's verdict."""
+    opus = dataclasses.replace(OPUS, wire="anthropic")
+    p = ModelProxy(
+        [WRITER, opus],
+        transport=models.transport,
+        key_resolver=lambda ep: "sk-fake-" + secrets.token_hex(16),
+    )
+    p.start()
+    try:
+        models.refuse_param("output_config", times=None, body=EFFORT_REFUSED)
+        models.queue_reply(APPROVE, tokens=(900, 40))
+        models.queue_reply(APPROVE, tokens=(800, 30))
+        with tracing.capture_spans() as exp:
+            out = review_change(
+                issue=ISSUE,
+                change=make_pr(GOOD),
+                writer=WRITER,
+                reviewer=opus,
+                proxy=p,
+                attempt_id=41,
+                python=cov_python or sys.executable,
+                timeout=600,
+            )
+        assert out.verdict == "approve", out.note
+        first, second = [r.json for r in models.requests]
+        assert first["max_tokens"] == R.MODEL_MAX_TOKENS == 16_000
+        assert first["output_config"] == {"effort": "high"}  # the default setting
+        assert "output_config" not in second
+        assert {k: v for k, v in first.items() if k != "output_config"} == second
+        (span,) = [s for s in exp.get_finished_spans() if s.name == "llm.call"]
+        assert span.attributes["llm.resends"] == 1 and span.status.is_ok
+        assert "llm.dropped_params" not in span.attributes  # nothing of the client's went
+        assert p.refused_params(opus) == {"output_config"}
+        # learned: the next review is one request, with no effort field at all
+        out2 = review_change(
+            issue=ISSUE,
+            change=make_pr(GOOD),
+            writer=WRITER,
+            reviewer=opus,
+            proxy=p,
+            attempt_id=42,
+            python=cov_python or sys.executable,
+            timeout=600,
+        )
+        assert out2.verdict == "approve", out2.note
+        assert len(models.requests) == 3 and "output_config" not in models.requests[2].json
+    finally:
+        p.stop()
 
 
 def test_d_provider_message_is_in_the_note_scrubbed_bounded_and_defused(

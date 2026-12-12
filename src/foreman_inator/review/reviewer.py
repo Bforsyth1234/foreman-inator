@@ -100,7 +100,12 @@ from foreman_inator import tracing
 from foreman_inator.config import Config, ModelEndpoint
 from foreman_inator.db.store import TAGS, Kickback, Review, Store
 from foreman_inator.proxy import pricing
-from foreman_inator.proxy.server import scrub_secrets, upstream_error_message
+from foreman_inator.proxy.server import (
+    EFFORT_HEADER,
+    EFFORT_LEVELS,
+    scrub_secrets,
+    upstream_error_message,
+)
 from foreman_inator.runner import blame, verify
 from foreman_inator.runner.worktree import RepoMirror, Worktree, _git
 from foreman_inator.tickets import conventions as conv
@@ -119,7 +124,21 @@ COVERAGE_RESERVE_S = 120.0
 call."""
 MIN_COVERAGE_BUDGET_S = 30.0
 """Check 2 is not started (``timed_out``) with less than this left after the reserve."""
-MODEL_MAX_TOKENS = 1_500
+#: #165: the review call's output cap. The model is asked for high effort
+#: (``DEFAULT_REVIEWER_EFFORT``), and on an Anthropic model effort is thinking, which
+#: cannot be switched off and counts toward ``max_tokens``, so the old 1,500 could end a
+#: reply before its verdict. (Anthropic docs, the effort page,
+#: https://platform.claude.com/docs/en/build-with-claude/effort: this change was written
+#: without network access on 2026-12-12, so the page was not re-read; the two facts are
+#: as issue #165 states them.) The verdict itself is a short JSON object: what the spend
+#: caps reserve for it is ``pricing.REVIEW_OUT_TOKENS``.
+MODEL_MAX_TOKENS = 16_000
+#: #165: how hard the review's model is asked to think (config ``reviewer_effort``) and
+#: the default. The levels are the proxy's (``EFFORT_LEVELS``): what an Anthropic-wire
+#: model's ``output_config.effort`` takes. "high" because Opus thinks at "medium" unless
+#: asked for more; lower it in the config when a review is too slow or too dear.
+REVIEWER_EFFORTS: tuple[str, ...] = EFFORT_LEVELS
+DEFAULT_REVIEWER_EFFORT = "high"
 
 TITLE_BUDGET = 300
 ISSUE_BODY_BUDGET = 12_000
@@ -336,10 +355,18 @@ class ReviewModel(Protocol):
 
 class ProxyReviewModel:
     """Non-streaming ``chat/completions`` through the model proxy (so it is traced,
-    recorded and spend-checked like every other call)."""
+    recorded and spend-checked like every other call). ``effort`` (#165): how hard the
+    model is asked to think; it goes to the proxy in the ``EFFORT_HEADER`` request header
+    and the proxy carries it to the model in the form its wire takes."""
 
-    def __init__(self, transport: httpx.BaseTransport | None = None):
+    def __init__(
+        self,
+        transport: httpx.BaseTransport | None = None,
+        *,
+        effort: str = DEFAULT_REVIEWER_EFFORT,
+    ):
         self.transport = transport
+        self.effort = effort
 
     def complete(
         self, *, base_url: str, model: ModelEndpoint, messages: list[dict[str, str]], timeout: float
@@ -353,7 +380,9 @@ class ProxyReviewModel:
         }
         try:
             with httpx.Client(transport=self.transport, timeout=max(1.0, timeout)) as client:
-                resp = client.post(f"{base_url}/chat/completions", json=body)
+                resp = client.post(
+                    f"{base_url}/chat/completions", json=body, headers={EFFORT_HEADER: self.effort}
+                )
         except httpx.TimeoutException:
             raise _OutOfTime("read_diff") from None
         except httpx.HTTPError as exc:
@@ -443,10 +472,11 @@ ReviewerOrder = Literal["configured", "cheapest"]
 REVIEWER_ORDERS: tuple[str, ...] = ("configured", "cheapest")
 DEFAULT_REVIEWER_ORDER: ReviewerOrder = "configured"
 #: The nominal review the cost order prices: a full diff and issue budget of input (~1
-#: token per 3 characters, as ``pricing.estimate_tokens``) and the reply's token cap.
-#: Only the ORDER matters, so the exact size is not important.
+#: token per 3 characters, as ``pricing.estimate_tokens``) and the output a review is
+#: reserved against the caps for (#165: not the 16,000 it may ask for; a verdict is
+#: short). Only the ORDER matters, so the exact size is not important.
 NOMINAL_REVIEW_TOKENS_IN = (DIFF_BUDGET + ISSUE_BODY_BUDGET) // 3
-NOMINAL_REVIEW_TOKENS_OUT = MODEL_MAX_TOKENS
+NOMINAL_REVIEW_TOKENS_OUT = pricing.REVIEW_OUT_TOKENS
 #: ``low_confidence``: an approval below this changed-line coverage (percent), with no
 #: test proven to fail on the base, is low confidence.
 LOW_CONFIDENCE_COVERAGE = 50.0
@@ -455,6 +485,17 @@ LOW_CONFIDENCE_COVERAGE = 50.0
 def _check_order(order: str) -> None:
     if order not in REVIEWER_ORDERS:
         raise ValueError(f"unknown reviewer order {order!r}; valid: {', '.join(REVIEWER_ORDERS)}")
+
+
+def reviewer_effort(config: Any) -> str:
+    """#165: how hard the review's model is asked to think: ``config.reviewer_effort``, or
+    the default where it is not set. The live review, its shadow and a replay's read it
+    here, so all three think equally hard."""
+    effort = getattr(config, "reviewer_effort", None) or DEFAULT_REVIEWER_EFFORT
+    if effort not in REVIEWER_EFFORTS:
+        valid = ", ".join(REVIEWER_EFFORTS)
+        raise ValueError(f"unknown reviewer effort {effort!r}; valid: {valid}")
+    return effort
 
 
 def nominal_review_cost(endpoint: ModelEndpoint) -> float:
@@ -588,6 +629,7 @@ def review_with_escalation(
     _check_order(order)
     if kwargs.pop("store", None) is not None:
         raise ValueError("review_with_escalation stores nothing: pass no store, record outcome")
+    kwargs.setdefault("effort", reviewer_effort(config))  # #165: the config's, both reviews
     first = review(writer=writer, reviewer=reviewer, store=None, **kwargs)
     if order != "cheapest":
         return EscalatedReview(first, first)
@@ -796,12 +838,16 @@ def review_change(
     rules_file: str | Path | None = None,
     global_rules: str | Path | None = None,
     conventions: conv.Conventions | None = None,
+    effort: str = DEFAULT_REVIEWER_EFFORT,
 ) -> ReviewOutcome:
     """Review ``change`` against ``issue``. See the module docstring for the policy.
 
     ``depth`` (#51): ``"full"``, or ``"light"`` for checks 1-3 and a verdict from hard
     findings alone, with no model call (``reviewer`` is then not used).
 
+    ``effort`` (#165): how hard the reviewer's model is asked to think on check 5, sent
+    in ``EFFORT_HEADER``; it reaches the model only where its wire has a setting for it.
+    Pass the config's (``reviewer_effort``), as live, shadow and replayed reviews do.
     ``rules_file`` (the repo's configured rules file) and ``global_rules`` (overrides
     ``paths.rules_path()``, for tests) feed ``base_conventions`` when the template has a
     ``conventions`` section (#39); a template without one ignores them. ``conventions``
@@ -850,7 +896,7 @@ def review_change(
         timeout=timeout,
         check_timeout=check_timeout,
         python=python,
-        client=model_client or ProxyReviewModel(),
+        client=model_client or ProxyReviewModel(effort=effort),
         cancel=cancel,
         clock=clock,
         precomputed=precomputed,

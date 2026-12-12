@@ -233,13 +233,22 @@ def test_seeded_status_shows_the_result_note() -> None:
 
 
 def test_new_config_keys_round_trip_and_validate() -> None:
-    cfg = Config(split_large=False, split_timeout_seconds=60.0, reviewer_order="cheapest")
+    cfg = Config(
+        split_large=False,
+        split_timeout_seconds=60.0,
+        reviewer_order="cheapest",
+        reviewer_effort="low",  # #165
+    )
     back = config_mod.from_dict(config_mod.to_dict(cfg))
     assert (back.split_large, back.split_timeout_seconds, back.reviewer_order) == (
         False, 60.0, "cheapest")  # fmt: skip
+    assert back.reviewer_effort == "low"
     assert Config().reviewer_order == "configured" and Config().split_large is True
+    assert Config().reviewer_effort == "high"
     with pytest.raises(ConfigError, match="reviewer_order"):
         Config(reviewer_order="random")
+    with pytest.raises(ConfigError, match="reviewer_effort"):
+        Config(reviewer_effort="max")
 
 
 def test_split_cloud_check_is_the_repos_cloud_setting(env: Env) -> None:
@@ -309,6 +318,44 @@ def test_cheapest_reviewer_order_reaches_the_review(tmp_path: Path, monkeypatch)
         e.label()
         e.once(passing(model_call=False))
         assert orders == ["cheapest"] and picks == ["cheapest"]
+    finally:
+        e.close()
+
+
+# --------------------------------------------------------------------------- #165
+
+
+@pytest.mark.parametrize(("setting", "effort"), [({}, "high"), ({"reviewer_effort": "low"}, "low")])
+def test_reviewer_effort_setting_reaches_the_review_request(
+    tmp_path: Path, monkeypatch, setting: dict[str, Any], effort: str
+) -> None:
+    """The worker's review asks the proxy for the config's effort in a header of its own
+    (the proxy keeps that header back and carries the level to the model)."""
+    e = Env(tmp_path, **setting)
+    try:
+        asked: list[str | None] = []
+        real = rv.ProxyReviewModel
+
+        class Tap(httpx.BaseTransport):
+            """The real socket to the running proxy, with the outgoing headers watched."""
+
+            def __init__(self) -> None:
+                self.inner = httpx.HTTPTransport()
+
+            def handle_request(self, request: httpx.Request) -> httpx.Response:
+                asked.append(request.headers.get("x-fman-effort"))
+                return self.inner.handle_request(request)
+
+            def close(self) -> None:
+                self.inner.close()
+
+        def tapped(*a: Any, **kw: Any) -> Any:
+            return real(*a, transport=Tap(), **kw)
+
+        monkeypatch.setattr(rv, "ProxyReviewModel", tapped)
+        e.label()
+        e.once(passing(model_call=False))
+        assert e.review_calls == 1 and asked == [effort]
     finally:
         e.close()
 

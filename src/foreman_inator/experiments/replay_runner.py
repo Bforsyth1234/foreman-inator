@@ -1304,6 +1304,7 @@ def _reviewer_side(ctx: _SideCtx) -> CaseResult:
                 check_timeout=min(settings.review_timeout_s, settings.verify_timeout_s),
                 cancel=ctx.cancel,
                 rules_file=_rules_file(deps.config, rc.repo),  # production's, as live
+                effort=rv.reviewer_effort(deps.config),  # production's, as live (#165)
                 **extra,
             )
         if meter.refused:
