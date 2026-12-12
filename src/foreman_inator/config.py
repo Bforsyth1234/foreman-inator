@@ -22,6 +22,7 @@ Layout (every key optional; missing keys take the defaults below)::
     writer_timeout_seconds = 1200  # one writer session; raise it for large repos
     sandbox = "on"       # on | off: model-written code runs under sandbox-exec (#40)
     clarify = true       # ask on a vague issue before working on it (#44)
+    keep_awake = true    # macOS: no idle sleep while an attempt runs (caffeinate)
     embedding_model = "embeddinggemma"   # kNN router (#23); local, never a writer rung
     # classifier_model = "inkling-2-mini"  # local model that only sorts issues (never a rung)
     knn_threshold = 50   # accepted tickets before the kNN start rule replaces the rules
@@ -466,6 +467,9 @@ class Config:
     #: on as written; if not, the worker asks on the issue (``needs-info``) and waits for
     #: an allowed user. False turns the check off.
     clarify: bool = True
+    #: macOS: hold ``caffeinate`` while an attempt runs, so the Mac does not idle-sleep in
+    #: the middle of one (``keep_awake``). No effect elsewhere.
+    keep_awake: bool = True
     #: #23 nearest-neighbour router. The embedding model is served by the proxy next to
     #: the writer models but is never a writer rung (``embedder()``). Local by default
     #: (7c): a non-loopback ``embedding_base_url`` needs ``allow_cloud_embedder = true``,
@@ -648,6 +652,8 @@ def _validate(cfg: Config) -> None:
             raise ConfigError(f"repo {repo!r} must look like 'owner/name'")
     if not isinstance(cfg.clarify, bool):
         raise ConfigError("clarify must be true or false")
+    if not isinstance(cfg.keep_awake, bool):
+        raise ConfigError("keep_awake must be true or false")
     if cfg.sandbox not in SANDBOX_MODES:
         raise ConfigError(f"sandbox must be one of {', '.join(SANDBOX_MODES)}")
     for repo, net in cfg.sandbox_network:
@@ -1043,6 +1049,8 @@ def from_dict(data: Mapping[str, Any]) -> Config:
         kw["sandbox"] = _typed(data["sandbox"], str, "sandbox")
     if "clarify" in data:
         kw["clarify"] = _typed(data["clarify"], bool, "clarify")
+    if "keep_awake" in data:
+        kw["keep_awake"] = _typed(data["keep_awake"], bool, "keep_awake")
     if "split_large" in data:
         kw["split_large"] = _typed(data["split_large"], bool, "split_large")
     if "pair_enabled" in data:
@@ -1165,6 +1173,7 @@ def to_dict(cfg: Config) -> dict[str, Any]:
     out["router_timeout_seconds"] = cfg.router_timeout_seconds
     out["sandbox"] = cfg.sandbox
     out["clarify"] = cfg.clarify
+    out["keep_awake"] = cfg.keep_awake
     if cfg.sandbox_network:
         out["sandbox_network"] = dict(cfg.sandbox_network)
     if cfg.sandbox_install:

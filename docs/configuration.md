@@ -40,6 +40,7 @@ as `"keychain:foreman-inator/<name>"`.
 | `router_timeout_seconds` | `30` | Time limit for the router's classification call. Above 0, at most 600. |
 | `sandbox` | `"on"` | `"on"`: OpenCode, the verify command and the reviewer's checks run under `sandbox-exec`, and nothing runs if the sandbox cannot start. `"off"`: they run unsandboxed, and `fman status` and every PR description say so. |
 | `clarify` | `true` | Ask questions on a vague issue before working on it. |
+| `keep_awake` | `true` | macOS only: hold `caffeinate` while an attempt runs, so the Mac does not idle-sleep in the middle of one (a sleeping Mac stretches a 45-minute attempt to hours and cuts off model replies). Released when no attempt runs. It cannot stop the sleep macOS forces with the lid closed on battery: keep the Mac on power. |
 | `classifier_model` | none | Local model for the small jobs: routing, the clarity check and failure labels. A `[[models]]` `name` (local), or an Ollama model that then never writes code, so every tier can be cloud. None: the first local model of the lowest tier that has one. Restart the worker to apply it. |
 | `classifier_base_url` | `"http://127.0.0.1:11434/v1"` | Its OpenAI-compatible endpoint when it is not in `[[models]]`. Localhost only. |
 | `embedding_model` | `"embeddinggemma"` | Model the nearest-neighbor router embeds issues with. Must differ from every writer model `name`. |

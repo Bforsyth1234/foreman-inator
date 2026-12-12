@@ -54,3 +54,12 @@ def pytest_addoption(parser: pytest.Parser, pluginmanager: pytest.PytestPluginMa
             default=None,
             help="ignored: pytest-xdist is disabled, so tests run serially",
         )
+
+
+@pytest.fixture(autouse=True)
+def no_real_keep_awake(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A worker attempt holds ``caffeinate`` on macOS (``keep_awake``); no test may keep
+    the machine running the suite awake. Tests of it build their own ``KeepAwake``."""
+    from foreman_inator import keep_awake
+
+    monkeypatch.setattr(keep_awake, "SHARED", keep_awake.KeepAwake(command=lambda: None))
