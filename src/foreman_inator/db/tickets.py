@@ -1,4 +1,4 @@
-"""``Store`` methods for tickets, ``ab:pair`` pairs and post-merge signals."""
+"""``Store`` methods for tickets, ``ab:pair`` pairs, post-merge signals and splits."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ from datetime import datetime
 from typing import Any
 
 from foreman_inator.db.attempts import AttemptsMixin
-from foreman_inator.db.convert import _row_to, _ts
+from foreman_inator.db.convert import _row_to, _to_db, _ts
 from foreman_inator.db.enums import (
     SIGNAL_KINDS,
     Column,
@@ -23,6 +23,10 @@ from foreman_inator.db.rows import (
     NotFoundError,
     Pair,
     PostMergeSignal,
+    SplitAcceptance,
+    SplitIssue,
+    SplitProposal,
+    SplitSubIssue,
     StoreError,
     Ticket,
 )
@@ -427,3 +431,148 @@ class TicketsMixin(AttemptsMixin):
             sig = _row_to(PostMergeSignal, r)
             out.append(replace(sig, at=datetime.fromisoformat(r["at"])))
         return out
+
+    # -- split proposals (#176, migration 020) --
+
+    def record_split_proposal(self, ticket_id: int, sub_issues: Iterable[Any]) -> SplitProposal:
+        """Store the split proposed for ``ticket_id``: its sub-issues (anything with a
+        ``title``, ``body`` and ``files``, such as ``decompose.SubIssue``) as posted, in
+        order. One proposal per ticket, all or nothing.
+
+        ``ValueError`` for no sub-issue; ``sqlite3.IntegrityError`` for a ticket that does
+        not exist, or that already has a proposal."""
+        rows = [
+            (ticket_id, position, s.title, s.body, _to_db("files", s.files))
+            for position, s in enumerate(sub_issues, 1)
+        ]
+        if not rows:
+            raise ValueError("a split proposal needs at least one sub-issue")
+        with self.transaction() as conn:
+            conn.execute(
+                "INSERT INTO split_proposals (ticket_id, created_at) VALUES (?, ?)",
+                (ticket_id, _ts(self.now())),
+            )
+            conn.executemany(
+                "INSERT INTO split_sub_issues (ticket_id, position, title, body, files)"
+                " VALUES (?, ?, ?, ?, ?)",
+                rows,
+            )
+        stored = self.split_proposal(ticket_id)
+        assert stored is not None  # just written
+        return stored
+
+    def split_proposal(self, ticket_id: int) -> SplitProposal | None:
+        """The split proposal stored for ``ticket_id``, or None: a ticket routed before
+        020, one that was not split, or one whose proposal could not be stored."""
+        row = self._one("SELECT * FROM split_proposals WHERE ticket_id = ?", (ticket_id,))
+        if row is None:
+            return None
+        sub_issues = tuple(self._split_sub_issues("ticket_id = ?", (ticket_id,)))
+        return replace(_row_to(SplitProposal, row), sub_issues=sub_issues)
+
+    def uncreated_split_issues(self, ticket_id: int) -> list[SplitSubIssue]:
+        """The stored proposal's sub-issues that have no issue recorded yet, in order:
+        what is left to create. Empty for a ticket without a stored proposal."""
+        return self._split_sub_issues("ticket_id = ? AND issue_number IS NULL", (ticket_id,))
+
+    def _split_sub_issues(self, where: str, params: Sequence[Any]) -> list[SplitSubIssue]:
+        rows = self.query(
+            "SELECT * FROM split_sub_issues WHERE " + where + " ORDER BY position", params
+        )
+        return [_row_to(SplitSubIssue, r) for r in rows]
+
+    def accept_split(
+        self, ticket_id: int, *, accepted_by: str, label_event_id: int
+    ) -> SplitAcceptance:
+        """Record that ``accepted_by`` accepted the split proposed for ``ticket_id``, by
+        the label event ``label_event_id``.
+
+        ``NotFoundError`` when the ticket has no stored proposal. The same label event
+        again returns the same record (an event read twice); another one raises
+        ``StoreError``."""
+        with self.transaction():
+            if self.split_proposal(ticket_id) is None:
+                raise NotFoundError(f"no split proposal for ticket {ticket_id}")
+            stored = self.split_acceptance(ticket_id)
+            if stored is not None:
+                if stored.label_event_id != label_event_id:
+                    raise StoreError(
+                        f"the split of ticket {ticket_id} is already accepted"
+                        f" (label event {stored.label_event_id})"
+                    )
+                return stored
+            self._insert(
+                "split_acceptances",
+                {
+                    "ticket_id": ticket_id,
+                    "accepted_by": accepted_by,
+                    "label_event_id": label_event_id,
+                    "accepted_at": self.now(),
+                },
+            )
+        stored = self.split_acceptance(ticket_id)
+        assert stored is not None  # just written
+        return stored
+
+    def split_acceptance(self, ticket_id: int) -> SplitAcceptance | None:
+        """The record of the user accepting ``ticket_id``'s split, or None."""
+        row = self._one("SELECT * FROM split_acceptances WHERE ticket_id = ?", (ticket_id,))
+        return _row_to(SplitAcceptance, row) if row else None
+
+    def record_split_issue(self, ticket_id: int, position: int, issue_number: int) -> SplitIssue:
+        """Record that sub-issue ``position`` of ``ticket_id``'s accepted split is now the
+        GitHub issue ``issue_number``. Called once per created issue, in any order.
+
+        ``NotFoundError`` when the ticket has no such sub-issue, or its split is not
+        accepted. The same number again returns the same record (an event read twice);
+        another number for the sub-issue, or one that is already a sub-issue's issue in
+        this repository, raises ``StoreError``."""
+        with self.transaction() as conn:
+            row = self._one(
+                "SELECT * FROM split_sub_issues WHERE ticket_id = ? AND position = ?",
+                (ticket_id, position),
+            )
+            if row is None:
+                raise NotFoundError(f"no sub-issue {position} of ticket {ticket_id}")
+            if self.split_acceptance(ticket_id) is None:
+                raise NotFoundError(f"no accepted split for ticket {ticket_id}")
+            repo = self.get_ticket(ticket_id).repo
+            if row["issue_number"] != issue_number:
+                if row["issue_number"] is not None:
+                    raise StoreError(
+                        f"sub-issue {position} of ticket {ticket_id} is already issue"
+                        f" {row['issue_number']}, not {issue_number}"
+                    )
+                taken = self._one(
+                    "SELECT s.ticket_id, s.position FROM split_sub_issues s"
+                    " JOIN tickets t ON t.id = s.ticket_id"
+                    " WHERE t.repo = ? AND s.issue_number = ?",
+                    (repo, issue_number),
+                )
+                if taken is not None:
+                    raise StoreError(
+                        f"issue {issue_number} in {repo} is already sub-issue"
+                        f" {taken['position']} of ticket {taken['ticket_id']}"
+                    )
+                conn.execute(
+                    "UPDATE split_sub_issues SET issue_number = ?, issue_created_at = ?"
+                    " WHERE ticket_id = ? AND position = ?",
+                    (issue_number, _ts(self.now()), ticket_id, position),
+                )
+            stored = self.split_issue_for(repo, issue_number)
+            assert stored is not None
+            return stored
+
+    def split_issue_for(self, repo: str, issue_number: int) -> SplitIssue | None:
+        """The sub-issue of an accepted split that ``issue_number`` was created from, or
+        None: an unknown number, one of another repository, or one of a split nobody
+        accepted."""
+        row = self._one(
+            "SELECT s.ticket_id, s.position, s.issue_number, s.issue_created_at AS created_at"
+            " FROM split_sub_issues s"
+            " JOIN split_acceptances a ON a.ticket_id = s.ticket_id"
+            " JOIN tickets t ON t.id = s.ticket_id"
+            " WHERE t.repo = ? AND s.issue_number = ?",
+            (repo, issue_number),
+        )
+        return _row_to(SplitIssue, row) if row else None

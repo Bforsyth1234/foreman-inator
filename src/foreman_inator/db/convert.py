@@ -22,7 +22,7 @@ _BOOL_FIELDS = frozenset(
         "plan",
     }
 )
-_JSON_TUPLE_FIELDS = frozenset({"owned_files", "depends_on"})
+_JSON_TUPLE_FIELDS = frozenset({"owned_files", "depends_on", "files"})
 
 
 def _ts(value: datetime) -> str:

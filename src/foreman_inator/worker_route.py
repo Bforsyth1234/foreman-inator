@@ -77,7 +77,10 @@ issue's comments once and then:
   ``routed_tier`` (3, the router's pick) is stored with the flag ``split_proposed`` in
   the routing transaction, so the ticket is not worked. A ``Skipped`` (the call failed or
   was refused) is logged and the ticket runs on tier 3 as before, with the reason added
-  to ``route_reason``.
+  to ``route_reason``. Once the comment is posted, the proposal (each sub-issue's
+  position, title, body and rough files, as posted) is also stored with the ticket (#176,
+  ``Store.record_split_proposal``), best-effort: a store failure is logged and the
+  ticket is flagged all the same.
 
 Nothing creates a sub-issue or applies a label. A ticket whose flag is cleared later
 runs on its stored tier 3 route.
@@ -426,6 +429,10 @@ class RouteSteps:
         except Exception as exc:  # bounded (7e): no retry loop of model calls
             log.warning("ticket %d: split proposal not posted (%s); running as one", t.id, exc)
             return None, f"; split fallback: proposal not posted ({type(exc).__name__})"
+        try:  # #176: kept with the ticket; losing it changes nothing the user sees
+            self.store.record_split_proposal(t.id, result.sub_issues)
+        except Exception as exc:
+            log.warning("ticket %d: split proposal not stored (%s)", t.id, exc)
         return decompose.flag_reason(result), ""
 
     def _cloud_allowed(self, repo: str) -> bool:

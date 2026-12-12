@@ -10,7 +10,8 @@ the part they need:
 - ``schema.py``: migration files (``Migration``, ``load_migrations``).
 - ``base.py``: ``StoreBase``: connection, lock, transactions, raw reads, ``migrate``.
 - ``attempts.py``: attempts, kickbacks, reviews (``AttemptsMixin``).
-- ``tickets.py``: tickets, ``ab:pair`` pairs, post-merge signals (``TicketsMixin``).
+- ``tickets.py``: tickets, ``ab:pair`` pairs, post-merge signals, split proposals
+  (``TicketsMixin``).
 - ``experiments.py``: experiments, prompt drafts, variants, champions.
 - ``repo_settings.py``: per-repo settings and poll cursors.
 - ``spend_ledger.py``: spend ledger, plan spend, spend approvals.
@@ -110,6 +111,10 @@ from foreman_inator.db.rows import (
     Review,
     SpendApproval,
     SpendEntry,
+    SplitAcceptance,
+    SplitIssue,
+    SplitProposal,
+    SplitSubIssue,
     StoreError,
     Ticket,
     Variant,
@@ -195,6 +200,10 @@ __all__ = [
     "SpendApproval",
     "SpendBucket",
     "SpendEntry",
+    "SplitAcceptance",
+    "SplitIssue",
+    "SplitProposal",
+    "SplitSubIssue",
     "Store",
     "StoreError",
     "Tag",
