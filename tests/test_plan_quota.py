@@ -19,7 +19,7 @@ from foreman_inator.config import Config, ConfigError, ModelEndpoint, SpendCaps,
 from foreman_inator.config import from_dict as config_from_dict
 from foreman_inator.config import to_dict as config_to_dict
 from foreman_inator.db.store import Store
-from foreman_inator.plan_quota import ANCHOR_SLACK, week_anchor, week_window
+from foreman_inator.plan_quota import week_anchor, week_window
 from foreman_inator.proxy import ModelProxy
 from foreman_inator.proxy.pricing import is_peak, plan_credits
 from foreman_inator.proxy.server import CallContext
@@ -67,6 +67,10 @@ def test_other_models_and_unknown_model():
 # =========================================================================== error parsing
 
 NOW = datetime(2026, 11, 25, 6, 0, tzinfo=UTC)
+#: #175: a ``plan_week_reset`` as z.ai's dashboard shows it (UTC+8), and the next reset
+#: it names after ``NOW``: Saturday 2026-11-28 00:19 there, the Friday before in UTC.
+SAT_0019_UTC8 = "Saturday 00:19 +08:00"
+SAT_RESET = datetime(2026, 11, 27, 16, 19, tzinfo=UTC)
 
 
 def quota_body(code: str | int, message: str) -> bytes:
@@ -106,18 +110,33 @@ def test_non_quota_errors_are_ignored():
 # =========================================================================== config
 
 
-def test_plan_tier_config():
-    def with_glm(**kw) -> dict:
-        data = config_to_dict(Config())
-        data["models"] = [dict(m, **kw) if m["name"] == "glm" else m for m in data["models"]]
-        return data
+def with_glm(**kw) -> dict:
+    data = config_to_dict(Config())
+    data["models"] = [dict(m, **kw) if m["name"] == "glm" else m for m in data["models"]]
+    return data
 
+
+def test_plan_tier_config():
     cfg = config_from_dict(with_glm(plan_usd_month=18.0, plan_tier="lite"))
     assert cfg.model("glm").plan_tier == "lite"
     with pytest.raises(ConfigError, match="plan_tier must be one of"):
         config_from_dict(with_glm(plan_usd_month=18.0, plan_tier="ultra"))
     with pytest.raises(ConfigError, match="plan_tier needs plan_usd_month"):
         config_from_dict(with_glm(plan_tier="lite"))
+
+
+def test_plan_week_reset_config():
+    """#175: ``plan_week_reset`` is read, written back out as it was, and checked."""
+    cfg = config_from_dict(
+        with_glm(plan_usd_month=18.0, plan_tier="lite", plan_week_reset=SAT_0019_UTC8)
+    )
+    assert cfg.model("glm").plan_week_reset == SAT_0019_UTC8
+    again = config_from_dict(config_to_dict(cfg))
+    assert again.model("glm").plan_week_reset == SAT_0019_UTC8
+    with pytest.raises(ConfigError, match="plan_week_reset must be a weekday, a time and a UTC"):
+        config_from_dict(with_glm(plan_usd_month=18.0, plan_week_reset="Saturday 00:19"))
+    with pytest.raises(ConfigError, match="plan_week_reset needs plan_usd_month"):
+        config_from_dict(with_glm(plan_week_reset=SAT_0019_UTC8))
 
 
 # =========================================================================== spend + store
@@ -132,6 +151,8 @@ class Clock:
 
 
 PLAN = replace(Config().model("glm"), plan_usd_month=18.0, plan_tier="lite")
+#: A second model on the same plan (the same ``api_key_ref``), a smaller GLM.
+SMALL = replace(PLAN, name="glm-small", tier=1, model="glm-4.7")
 
 
 def plan_config(*models: ModelEndpoint) -> Config:
@@ -154,13 +175,12 @@ def store(tmp_path: Path, clock: Clock) -> Store:
     s.close()
 
 
-needs_tzset = pytest.mark.skipif(not hasattr(time, "tzset"), reason="needs time.tzset")
-
-
 @pytest.fixture
 def local_tz():
     """Set the Mac's time zone for a test from a POSIX ``TZ`` string (``"EST5"`` is
     UTC-5, ``"CST-8"`` UTC+8), and put the real one back afterwards."""
+    if not hasattr(time, "tzset"):
+        pytest.skip("needs time.tzset")
     saved = os.environ.get("TZ")
 
     def set_tz(name: str) -> None:
@@ -207,14 +227,174 @@ def test_status_line_shows_credits_against_the_plan_limits(store, clock, local_t
     (c,) = spend.summary().credits
     assert (c.used_5h, c.limit_5h, c.used_week, c.limit_week) == (30.0, 2_000, 130.0, 10_000)
     line = spend.summary().status_line()
+    # The window opened at the call an hour ago, and ends five hours after that.
     assert (
-        "GLM credits (glm, lite, estimates): 30 of 2,000 in the 5h window (resets 11:00 local)"
+        "GLM credits (glm, lite, estimates): 30 of 2,000 in the 5h window (resets 10:00 local)"
         in line
     )
     assert (
         "130 of 10,000 in the last 7 days (rolling; set the reset time for the plan's own week)"
         in line
     )
+
+
+# =================================================================== the plan's two windows (#175)
+
+
+def test_week_anchor_reads_the_reset_time_off_the_dashboard():
+    saturday = datetime(2024, 1, 5, 16, 19, tzinfo=UTC)  # the Saturday 00:19 of UTC+8
+    assert week_anchor("Saturday 00:19 +08:00") == saturday
+    assert week_anchor("Sat 00:19 +0800") == saturday
+    assert week_anchor("saturday 0:19:00 +08:00") == saturday
+    assert week_anchor("Saturday 00:19") is None  # no zone: not one moment
+    assert week_anchor("Someday 00:19 +08:00") is None
+    assert week_anchor("Saturday 25:00 +08:00") is None
+    week = timedelta(days=7)
+    # The anchor is every seventh day around it: the week holding ``now`` runs to the
+    # first of them at or after ``now``.
+    assert week_window(saturday, SAT_RESET - timedelta(minutes=1)) == (SAT_RESET - week, SAT_RESET)
+    assert week_window(saturday, SAT_RESET) == (SAT_RESET, SAT_RESET + week)
+
+
+def test_the_week_runs_from_the_plans_reset_to_the_next_one(store, clock, local_tz):
+    local_tz("UTC")
+    plan = replace(PLAN, plan_week_reset="Wednesday 13:00 +08:00")  # 05:00 UTC
+    call(store, clock, plan, datetime(2026, 11, 24, 23, 0, tzinfo=UTC), 70.0)  # last week
+    call(store, clock, plan, datetime(2026, 11, 25, 5, 30, tzinfo=UTC), 30.0)
+    spend = Spend(store, plan_config(plan), tz="UTC")
+    clock.at = NOW
+    (c,) = spend.summary().credits
+    # Only the call after Wednesday 05:00 UTC is in the week; it ends a week later.
+    assert (c.used_week, c.resets_week) == (30.0, datetime(2026, 12, 2, 5, 0, tzinfo=UTC))
+    assert "30 of 10,000 this week (resets Wed 05:00 local)" in spend.summary().status_line()
+    # Without the setting the same calls are the last 7 days.
+    (c,) = Spend(store, plan_config(), tz="UTC").summary().credits
+    assert (c.used_week, c.resets_week) == (100.0, None)
+    # At the reset a new, empty week begins.
+    clock.at = datetime(2026, 12, 2, 5, 0, tzinfo=UTC)
+    (c,) = spend.summary().credits
+    assert (c.used_week, c.resets_week) == (0.0, datetime(2026, 12, 9, 5, 0, tzinfo=UTC))
+
+
+def test_the_5h_window_opens_at_the_first_call_and_ends_five_hours_later(store, clock, local_tz):
+    local_tz("UTC")
+    spend = Spend(store, plan_config(), tz="UTC")
+    call(store, clock, PLAN, datetime(2026, 11, 25, 2, 0, tzinfo=UTC), 10.0)
+    call(store, clock, PLAN, datetime(2026, 11, 25, 6, 59, tzinfo=UTC), 5.0)  # inside it
+    ends = datetime(2026, 11, 25, 7, 0, tzinfo=UTC)
+    clock.at = ends - timedelta(minutes=1)
+    (c,) = spend.summary().credits
+    assert (c.used_5h, c.resets_5h) == (15.0, ends)
+    # It ends five hours after it opened, not after the last call: nothing is counted
+    # until a call opens the next one.
+    clock.at = ends
+    (c,) = spend.summary().credits
+    assert (c.used_5h, c.resets_5h) == (0.0, None)
+    line = spend.summary().status_line()
+    assert "0 of 2,000 in the 5h window (none open: the plan's next call starts one)" in line
+    call(store, clock, PLAN, datetime(2026, 11, 25, 9, 0, tzinfo=UTC), 20.0)
+    clock.at = datetime(2026, 11, 25, 9, 30, tzinfo=UTC)
+    (c,) = spend.summary().credits
+    # A new window: the earlier calls' credits are not in it.
+    assert (c.used_5h, c.resets_5h) == (20.0, datetime(2026, 11, 25, 14, 0, tzinfo=UTC))
+
+
+def test_a_weekly_quota_error_reset_becomes_the_plans_week(store, clock, local_tz, caplog):
+    """z.ai's reset time is the newer word: the week is counted from it, not from the
+    setting it disagrees with (which is logged), also after a restart."""
+    local_tz("UTC")
+    caplog.set_level(logging.WARNING, logger="foreman_inator.plan_quota")
+    plan = replace(PLAN, plan_week_reset=SAT_0019_UTC8)
+    call(store, clock, plan, NOW - timedelta(hours=2), 30.0)
+    spend = Spend(store, plan_config(plan), tz="UTC")
+    clock.at = NOW
+    # z.ai resets on Friday 18:00 in UTC+8: 6 hours and 19 minutes from the setting.
+    hit = parse_quota_error(
+        429,
+        quota_body(
+            "1310", "Weekly/Monthly Limit Exhausted. Your limit will reset at 2026-11-27 18:00:00"
+        ),
+    )
+    spend.hook(plan, 0.0, ctx(), phase="quota", quota=hit)
+    assert (
+        "z.ai resets the week of glm at 2026-11-27 10:00 local, 6:19:00 from the configured"
+        in caplog.text
+    )
+    call(store, clock, plan, datetime(2026, 11, 27, 12, 0, tzinfo=UTC), 7.0)  # after it
+    clock.at = datetime(2026, 11, 27, 14, 0, tzinfo=UTC)
+    (c,) = spend.summary().credits
+    assert (c.used_week, c.resets_week) == (7.0, datetime(2026, 12, 4, 10, 0, tzinfo=UTC))
+    # Kept in the store: after a restart the week still ends when z.ai said.
+    (c,) = Spend(store, plan_config(plan), tz="UTC").summary().credits
+    assert (c.used_week, c.resets_week) == (7.0, datetime(2026, 12, 4, 10, 0, tzinfo=UTC))
+
+
+def test_a_weekly_quota_error_reset_that_agrees_with_the_setting_keeps_it(
+    store, clock, local_tz, caplog
+):
+    local_tz("UTC")
+    caplog.set_level(logging.WARNING, logger="foreman_inator.plan_quota")
+    plan = replace(PLAN, plan_week_reset=SAT_0019_UTC8)
+    call(store, clock, plan, NOW - timedelta(hours=2), 30.0)
+    spend = Spend(store, plan_config(plan), tz="UTC")
+    clock.at = NOW
+    # Three minutes from the setting: the same reset, as a dashboard shows it.
+    hit = parse_quota_error(
+        429,
+        quota_body(
+            "1310", "Weekly/Monthly Limit Exhausted. Your limit will reset at 2026-11-28 00:22:00"
+        ),
+    )
+    spend.hook(plan, 0.0, ctx(), phase="quota", quota=hit)
+    assert "resets the week" not in caplog.text
+    (c,) = spend.summary().credits
+    assert (c.used_week, c.resets_week) == (30.0, SAT_RESET)
+
+
+def test_a_5h_quota_error_reset_ends_the_open_window(store, clock, local_tz):
+    local_tz("UTC")
+    call(store, clock, PLAN, NOW - timedelta(hours=1), 30.0)  # opens one to 10:00
+    spend = Spend(store, plan_config(), tz="UTC")
+    clock.at = NOW
+    hit = parse_quota_error(
+        429,
+        quota_body(
+            "1308", "Usage limit reached for 5 hour. Your limit will reset at 2026-11-25 17:30:00"
+        ),
+    )
+    spend.hook(PLAN, 0.0, ctx(), phase="quota", quota=hit)  # 09:30 UTC: 90 minutes sooner
+    ends = datetime(2026, 11, 25, 9, 30, tzinfo=UTC)
+    (c,) = spend.summary().credits
+    assert (c.used_5h, c.resets_5h) == (30.0, ends)
+    (c,) = Spend(store, plan_config(), tz="UTC").summary().credits  # after a restart
+    assert (c.used_5h, c.resets_5h) == (30.0, ends)
+    clock.at = ends
+    (c,) = spend.summary().credits
+    assert (c.used_5h, c.resets_5h) == (0.0, None)
+
+
+def test_models_on_one_plan_share_the_windows_and_the_reset(store, clock, local_tz):
+    local_tz("UTC")
+    glm = replace(PLAN, plan_week_reset=SAT_0019_UTC8)
+    small = replace(SMALL, plan_week_reset="Sat 00:19 +0800")  # the same moment, as written
+    call(store, clock, glm, NOW - timedelta(hours=4), 10.0)
+    call(store, clock, small, NOW - timedelta(hours=1), 6.0)  # inside glm's window
+    (c,) = Spend(store, plan_config(glm, small), tz="UTC").summary().credits
+    assert c.models == ("glm", "glm-small")
+    assert (c.used_5h, c.resets_5h) == (16.0, NOW + timedelta(hours=1))
+    assert (c.used_week, c.resets_week) == (16.0, SAT_RESET)
+    # Two different resets on one plan are a config error.
+    with pytest.raises(ConfigError, match="is not the weekly reset of model 'glm'"):
+        plan_config(glm, replace(SMALL, plan_week_reset="Sunday 00:19 +08:00"))
+
+
+def test_reset_times_are_shown_in_the_macs_time_zone(store, clock, local_tz):
+    local_tz("EST5")  # the Mac is 13 hours behind z.ai's dashboard
+    plan = replace(PLAN, plan_week_reset=SAT_0019_UTC8)
+    call(store, clock, plan, NOW - timedelta(hours=1), 30.0)
+    line = Spend(store, plan_config(plan), tz="UTC").summary().status_line()
+    assert "30 of 2,000 in the 5h window (resets 05:00 local)" in line
+    assert "30 of 10,000 this week (resets Fri 11:19 local)" in line
 
 
 @pytest.fixture
