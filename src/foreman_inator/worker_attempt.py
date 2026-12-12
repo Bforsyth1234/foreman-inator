@@ -151,7 +151,8 @@ class _Cancelled(Exception):
 
 class _Stalled(_Cancelled):
     """The writer's session ended on a model reply that stalled (no output at all,
-    ``ModelProxy.last_call_stalled``). The attempt is set aside (``superseded``) like one
+    ``ModelProxy.last_call_stalled``; or OpenCode 2.5 timing out waiting for it,
+    ``AttemptResult.provider_stalled``). The attempt is set aside (``superseded``) like one
     cut short by a crash: the policy re-runs it on the same model, at most
     ``MAX_INTERRUPTED`` times per ticket, and it never counts against the model or moves
     the ticket up the ladder."""
@@ -681,7 +682,12 @@ class AttemptSteps:
                 span.set_attribute("attempt.stopped_reason", set_aside[0])
                 rec.close("superseded", stopped_reason=set_aside[0])
                 raise _SetAside(set_aside[1])
-            if result.finished and self._stalled(att.id):
+            # A stalled reply ends the session two ways: OpenCode gives up quietly (the run
+            # "finishes"; only the proxy saw the stall), or, on 2.5, fails the session with
+            # a provider timeout (``AttemptResult.provider_stalled``).
+            if (result.finished and self._stalled(att.id)) or getattr(
+                result, "provider_stalled", False
+            ):
                 self.store.finish_attempt(att.id, "superseded")
                 span.set_attribute("attempt.outcome", "superseded")
                 span.set_attribute("attempt.stopped_reason", "model_stalled")

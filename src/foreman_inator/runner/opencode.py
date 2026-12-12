@@ -126,6 +126,9 @@ class AttemptResult:
     compactions: int = 0
     #: The server that started is not OpenCode 2.5.x (``WrongVersion``): nothing ran.
     wrong_version: bool = False
+    #: The session failed because the model's reply never arrived (``PROVIDER_STALLS``):
+    #: the provider stalling, not the model failing the task (``worker_attempt``).
+    provider_stalled: bool = False
 
     @property
     def finished(self) -> bool:
@@ -1115,6 +1118,13 @@ def _text_of(content: Any) -> str:
     return "" if content is None else str(content)
 
 
+#: OpenCode 2.5 error types for a model reply that never arrived: the connection dropped
+#: or went silent ("Timed out waiting for response data", seen live with GLM), after
+#: OpenCode's own retries. Its other provider types (auth, quota, connect, error, ...)
+#: say something answered, or nothing could be reached at all.
+PROVIDER_STALLS = frozenset({"provider.transport", "provider.timeout"})
+
+
 def _error_text(err: Any) -> str:
     if not isinstance(err, dict):
         return str(err)
@@ -1629,6 +1639,7 @@ def handle_event(
                 run.compaction_failed, run.error = True, ev.message
             elif not run.compaction_failed:  # the session's failure after it says the same
                 run.error = ev.message
+                run.provider_stalled = ev.name in PROVIDER_STALLS
     elif isinstance(ev, PermissionEvent):
         run.rejections += 1
         log.warning("opencode asked for %s %s; rejecting", ev.permission, ev.patterns)
@@ -1721,6 +1732,7 @@ class _Run:
     cancelled: bool = False
     compaction_failed: bool = False  # ``AttemptResult.compaction_failed``
     forbidden_tool: str | None = None  # ``AttemptResult.forbidden_tool``
+    provider_stalled: bool = False  # the last session error is one of ``PROVIDER_STALLS``
     compactions: int = 0  # ``session.compaction.started`` events seen
     tools_checked: bool = False  # ``check_tools`` ran (``OpenCodeDriver._handle``)
     budget: str | None = None  # what the attempt used when its budget stopped the run
@@ -2046,6 +2058,12 @@ class OpenCodeDriver:
             compaction_failed=run.compaction_failed,
             forbidden_tool=run.forbidden_tool,
             compactions=run.compactions,
+            # only when that error is what ended the run (not a cancel, budget or timeout)
+            provider_stalled=(
+                run.provider_stalled
+                and status == "errored"
+                and not (run.cancelled or run.forbidden_tool or run.compaction_failed)
+            ),
         )
 
     def _handle(self, ev: DriverEvent, run: _Run, api: OpenCodeSession, attempt_id: int) -> bool:
