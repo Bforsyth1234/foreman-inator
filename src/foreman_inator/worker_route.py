@@ -89,14 +89,16 @@ never a router fallback; tier 3 is the split's case above) and ``plan.skip_reaso
 finds no reason not to (``plan_first_attempt`` off, a ticket in an ``ab:pair``, no tier 3
 model, or a cloud tier 3 model on a repo that may not use cloud models:
 ``plan_cloud_allowed(repo)``, default True), the route job makes one tier 3 call
-(``plan.write``: the issue's title and body in, a short plan out, through the proxy
-inside the spend caps) before the routing transaction. A ``Plan`` is stored there in the
-``plan:<ticket>`` cursor, with ``; plan written by <model>`` on the ``route_reason``,
-and ``prompt.build_writer_prompt`` shows it to the writer in a BEGIN/END section on
-every attempt. A ``Skipped`` (the call failed, was refused or came back unusable) is
-logged and the ticket starts as it would have without a plan, with the reason on
-``route_reason``. A ``tier:N`` label that re-routes a ticket before its first attempt
-clears a stored plan: that route is explicit.
+(``plan.write``: the issue's title and body, the allowed users' comments on it, the
+clarify answers and a list of the repository's file names in, a short plan out, through
+the proxy inside the spend caps; ``_plan_inputs``) before the routing transaction.
+Whatever of that cannot be read is left out and the plan goes on. A ``Plan`` is stored
+there in the ``plan:<ticket>`` cursor, with ``; plan written by <model>`` on the
+``route_reason``, and ``prompt.build_writer_prompt`` shows it to the writer in a
+BEGIN/END section on every attempt. A ``Skipped`` (the call failed, was refused or came
+back unusable) is logged and the ticket starts as it would have without a plan, with
+the reason on ``route_reason``. A ``tier:N`` label that re-routes a ticket before its
+first attempt clears a stored plan: that route is explicit.
 
 ab:pair side B (#16)
 --------------------
@@ -145,8 +147,10 @@ from foreman_inator.locks import flag_kind
 from foreman_inator.routing import classifier, explore, knn
 from foreman_inator.routing import profile as prof
 from foreman_inator.routing.escalation import DEFAULT_LIMITS, Limits, with_cloud
+from foreman_inator.runner.worktree import _git
 from foreman_inator.tickets import clarify, decompose, lifecycle, plan
 from foreman_inator.tickets.lifecycle import clarify_cursor, clarify_qa_cursor, plan_cursor
+from foreman_inator.tickets.prompt import fetch_issue_comments
 
 if TYPE_CHECKING:
     from foreman_inator.worker_queue import Job
@@ -475,6 +479,7 @@ class RouteSteps:
         if skip is not None:
             log.info("ticket %d: not planning: %s", t.id, skip)
             return None, "" if skip == "planning is off" else f"; no plan: {skip}"
+        comments, clarification, files = self._plan_inputs(t)
         with self._trace(t):  # type: ignore[attr-defined]
             result = plan.write(
                 t,
@@ -487,11 +492,47 @@ class RouteSteps:
                 attempt_budget_usd=self.config.attempt_budget_usd,
                 max_input_tokens_cloud=self.config.attempt_max_input_tokens_cloud,
                 max_input_tokens_local=self.config.attempt_max_input_tokens_local,
+                comments=comments,
+                clarification=clarification,
+                files=files,
             )
         if isinstance(result, plan.Skipped):
             log.warning("ticket %d: %s", t.id, result.reason)
             return None, f"; {result.reason}"
         return result.text, f"; plan written by {result.planner}"
+
+    def _plan_inputs(self, t: Ticket) -> tuple[str | None, str | None, list[str] | None]:
+        """What the planner reads besides the issue: ``(comments, clarification, files)``,
+        the allowed users' comments on it (#25), the answers to the clarify questions
+        (#44) and the repository's tracked paths at the base branch. Each is optional:
+        whatever cannot be read is logged and left out, and the plan goes on."""
+        try:
+            clarification = self.store.get_cursor(t.repo, clarify_qa_cursor(t.id))
+        except Exception as exc:  # noqa: BLE001 - context for the plan only
+            log.warning("ticket %d: plan without the clarification answers (%s)", t.id, exc)
+            clarification = None
+        try:
+            comments = fetch_issue_comments(
+                self.api, t, is_allowed=self.config.is_allowed_user, clarification=clarification
+            )
+        except Exception as exc:  # noqa: BLE001 - context for the plan only
+            log.warning("ticket %d: plan without the issue comments (%s)", t.id, exc)
+            comments = None
+        return comments, clarification, self._repo_files(t)
+
+    def _repo_files(self, t: Ticket) -> list[str] | None:
+        """The repository's tracked paths at ``t.base_branch``, read from the mirror every
+        attempt's worktree is made from (created and fetched here if need be), or None
+        when that failed."""
+        try:
+            mirror = self._mirror(t.repo)  # type: ignore[attr-defined]
+            mirror.ensure(self._token(t.repo))  # type: ignore[attr-defined]
+            sha = mirror.resolve(t.base_branch)
+            proc = _git(["ls-tree", "-r", "--name-only", "-z", sha], cwd=mirror.mirror_path)
+        except Exception as exc:  # noqa: BLE001 - a plan goes on without the file list
+            log.warning("ticket %d: plan without a file list (%s)", t.id, exc)
+            return None
+        return [p for p in proc.stdout.split("\0") if p]
 
     def _cloud_allowed(self, repo: str) -> bool:
         check = self.split_cloud_allowed
