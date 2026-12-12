@@ -22,6 +22,7 @@ current text. `fman --version` prints the version.
 | [`fman repo set-cloud`](#fman-repo-set-cloud) | Allow or forbid cloud models for a repo (off: local only). |
 | [`fman repo set-chat-network`](#fman-repo-set-chat-network) | Open or close network access for a repo's chat sessions. |
 | [`fman rules show`](#fman-rules-show) | Print the writer's and reviewer's rules blocks for a repo, as built. |
+| [`fman rules check`](#fman-rules-check) | Check a recorded attempt's first model call for a second copy of the repo's rules. |
 | [`fman sweep`](#fman-sweep) | Label a repo's open issues for the worker in waves, after a preview. |
 | [`fman experiment run`](#fman-experiment-run) | Replay the champion against a challenger on past tickets. |
 | [`fman experiment status`](#fman-experiment-status) | Champions, running and ended experiments with their results. |
@@ -349,6 +350,19 @@ built: each source (global `AGENTS.md`, the repo's `AGENTS.md` / `CLAUDE.md`,
 nested files on the `--file` paths, the `rules_file`) with its size, and
 `CLIPPED at N chars` where the shared budget cut it. `--ref` reads another
 commit or branch. No model call. Exit 1 when the repo has no local mirror yet.
+
+## `fman rules check`
+
+```bash
+fman rules check <ticket> [--attempt N]
+```
+
+Does OpenCode add its own copy of `AGENTS.md` to an attempt, next to the copy
+in our writer prompt? Reads the recording of a ticket's latest attempt (or
+`--attempt N`) and looks at its first model call. No model call. Exit 0 when
+the rules are there once. Exit 1 when they are duplicated, when our rules
+block is not in the call as we sent it, or when there is nothing to check
+(the repo has no rules file, or the attempt made no model call).
 
 ## `fman sweep`
 
