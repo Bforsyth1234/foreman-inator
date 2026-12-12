@@ -38,8 +38,8 @@ import sqlite3
 import threading
 import time
 from collections.abc import AsyncIterator, Callable, Sequence
-from dataclasses import asdict, is_dataclass, replace
-from datetime import date
+from dataclasses import asdict, dataclass, is_dataclass, replace
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode
@@ -353,11 +353,15 @@ def line_chart(
     fmt: Callable[[float], str],
     y_max: float | None = None,
     counts: Sequence[int] | None = None,
+    titles: Sequence[str] | None = None,
+    partial: Sequence[bool] | None = None,
 ) -> str:
     """An inline SVG line chart; None values leave a gap, whose ends a dashed segment
     joins. Without ``y_max`` the axis ends on a round number above the data
     (``nice_max``). ``counts`` (the accepted tickets behind each point) go into each
-    dot's ``<title>``. Escapes every label."""
+    dot's ``<title>``, which starts with ``titles[i]`` (default: the point's label).
+    A point flagged in ``partial`` (a period not over yet, #186) is a hollow dot.
+    Escapes every label."""
     if not any(v is not None for _, v in points):
         return f'<p class="empty">{e(label)}: no accepted tickets in this range.</p>'
     w, h, left, right, top, bottom = 640, 220, 64, 16, 16, 40
@@ -402,9 +406,11 @@ def line_chart(
     for i, (k, v) in enumerate(points):
         if v is not None:
             behind = f" ({counts[i]} accepted)" if counts is not None else ""
+            name = titles[i] if titles is not None else k
+            cls = "dot partial" if partial is not None and partial[i] else "dot"
             parts.append(
-                f'<circle class="dot" cx="{x(i):.1f}" cy="{y(v):.1f}" r="3.5">'
-                f"<title>{e(k)}: {e(fmt(v))}{behind}</title></circle>"
+                f'<circle class="{cls}" cx="{x(i):.1f}" cy="{y(v):.1f}" r="3.5">'
+                f"<title>{e(name)}: {e(fmt(v))}{behind}</title></circle>"
             )
     shown = sorted({0, n - 1, (n - 1) // 2}) if n > 2 else list(range(n))
     for i in shown:
@@ -541,6 +547,7 @@ svg .axis { fill: var(--faint); font-size: 11px; }
 svg .line { fill: none; stroke: var(--accent); stroke-width: 2.25; stroke-linejoin: round; }
 svg .line.gap { stroke-dasharray: 5 4; stroke-width: 1.75; }
 svg .dot { fill: var(--accent); }
+svg .dot.partial { fill: var(--card); stroke: var(--accent); stroke-width: 2; }
 .error { color: var(--danger); }
 details > summary { cursor: pointer; color: var(--accent); font-size: 0.88rem; }
 hr { border: 0; border-top: 1px solid var(--line); margin: 1.5rem 0; }
@@ -767,6 +774,74 @@ def has_local_writer(cfg: Any) -> bool:
     return any(m.kind == "local" for m in cfg.models)
 
 
+def local_today() -> date:
+    """Today on the Mac's local calendar, the one the date filter uses (#186)."""
+    return date.today()
+
+
+_MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+
+
+@dataclass(frozen=True, slots=True)
+class BucketSpan:
+    """One trend bucket's dates (#186). ``end`` is its last day (inclusive); ``partial``
+    is True for the bucket that contains today, which is not over yet."""
+
+    start: date
+    end: date
+    partial: bool
+
+
+def bucket_span(start: str, bucket: str, *, today: date, until: date | None = None) -> BucketSpan:
+    """The span of the ``bucket`` starting on ``start``. A filter range that ends before
+    ``today`` has no partial bucket."""
+    d = date.fromisoformat(start)
+    if bucket == "day":
+        end = d
+    elif bucket == "week":
+        end = d + timedelta(days=6)
+    else:
+        end = date(d.year + (d.month == 12), d.month % 12 + 1, 1) - timedelta(days=1)
+    partial = d <= today <= end and (until is None or until >= today)
+    return BucketSpan(d, end, partial)
+
+
+def trend_spans(rep: q.Report, today: date) -> list[BucketSpan]:
+    return [
+        bucket_span(p.bucket, rep.bucket, today=today, until=rep.filter.until) for p in rep.trend
+    ]
+
+
+def _md(d: date) -> str:
+    return f"{_MONTHS[d.month - 1]} {d.day}"
+
+
+def bucket_label(span: BucketSpan, bucket: str) -> str:
+    """The x-axis label: ``Dec 7 - 13`` for a week, ``Dec 2026`` for a month, the ISO
+    date for a day; the bucket that is not over ends at ``today``."""
+    s = span.start
+    if bucket == "day":
+        return s.isoformat()
+    if span.partial:
+        return f"{_md(s)} - today"
+    if bucket == "month":
+        return f"{_MONTHS[s.month - 1]} {s.year}"
+    return (
+        f"{_md(s)} - {span.end.day}" if span.end.month == s.month else f"{_md(s)} - {_md(span.end)}"
+    )
+
+
+def bucket_hover(span: BucketSpan, today: date) -> str:
+    """The full range with the year, for a dot's ``<title>``."""
+    end = today if span.partial else span.end
+
+    def full(d: date) -> str:
+        return f"{_md(d)}, {d.year}"
+
+    text = full(span.start) if span.start == end else f"{full(span.start)} - {full(end)}"
+    return f"{text}, so far" if span.partial else text
+
+
 def render_report(
     rep: q.Report,
     opts: q.FilterOptions,
@@ -774,13 +849,27 @@ def render_report(
     nav: Sequence[tuple[str, str]] = (),
     resources: res.Reading | None = None,
     show_local: bool = True,
+    today: date | None = None,
 ) -> str:
     """The main page. ``show_local`` False (no local writer model is configured, #167)
     leaves out the local-share chart and the "Solved locally" part of the headline: with
     no local model the share can only be 0% from now on. The cost chart stays and fills
-    the row on its own (``.charts`` is an auto-fit grid)."""
-    cost_points = [(p.bucket, p.cost_per_accepted) for p in rep.trend]
+    the row on its own (``.charts`` is an auto-fit grid). Trend points are labelled by
+    their bucket's range, and the bucket holding ``today`` (default: the local date) is
+    marked as the period so far (#186)."""
+    today = today if today is not None else local_today()
+    spans = trend_spans(rep, today)
+    labels = [bucket_label(s, rep.bucket) for s in spans]
     counts = [p.accepted for p in rep.trend]
+    titles = [bucket_hover(s, today) for s in spans]
+    partial = [s.partial for s in spans]
+    caption = (
+        f'<p class="caption"><small>The last point (hollow dot) is the {e(rep.bucket)} '
+        "so far: it runs to today and is not over yet.</small></p>"
+        if any(partial)
+        else ""
+    )
+    cost_points = [(lbl, p.cost_per_accepted) for lbl, p in zip(labels, rep.trend, strict=True)]
     cost = f"Cost per accepted ticket: {fmt_cost(rep.overall.cost_per_accepted_ticket)}"
     headline = (
         f'<p class="headline">Solved locally: {fmt_rate(rep.local_share)} · {cost}</p>'
@@ -789,11 +878,19 @@ def render_report(
     )
     charts = (
         '<div class="charts"><div><h3>Cost per accepted ticket</h3>'
-        + line_chart(cost_points, label="Cost per accepted ticket", fmt=format_cost, counts=counts)
+        + line_chart(
+            cost_points,
+            label="Cost per accepted ticket",
+            fmt=format_cost,
+            counts=counts,
+            titles=titles,
+            partial=partial,
+        )
+        + caption
         + "</div>"
     )
     if show_local:
-        local_points = [(p.bucket, p.local_share) for p in rep.trend]
+        local_points = [(lbl, p.local_share) for lbl, p in zip(labels, rep.trend, strict=True)]
         charts += (
             "<div><h3>Share of tickets solved locally</h3>"
             + line_chart(
@@ -802,7 +899,10 @@ def render_report(
                 fmt=lambda v: f"{v * 100:.0f}%",
                 y_max=1.0,
                 counts=counts,
+                titles=titles,
+                partial=partial,
             )
+            + caption
             + "</div>"
         )
     charts += "</div>"
@@ -899,7 +999,11 @@ def metrics_routes(
             return JSONResponse({"error": str(err)}, 400)
         except (FileNotFoundError, sqlite3.OperationalError):
             return JSONResponse({"error": "no database yet"}, 503)
-        return JSONResponse({"report": jsonable(rep), "options": jsonable(opts)})
+        report = jsonable(rep)
+        for point, span in zip(report["trend"], trend_spans(rep, local_today()), strict=True):
+            point["bucket_end"] = span.end.isoformat()
+            point["partial"] = span.partial
+        return JSONResponse({"report": report, "options": jsonable(opts)})
 
     return [Route("/", page, methods=["GET"]), Route("/api/metrics", api, methods=["GET"])]
 

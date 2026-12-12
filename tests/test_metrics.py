@@ -904,10 +904,10 @@ def test_page_trend_charts_are_readable(client: TestClient) -> None:
     and by day (the 11-05 bucket holds only dropped T8) the gaps are drawn dashed."""
     body = client.get("/").text
     for title in (
-        "<title>2026-11-02: $0.16 (4 accepted)</title>",
-        "<title>2026-11-09: $1.20 (3 accepted)</title>",
-        "<title>2026-11-02: 100% (4 accepted)</title>",
-        "<title>2026-11-09: 33% (3 accepted)</title>",
+        "<title>Nov 2, 2026 - Nov 8, 2026: $0.16 (4 accepted)</title>",
+        "<title>Nov 9, 2026 - Nov 15, 2026: $1.20 (3 accepted)</title>",
+        "<title>Nov 2, 2026 - Nov 8, 2026: 100% (4 accepted)</title>",
+        "<title>Nov 9, 2026 - Nov 15, 2026: 33% (3 accepted)</title>",
     ):
         assert title in body
     cost, share = re.findall(r"<svg.*?</svg>", body)

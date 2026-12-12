@@ -172,7 +172,15 @@ solved locally" trend chart and the "Solved locally" part of the headline
 appear only while a `[[models]]` entry is `kind = "local"`: with cloud models
 alone the page shows the cost trend and "Cost per accepted ticket" only
 (`/api/metrics` still returns the local share; `classifier_model` and the
-embedding model do not count, since neither writes changes). Every page lists all the others in its nav. Buttons are the
+embedding model do not count, since neither writes changes). The trend charts
+label each point by its bucket ("Trend by"): a week as a range (`Dec 7 - 13`),
+a month by its month (`Dec 2026`), a day by its date. The bucket that holds
+today (the Mac's local date) is not over: its label ends at today
+(`Dec 7 - today`), its dot is hollow and the caption says it is the period so
+far; a date range that ends before today has no such bucket. Each dot's hover
+text gives the full range with the year, the value and the accepted count
+("so far" for the current bucket). `/api/metrics` returns each trend bucket's
+start (`bucket`) plus its last day (`bucket_end`) and a `partial` flag. Every page lists all the others in its nav. Buttons are the
 only writes, each behind a form token and a loopback check.
 
 `/chat` is the one page with a script: a small inline one (per-response nonce,
