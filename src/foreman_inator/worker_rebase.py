@@ -36,6 +36,15 @@ attempts from the model metrics. The replaced attempt keeps its row as it was (o
 NULL): it is still the change on the PR until a rebase attempt passes, so a merge in the
 meantime accepts it.
 
+Optimistic file locks (#196): with ``file_locks = "optimistic"``, a rebase attempt of a
+ticket that was let run beside another one (``locks.overlapped_with``) once one of those
+has merged runs on the strongest configured writer (``Config.strongest_writer``: the
+first model of the highest tier; for a local-only repo, of the local models), not on the
+model that wrote the change: resolving two changes together needs the stronger model.
+The spend gate below, the per-attempt budget and ``REBASE_CAP`` apply to it as to any
+rebase attempt, and its id is counted (``locks.note_overlap_rebase``). In ``"strict"``
+the model is chosen as in step 4, whatever overlaps were recorded.
+
 Crash safety: killed with a rebase pending but not started → the mark is durable, the job
 is derived again. Killed during the rebase attempt → ``recover`` stores it ``superseded``;
 it is still pending (step 3) and re-runs, and every rebase attempt counts toward the cap
@@ -77,6 +86,7 @@ from typing import TYPE_CHECKING, Any
 from foreman_inator import tracing
 from foreman_inator.config import ConfigError
 from foreman_inator.db.store import Attempt, Ticket
+from foreman_inator.locks import note_overlap_rebase, overlapped_with
 from foreman_inator.pr.publisher import pr_head_branch
 from foreman_inator.runner import verify as verify_mod
 from foreman_inator.runner.worktree import WorktreeError
@@ -218,10 +228,7 @@ class RebaseSteps:
         if src is None:  # pragma: no cover - a PR always has a passing attempt
             log.warning("ticket %d: rebase with no published attempt", t.id)
             return
-        try:
-            endpoint = self.config.model(src.model)
-        except ConfigError:
-            endpoint = self.config.models_for_tier(src.tier)[0]
+        endpoint, merged = self._rebase_endpoint(t, src)
         if endpoint.metered:
             refusal = self.spend.blocked(t.id)  # type: ignore[attr-defined]
         else:  # #85: a flat-fee plan at its quota waits for the reset
@@ -277,13 +284,16 @@ class RebaseSteps:
                 base_commit=wt.base_sha,
                 kind=endpoint.kind,
             )
+            if merged:
+                note_overlap_rebase(self.store, t, att.id)
         log.info(
-            "ticket %d: rebase attempt %d started (%s, tier %d): %d conflicted file(s)",
+            "ticket %d: rebase attempt %d started (%s, tier %d): %d conflicted file(s)%s",
             t.id,
             att.id,
             endpoint.name,
             endpoint.tier,
             len(rp.conflicted),
+            f"; after an allowed overlap with #{merged}, on the strongest writer" if merged else "",
         )
         failed = recheck_failed(self.store, t, attempts)  # #194: the re-check's output
         self._run_and_finish(  # type: ignore[attr-defined]
@@ -296,6 +306,25 @@ class RebaseSteps:
             conflicted=rp.conflicted,
             base_check=_read_tail(failed[1]) if failed else None,
         )
+
+    def _rebase_endpoint(self, t: Ticket, src: Attempt) -> tuple[Any, int | None]:
+        """The rebase attempt's model, and the merged overlapping ticket that made it the
+        strongest writer (#196, optimistic mode only), or None."""
+        try:
+            endpoint = self.config.model(src.model)
+        except ConfigError:
+            endpoint = self.config.models_for_tier(src.tier)[0]
+        if getattr(self.config, "file_locks", "strict") != "optimistic":
+            return endpoint, None
+        done = [
+            o for o in overlapped_with(self.store, t) if self.store.get_ticket(o).column == "done"
+        ]
+        merged = done[0] if done else None
+        if merged is None:
+            return endpoint, None
+        local_only = not self.store.repo_allows_cloud(t.repo)
+        top = self.config.strongest_writer(local_only=local_only)
+        return (endpoint, None) if top is None else (top, merged)
 
     # ------------------------------------------------------------------ the re-check (#194)
 

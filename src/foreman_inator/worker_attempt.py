@@ -526,14 +526,17 @@ class AttemptSteps:
             self.set_aside(ticket, att, "a cloud call was refused at the spend cap")  # type: ignore[attr-defined]
             self.pause_for_spend(ticket, refusal)  # type: ignore[attr-defined]
             return False
-        widened = self.locks.widen(ticket, wt.changed_files())
+        if self.optimistic_locks():  # type: ignore[attr-defined]  # #196
+            widened = self.locks.widen(ticket, wt.changed_files(), optimistic=True)
+        else:
+            widened = self.locks.widen(ticket, wt.changed_files())
         if not passed:
             self._event(ticket.id, ChecksFailed(ticket.id))  # type: ignore[attr-defined]
             return True
         if ticket.id in widened.yielded:
             self.set_aside(ticket, att, "it yielded its file locks to break a deadlock")  # type: ignore[attr-defined]
             return False
-        if not widened.ok:
+        if not widened.ok and not self.allow_overlap(ticket, widened):  # type: ignore[attr-defined]
             self.set_lock_wait(ticket, att, widened.blockers)  # type: ignore[attr-defined]
             log.info(
                 "ticket %d: attempt %d passed but changed files held by %s; "

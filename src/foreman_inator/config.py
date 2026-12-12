@@ -24,6 +24,7 @@ Layout (every key optional; missing keys take the defaults below)::
     clarify = true       # ask on a vague issue before working on it (#44)
     keep_awake = true    # macOS: no idle sleep while an attempt runs (caffeinate)
     recheck_on_base_move = true  # re-run a PR's checks when its base moves (#194)
+    file_locks = "strict"  # strict | optimistic: overlapping tickets wait, or run and settle (#196)
     embedding_model = "embeddinggemma"   # kNN router (#23); local, never a writer rung
     # classifier_model = "inkling-2-mini"  # local model that only sorts issues (never a rung)
     knn_threshold = 50   # accepted tickets before the kNN start rule replaces the rules
@@ -125,6 +126,8 @@ MAX_PARALLEL_PER_REPO = 16
 DEFAULT_MAX_OPEN_PRS_PER_REPO = 5
 MAX_OPEN_PRS_PER_REPO = 100
 SANDBOX_MODES = ("on", "off")
+#: #196: ``file_locks``: wait on another ticket's files, or run anyway and settle after merge.
+FILE_LOCK_MODES = ("strict", "optimistic")
 SANDBOX_NETWORKS = ("none", "loopback", "allow")
 SANDBOX_INSTALLS = ("on", "off")
 #: #58 per-attempt limits (``spend.Spend`` re-exports them as ``DEFAULT_ATTEMPT_*``).
@@ -475,6 +478,11 @@ class Config:
     #: checks on the change replayed onto the new base (no model call); a pass updates the
     #: ``fman/`` branch, a failure starts a rebase attempt. False turns the re-check off.
     recheck_on_base_move: bool = True
+    #: #196: "strict" (default): a ticket waits while another open ticket holds a file it
+    #: wants. "optimistic": it runs and publishes anyway; the overlap is shown in
+    #: `fman status` and both PR bodies, and a rebase attempt it needs once the other
+    #: merges runs on the strongest writer (``strongest_writer``).
+    file_locks: str = "strict"
     #: #23 nearest-neighbour router. The embedding model is served by the proxy next to
     #: the writer models but is never a writer rung (``embedder()``). Local by default
     #: (7c): a non-loopback ``embedding_base_url`` needs ``allow_cloud_embedder = true``,
@@ -556,6 +564,16 @@ class Config:
     def models_for_tier(self, tier: int) -> tuple[ModelEndpoint, ...]:
         """Models of ``tier`` in try order (default tier 3: Claude Opus, then Fable)."""
         return tuple(m for m in self.models if m.tier == tier)
+
+    def strongest_writer(self, *, local_only: bool = False) -> ModelEndpoint | None:
+        """#196: the first model (try order) of the highest configured tier; with
+        ``local_only`` (a repo that may not use cloud models), of the local models only.
+        None when there is no such model."""
+        pool = [m for m in self.models if not (local_only and m.is_cloud)]
+        if not pool:
+            return None
+        top = max(m.tier for m in pool)
+        return next(m for m in pool if m.tier == top)
 
     def reviewer_for(self, writer: ModelEndpoint) -> ModelEndpoint | None:
         """First reviewer whose family differs from the writer's, or None (hand to user)."""
@@ -663,6 +681,8 @@ def _validate(cfg: Config) -> None:
         raise ConfigError("recheck_on_base_move must be true or false")
     if cfg.sandbox not in SANDBOX_MODES:
         raise ConfigError(f"sandbox must be one of {', '.join(SANDBOX_MODES)}")
+    if cfg.file_locks not in FILE_LOCK_MODES:
+        raise ConfigError(f"file_locks must be one of {', '.join(FILE_LOCK_MODES)}")
     for repo, net in cfg.sandbox_network:
         if not re.match(r"^[\w.-]+/[\w.-]+$", repo):
             raise ConfigError(f"sandbox_network: repo {repo!r} must look like 'owner/name'")
@@ -1062,6 +1082,8 @@ def from_dict(data: Mapping[str, Any]) -> Config:
         kw["recheck_on_base_move"] = _typed(
             data["recheck_on_base_move"], bool, "recheck_on_base_move"
         )
+    if "file_locks" in data:
+        kw["file_locks"] = _typed(data["file_locks"], str, "file_locks")
     if "split_large" in data:
         kw["split_large"] = _typed(data["split_large"], bool, "split_large")
     if "pair_enabled" in data:
@@ -1186,6 +1208,7 @@ def to_dict(cfg: Config) -> dict[str, Any]:
     out["clarify"] = cfg.clarify
     out["keep_awake"] = cfg.keep_awake
     out["recheck_on_base_move"] = cfg.recheck_on_base_move
+    out["file_locks"] = cfg.file_locks
     if cfg.sandbox_network:
         out["sandbox_network"] = dict(cfg.sandbox_network)
     if cfg.sandbox_install:

@@ -24,6 +24,12 @@ are ready for you, both lines say ``WAITING: on your pick: merge #x or #y``
 ``RE-CHECK: on <base> at <sha> (checks re-run, no model call)``; one whose re-check
 failed shows ``RE-CHECK FAILED: on <base> at <sha>; ...`` until a rebase attempt
 replaces the change on the PR (``worker_rebase.recheck_waiting`` / ``recheck_failed``).
+#196: with ``file_locks = "optimistic"`` a ticket that wants files another ticket holds
+is not WAITING; it and the other ticket each show ``OVERLAPS: ticket #k (PR #p), ...``
+(the open tickets it was let run beside, ``locks.overlapped_with``, plus the live
+conflicts). A ``File locks: ...`` line counts the tickets that overlapped and the rebase
+attempts an allowed overlap led to (``locks.overlap_counts``); it is shown in optimistic
+mode, or in strict once any overlap was recorded.
 """
 
 from __future__ import annotations
@@ -35,7 +41,7 @@ import httpx
 from foreman_inator.config import AttemptBudget, Config, attempt_budget_of
 from foreman_inator.db.store import COLUMNS, Attempt, Pair, PlanSpend, Store, Ticket
 from foreman_inator.experiments import variants
-from foreman_inator.locks import Locks
+from foreman_inator.locks import Locks, overlap_counts, overlapped_with
 from foreman_inator.plugins import PluginSet
 from foreman_inator.plugins import status_lines as plugin_status_lines
 from foreman_inator.pr.publisher import format_spend
@@ -113,6 +119,7 @@ def _line(
     spend: Spend | None = None,
     pairs: dict[int, Pair] | None = None,
     plan_models: frozenset[str] = frozenset(),
+    overlaps: dict[int, str] | None = None,
 ) -> str:
     title = " ".join(t.title.split())
     if len(title) > TITLE_WIDTH:
@@ -147,12 +154,58 @@ def _line(
         line += " (released on /pr, /discard or when the session ends)"
     for why in _waits(t, attempts, store, open_pr_cap):
         line += f"\n         WAITING: {why}"
+    overlap = (overlaps or {}).get(t.id)
+    if overlap:
+        line += f"\n         OVERLAPS: {overlap}"
     if store is not None:
         line += recheck_text(store, t, attempts)
     pick = pair_pick_wait(store, pair) if pair is not None and store is not None else None
     if pick:
         line += f"\n         WAITING: {pick}"
     return line
+
+
+def overlap_map(
+    store: Store, tickets: Sequence[Ticket], live: dict[int, tuple[int, ...]]
+) -> dict[int, str]:
+    """#196: open ticket id -> ``ticket #3 (PR #12), ticket #5 (no PR yet) ...``: the
+    open tickets it runs beside, recorded (``overlapped_with``) and ``live`` (ticket ->
+    tickets holding files it wants; given in optimistic mode), on both sides."""
+    by_id = {t.id: t for t in tickets}
+    open_ids = {t.id for t in tickets if t.column not in ("done", "dropped")}
+    beside: dict[int, set[int]] = {}
+    for t in tickets:
+        if t.id not in open_ids:
+            continue
+        for o in (*overlapped_with(store, t), *live.get(t.id, ())):
+            if o in open_ids and o != t.id:
+                beside.setdefault(t.id, set()).add(o)
+                beside.setdefault(o, set()).add(t.id)
+    out = {}
+    for tid, others in beside.items():
+        names = ", ".join(
+            f"ticket #{o} (PR #{by_id[o].pr_number})"
+            if by_id[o].pr_number is not None
+            else f"ticket #{o} (no PR yet)"
+            for o in sorted(others)
+        )
+        out[tid] = (
+            f"{names} touch the same files (file_locks = optimistic); whichever merges "
+            "second is rebased or re-checked"
+        )
+    return out
+
+
+def overlap_lines(store: Store, optimistic: bool) -> list[str]:
+    """#196: how often an allowed overlap led to a rebase attempt (the trade-off)."""
+    tickets, rebases = overlap_counts(store)
+    if not optimistic and not tickets:
+        return []
+    mode = "optimistic" if optimistic else "strict"
+    return [
+        f"File locks: {mode}; {tickets} ticket(s) ran beside another's files, "
+        f"{rebases} rebase attempt(s) after an allowed overlap (on the strongest writer)"
+    ]
 
 
 def recheck_text(store: Store, t: Ticket, attempts: Sequence[Attempt]) -> str:
@@ -311,7 +364,11 @@ def render_status(
     tickets = store.list_tickets()
     locks = Locks(store)
     waiters = [w for repo in sorted({t.repo for t in tickets}) for w in locks.waiting(repo)]
+    optimistic = getattr(config, "file_locks", "strict") == "optimistic"  # #196
     waits = {w.ticket_id: w.blockers for w in waiters}  # () when only a chat holds the files
+    overlaps = overlap_map(store, tickets, waits if optimistic else {})
+    if optimistic:  # tickets do not wait on tickets; a chat's lock still holds one
+        waits = {w.ticket_id: () for w in waiters if w.chats}
     chat_waits = {w.ticket_id: w.chats for w in waiters if w.chats}
     budget = config.attempt_budget_for if config is not None else None
     models = config.models if config is not None else ()
@@ -344,6 +401,7 @@ def render_status(
                 spend,
                 pairs,
                 plans,
+                overlaps,
             )
             for t in shown
         )
@@ -372,6 +430,7 @@ def render_status(
     out.extend(_champion_lines(store))
     out.extend(profile_lines(store, sorted({t.repo for t in tickets})))
     out.extend(local_only_lines(store))
+    out.extend(overlap_lines(store, optimistic))
     if config is not None and spend is not None:
         out.append(repos_line(config))
         out.append(spend.summary().status_line())  # wave 21: with the chat figure

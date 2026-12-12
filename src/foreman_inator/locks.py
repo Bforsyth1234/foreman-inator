@@ -98,10 +98,35 @@ Rules
   caller passes ``pair_over=True``; ``sweep`` keeps them while any side is open and not
   dormant (side A may be dropped while side B goes on alone). The pair link comes from
   ``Store.pair_for_ticket`` (migration 016): an unpaired ticket is its own holder.
+
+Optimistic mode (#196, config ``file_locks = "optimistic"``)
+-----------------------------------------------------------
+The default, ``"strict"``, is everything above. In ``"optimistic"`` the worker passes
+``optimistic=True`` to ``acquire`` / ``may_start`` / ``widen``:
+
+* **What is held**: wanted and the conflicts are computed exactly as in strict, but the
+  ticket locks every wanted path nobody else holds (not all-or-nothing). A contested
+  path stays with its first holder (one row per path, as always); the second ticket
+  holds nothing for it. The result's ``conflicts`` name the other holders as usual, and
+  ``LockResult.ok`` is False as usual: it is the caller that lets the ticket go on.
+* **Who waits**: a ticket conflicting only with other *tickets* goes on (starts,
+  publishes) in its own worktree and its own ``fman/`` branch. A chat session's lock
+  still makes it wait, as in strict.
+* **No deadlock handling**: nothing waits on a ticket, so there are no wait-for cycles
+  among tickets and nobody is made to yield.
+* **The overlap is remembered** (``record_overlap``), on both tickets, in the store
+  cursor ``worker:overlap:<ticket>`` = ``{"with": [ticket ids], "rebases": [attempt
+  ids]}``. ``fman status`` and both PR bodies name the other ticket and its PR; a rebase
+  attempt once one of them merged runs on the strongest writer and is appended to
+  ``rebases`` (``note_overlap_rebase``, counted by ``overlap_rebase_count``).
+* **Back to strict**: the rows are the same kind of rows, never two holders for a path,
+  so a strict ``acquire`` simply sees the second ticket missing the contested paths and
+  makes it wait (deadlock rules included), exactly as for a ticket that never held them.
 """
 
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -549,11 +574,15 @@ class Locks:
 
     # -- writes --
 
-    def acquire(self, ticket: Ticket | int, files: Iterable[str] = ()) -> LockResult:
+    def acquire(
+        self, ticket: Ticket | int, files: Iterable[str] = (), *, optimistic: bool = False
+    ) -> LockResult:
         """Add ``files`` to the ticket's wanted set and lock all of it, or nothing new.
 
         On conflict the ticket keeps what it already held, unless it had to yield to break
         a deadlock (see the module docstring); the result says which tickets yielded.
+        ``optimistic`` (#196): lock every wanted path nobody else holds, report the
+        others as conflicts, never make anyone yield.
         """
         tid = _tid(ticket)
         add = clean_paths(files)
@@ -580,6 +609,11 @@ class Locks:
                             )
                             return LockResult(t.id, self.held(t.id), cs, tuple(yielded))
                     return LockResult(t.id, self.held(t.id), yielded=tuple(yielded))
+                if optimistic:
+                    free = [k for k in missing if not _conflicts(hid, [k], rows)]
+                    if free:
+                        self.store.acquire_locks(hid, t.repo, free)
+                    return LockResult(t.id, self.held(t.id), tuple(cs))
                 if hid in yielded:
                     return LockResult(t.id, (), tuple(cs), tuple(yielded))
                 cycle = self._cycle_through(t, hid)
@@ -589,21 +623,23 @@ class Locks:
                 self.store.release_locks(victim)
                 yielded.append(victim)
 
-    def may_start(self, ticket: Ticket | int) -> LockResult:
+    def may_start(self, ticket: Ticket | int, *, optimistic: bool = False) -> LockResult:
         """Can this ticket's next job start now? Locks its wanted set if so."""
-        return self.acquire(ticket, ())
+        return self.acquire(ticket, (), optimistic=optimistic)
 
     def widen(
         self,
         ticket: Ticket | int,
         diff_files: Iterable[str],
         renames: Iterable[tuple[str, str]] = (),
+        *,
+        optimistic: bool = False,
     ) -> LockResult:
         """After an attempt: wanted ∪ diff files (both sides of a rename), atomically."""
         paths = [*diff_files]
         for old, new in renames:
             paths += [old, new]
-        return self.acquire(ticket, paths)
+        return self.acquire(ticket, paths, optimistic=optimistic)
 
     def narrow(self, ticket: Ticket | int, files: Iterable[str]) -> tuple[str, ...]:
         """Wanted and held become exactly ``files`` (a published PR's changed files),
@@ -767,6 +803,74 @@ class Locks:
                         nxt.append(to)
             frontier = nxt
         return None
+
+
+# ------------------------------------------------------------- optimistic overlaps (#196)
+
+
+def overlap_key(ticket_id: int) -> str:
+    """The store cursor holding a ticket's allowed overlaps (see the module docstring)."""
+    return f"worker:overlap:{ticket_id}"
+
+
+def _overlap(store: Store, repo: str, ticket_id: int) -> dict[str, list[int]]:
+    raw = store.get_cursor(repo, overlap_key(ticket_id))
+    data = json.loads(raw) if raw else {}
+    return {"with": list(data.get("with", [])), "rebases": list(data.get("rebases", []))}
+
+
+def _save_overlap(store: Store, repo: str, ticket_id: int, data: dict[str, list[int]]) -> None:
+    store.set_cursor(repo, json.dumps(data, sort_keys=True), overlap_key(ticket_id))
+
+
+def overlapped_with(store: Store, ticket: Ticket) -> tuple[int, ...]:
+    """Tickets whose files ``ticket`` was let run beside (optimistic mode), oldest first."""
+    return tuple(sorted(_overlap(store, ticket.repo, ticket.id)["with"]))
+
+
+def record_overlap(store: Store, ticket: Ticket, others: Iterable[int]) -> tuple[int, ...]:
+    """Remember, on both sides, that ``ticket`` went on beside ``others`` (ticket ids).
+    Returns the ids that were new for ``ticket`` (``()``: nothing changed)."""
+    others = sorted({int(o) for o in others} - {ticket.id})
+    if not others:
+        return ()
+    with store.transaction():
+        mine = _overlap(store, ticket.repo, ticket.id)
+        new = tuple(o for o in others if o not in mine["with"])
+        if not new:
+            return ()
+        mine["with"] = sorted({*mine["with"], *new})
+        _save_overlap(store, ticket.repo, ticket.id, mine)
+        for o in new:
+            theirs = _overlap(store, ticket.repo, o)
+            if ticket.id not in theirs["with"]:
+                theirs["with"] = sorted({*theirs["with"], ticket.id})
+                _save_overlap(store, ticket.repo, o, theirs)
+    return new
+
+
+def note_overlap_rebase(store: Store, ticket: Ticket, attempt_id: int) -> None:
+    """Count a rebase attempt that an allowed overlap led to (``overlap_rebase_count``)."""
+    with store.transaction():
+        data = _overlap(store, ticket.repo, ticket.id)
+        if attempt_id not in data["rebases"]:
+            data["rebases"].append(int(attempt_id))
+            _save_overlap(store, ticket.repo, ticket.id, data)
+
+
+def overlap_counts(store: Store) -> tuple[int, int]:
+    """``(tickets that overlapped, rebase attempts an allowed overlap led to)``, over the
+    whole store (open and closed tickets)."""
+    prefix = overlap_key(0)[:-1]
+    rows = store.query(
+        "SELECT value FROM poll_cursors WHERE substr(name, 1, ?) = ?", (len(prefix), prefix)
+    )
+    tickets = rebases = 0
+    for r in rows:
+        data = json.loads(r["value"] or "{}")
+        tickets += bool(data.get("with"))
+        rebases += len(data.get("rebases", []))
+    return tickets, rebases
 
 
 def _tid(ticket: Ticket | int) -> int:
