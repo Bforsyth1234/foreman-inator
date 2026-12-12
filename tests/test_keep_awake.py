@@ -135,6 +135,19 @@ def test_the_real_caffeinate_accepts_the_command() -> None:
     cmd = keep_awake.caffeinate_command()
     if cmd is None:
         pytest.skip("no caffeinate on this Mac")
+    # Under the worker's sandbox caffeinate cannot reach the power service and exits at
+    # once, whatever its flags (seen in a ticket's checks, 2026-12-12): with the plainest
+    # command failing too, this place cannot tell a bad flag from that.
+    plain = subprocess.Popen([cmd[0], "-i"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        plain.wait(timeout=0.5)
+    except subprocess.TimeoutExpired:
+        pass
+    else:
+        pytest.skip("caffeinate cannot hold an assertion here (sandboxed)")
+    finally:
+        plain.kill()
+        plain.wait(timeout=5)
     ka = KeepAwake()
     with ka.hold():
         assert ka.active  # it did not exit on a bad flag
