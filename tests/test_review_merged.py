@@ -462,7 +462,108 @@ def test_worker_review_and_shadow_pass_the_base_tip(tmp_path: Path, monkeypatch)
         )
         e.worker._shadow_one(t.id, review, ch)
         e.worker._champion_outcomes.pop(att.id)
+        # Without one it refreshes the base first: a merge since the review is seen.
+        later = _land_on_remote(e, tmp_path, "later")
         e.worker._shadow_one(t.id, review, ch)
-        assert [kw["change"].base_tip for kw in seen] == ["feedface" * 5, landed[0]]
+        assert [kw["change"].base_tip for kw in seen] == ["feedface" * 5, later]
+        assert later != landed[0]
+    finally:
+        e.close()
+
+
+# --------------------------------------------------------------------------- fresh tip
+
+
+def _land_on_remote(e: Any, tmp_path: Path, name: str) -> str:
+    """Another ticket's merge: a commit pushed straight to the remote's main."""
+    from fakes.worker_env import REPO, git
+
+    clone = tmp_path / f"other-{name}"
+    git("clone", "-q", str(e.gh.remotes[REPO]), str(clone), cwd=tmp_path)
+    (clone / f"{name}.py").write_text(f"{name.upper()} = 1\n")
+    git("add", "-A", cwd=clone)
+    git("commit", "-q", "-m", f"Add the {name} module", cwd=clone)
+    git("push", "-q", "origin", "HEAD:main", cwd=clone)
+    return git("rev-parse", "HEAD", cwd=clone)
+
+
+def _review_bodies(e: Any) -> list[dict[str, Any]]:
+    from foreman_inator.review.reviewer import MODEL_MAX_TOKENS
+
+    bodies: list[dict[str, Any]] = []
+    inner = e.models.responder
+
+    def responder(body: dict[str, Any]) -> Any:
+        if body.get("max_tokens") == MODEL_MAX_TOKENS:
+            bodies.append(body)
+        return inner(body)
+
+    e.models.responder = responder
+    return bodies
+
+
+def test_a_merge_after_the_attempt_started_is_fetched_before_the_review(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """The commit lands between the attempt (its fetch) and the review, and nothing else
+    fetches in between: only the review's own refresh can make it visible."""
+    from fakes.worker_env import Env, passing
+    from foreman_inator.worker import Worker
+
+    e = Env(tmp_path)
+    try:
+        landed: list[str] = []
+        real_gate = Worker.ci_gate
+
+        def gate(self: Any, ticket: Any, attempt: Any) -> bool:
+            if not landed:  # the attempt is done; the review is next
+                landed.append(_land_on_remote(e, tmp_path, "neighbour"))
+            return real_gate(self, ticket, attempt)
+
+        monkeypatch.setattr(Worker, "ci_gate", gate)
+        bodies = _review_bodies(e)
+        e.label()
+        e.once(passing(model_call=False))
+        assert landed and bodies
+        user = bodies[-1]["messages"][1]["content"]
+        assert "Add the neighbour module" in user and "+NEIGHBOUR = 1" in user
+        assert QUESTION in user
+    finally:
+        e.close()
+
+
+def test_a_failed_refresh_does_not_fail_the_review(tmp_path: Path, monkeypatch, caplog) -> None:
+    from fakes.worker_env import Env, passing
+    from foreman_inator import worker_queue
+    from foreman_inator.runner.worktree import WorktreeError
+    from foreman_inator.worker import Worker
+
+    e = Env(tmp_path)
+    try:
+        landed: list[str] = []
+        fetches: list[str] = []
+        real_gate = Worker.ci_gate
+
+        def offline(self: Any, token: Any = None) -> None:
+            fetches.append(self.repo)
+            raise WorktreeError("git fetch failed: could not resolve host")
+
+        def gate(self: Any, ticket: Any, attempt: Any) -> bool:
+            if not landed:
+                landed.append(_land_on_remote(e, tmp_path, "neighbour"))
+                monkeypatch.setattr(worker_queue.SerialMirror, "fetch", offline)
+            return real_gate(self, ticket, attempt)
+
+        monkeypatch.setattr(Worker, "ci_gate", gate)
+        bodies = _review_bodies(e)
+        e.label()
+        with caplog.at_level("WARNING", logger="foreman_inator.worker"):
+            e.once(passing(model_call=False))
+        assert landed and fetches and bodies
+        user = bodies[-1]["messages"][1]["content"]
+        assert "MERGED" not in user and "neighbour" not in user
+        (review,) = e.reviews()
+        assert review.verdict == "approve"
+        assert "could not refresh main before the review" in caplog.text
     finally:
         e.close()
