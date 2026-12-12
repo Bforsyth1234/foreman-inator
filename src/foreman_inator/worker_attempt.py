@@ -69,7 +69,7 @@ from typing import TYPE_CHECKING, Any
 
 from fde_kit.prompts import PromptRef
 
-from foreman_inator import prompts, tracing
+from foreman_inator import keep_awake, prompts, tracing
 from foreman_inator.config import ConfigError, ModelEndpoint
 from foreman_inator.db.store import Attempt, Ticket
 from foreman_inator.experiments import pair as pair_mod
@@ -300,6 +300,11 @@ class AttemptSteps:
         return self.config.models_for_tier(step.tier)[0]
 
     def attempt_job(self, job: Job, cancel: threading.Event) -> None:
+        """One ticket's next step, with the Mac kept awake for it (``keep_awake``)."""
+        with keep_awake.SHARED.hold(bool(getattr(self.config, "keep_awake", True))):
+            self._attempt_job(job, cancel)
+
+    def _attempt_job(self, job: Job, cancel: threading.Event) -> None:
         ticket = self.store.get_ticket(job.ticket_id)
         if ticket.column not in ("todo", "in_progress") or ticket.flag_reason:
             return
