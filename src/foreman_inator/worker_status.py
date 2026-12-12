@@ -20,6 +20,10 @@ are ready for you, both lines say ``WAITING: on your pick: merge #x or #y``
 (``pair_pick_wait``). Unpaired lines are unchanged. A ``todo`` ticket whose issue says
 ``Depends on #N`` shows ``WAITING: on issue #N (not merged yet)`` until it is merged
 (``tickets.depends``).
+#194: a PR in testing whose re-check on its moved base is due or running shows
+``RE-CHECK: on <base> at <sha> (checks re-run, no model call)``; one whose re-check
+failed shows ``RE-CHECK FAILED: on <base> at <sha>; ...`` until a rebase attempt
+replaces the change on the PR (``worker_rebase.recheck_waiting`` / ``recheck_failed``).
 """
 
 from __future__ import annotations
@@ -43,6 +47,7 @@ from foreman_inator.tickets import depends
 from foreman_inator.tickets.lifecycle import clarify_cursor
 from foreman_inator.worker_policy import FLAG_NO_VERIFY
 from foreman_inator.worker_queue import open_pr_wait_text
+from foreman_inator.worker_rebase import recheck_failed, recheck_waiting
 
 _TITLES = {
     "todo": "TODO",
@@ -142,10 +147,28 @@ def _line(
         line += " (released on /pr, /discard or when the session ends)"
     for why in _waits(t, attempts, store, open_pr_cap):
         line += f"\n         WAITING: {why}"
+    if store is not None:
+        line += recheck_text(store, t, attempts)
     pick = pair_pick_wait(store, pair) if pair is not None and store is not None else None
     if pick:
         line += f"\n         WAITING: {pick}"
     return line
+
+
+def recheck_text(store: Store, t: Ticket, attempts: Sequence[Attempt]) -> str:
+    """#194: the re-check lines of ``t`` (each starting with a newline), or ""."""
+    out = ""
+    pending = recheck_waiting(store, t, list(attempts))
+    if pending is not None:
+        out += (
+            f"\n         RE-CHECK: on {t.base_branch} at {pending[:12]} "
+            "(the base moved; checks re-run, no model call)"
+        )
+    failed = recheck_failed(store, t, list(attempts))
+    if failed is not None:
+        then = "a rebase attempt fixes it" if not t.flag_reason else "handed to you"
+        out += f"\n         RE-CHECK FAILED: on {t.base_branch} at {failed[0][:12]}; {then}"
+    return out
 
 
 # --------------------------------------------------------------------- ab:pair (#34)

@@ -40,6 +40,32 @@ Crash safety: killed with a rebase pending but not started → the mark is durab
 is derived again. Killed during the rebase attempt → ``recover`` stores it ``superseded``;
 it is still pending (step 3) and re-runs, and every rebase attempt counts toward the cap
 whatever its outcome, so a crash loop is bounded too.
+
+Re-check when the base moved without a conflict (#194)
+------------------------------------------------------
+1. The poller (``Poller(rechecks=True)``, config ``recheck_on_base_move``) sees a ticket
+   in ``testing`` whose PR is ``mergeable`` but whose base branch head is not the base
+   the PR attempt's checks ran on, and emits ``BaseMoved`` once per base head.
+2. ``START_RECHECK`` (poll transaction, store only): the pending mark
+   ``worker:recheck:<ticket>`` = ``<PR attempt id>:<base sha>``. A running job is not
+   cancelled: the queue gives no job to a ticket that has one running, so the re-check
+   waits for it (and for the AI review, which the queue puts first). The base moving
+   again before the job runs only rewrites the mark: one re-check, on the latest base.
+3. ``recheck_job``: fetch, replay the PR head onto ``origin/<base>`` as step 4 does (the
+   worktree of the next attempt ordinal; no attempt row), run the full verify command in
+   the sandbox, failures judged as for an attempt (``_judge_failures``). No model call.
+   Passed → commit, force-push onto the ticket's own ``fman/`` PR branch, then in one
+   transaction ``recheck_cursor`` = ``<attempt>:<base checked>`` (that base head is
+   never re-checked) and the mark cleared. The ticket stays in ``testing``.
+   Failed (or the replay now conflicts) → the output's path in
+   ``worker:recheck-failed:<ticket>``, then ``RecheckFailed``: under ``REBASE_CAP`` →
+   ``in_progress`` + ``START_REBASE`` (step 2 above) in the same transaction as the
+   cursors, so the rebase attempt's writer prompt gets that output; at the cap → flagged
+   ``rebase_cap``.
+Counting: a re-check stores no attempt, so a clean one counts toward nothing (escalation,
+``REBASE_CAP``, metrics); only the rebase attempt a failed one starts counts, as above.
+Crash safety: the mark is a store cursor; killed mid re-check → the job is derived again
+and runs from the start (the push is idempotent: a force-push of the same change).
 """
 
 from __future__ import annotations
@@ -48,13 +74,19 @@ import logging
 import threading
 from typing import TYPE_CHECKING, Any
 
+from foreman_inator import tracing
 from foreman_inator.config import ConfigError
 from foreman_inator.db.store import Attempt, Ticket
 from foreman_inator.pr.publisher import pr_head_branch
 from foreman_inator.runner import verify as verify_mod
 from foreman_inator.runner.worktree import WorktreeError
 from foreman_inator.tickets import lifecycle
-from foreman_inator.tickets.lifecycle import FLAG_REBASE_CAP, AttemptStarted
+from foreman_inator.tickets.lifecycle import (
+    FLAG_REBASE_CAP,
+    AttemptStarted,
+    RecheckFailed,
+    recheck_cursor,
+)
 from foreman_inator.worker_actions import Ctx
 from foreman_inator.worker_policy import FLAG_NO_VERIFY, published_attempt
 
@@ -68,6 +100,36 @@ FLAG_REBASE_FAILED = "rebase_failed"
 
 def _rebase_key(ticket_id: int) -> str:
     return f"worker:rebase:{ticket_id}"
+
+
+def recheck_key(ticket_id: int) -> str:
+    """#194: the pending re-check mark, ``<PR attempt id>:<base sha>`` ("" = none)."""
+    return f"worker:recheck:{ticket_id}"
+
+
+def recheck_failed_key(ticket_id: int) -> str:
+    """#194: ``<PR attempt id>:<base sha>:<output path>`` of the last failed re-check."""
+    return f"worker:recheck-failed:{ticket_id}"
+
+
+def recheck_failed(store: Any, t: Ticket, attempts: list[Attempt]) -> tuple[str, str] | None:
+    """``(base sha, output path)`` of a failed re-check of the change now on the PR."""
+    att = published_attempt(attempts)
+    raw = store.get_cursor(t.repo, recheck_failed_key(t.id)) or ""
+    parts = raw.split(":", 2)
+    if att is None or len(parts) != 3 or parts[0] != str(att.id):
+        return None
+    return parts[1], parts[2]
+
+
+def recheck_waiting(store: Any, t: Ticket, attempts: list[Attempt]) -> str | None:
+    """The base sha of the re-check pending for the change on the PR, or None."""
+    att = published_attempt(attempts)
+    raw = store.get_cursor(t.repo, recheck_key(t.id)) or ""
+    att_id, _, sha = raw.partition(":")
+    if att is None or att_id != str(att.id) or t.column != "testing":
+        return None
+    return sha or "?"
 
 
 class RebaseSteps:
@@ -91,6 +153,24 @@ class RebaseSteps:
             return last.ended_at is not None and last.outcome in ("failed_checks", "superseded")
         return self.store.get_cursor(t.repo, _rebase_key(t.id)) == str(last.id)
 
+    def recheck_pending(self, t: Ticket, attempts: list[Attempt] | None = None) -> bool:
+        """#194: is a re-check of the PR's change on the moved base due?"""
+        attempts = self.store.list_attempts(t.id) if attempts is None else attempts
+        return recheck_waiting(self.store, t, attempts) is not None
+
+    def _a_start_recheck(self, ctx: Ctx) -> None:
+        """``START_RECHECK`` (poll transaction, store only): mark the re-check pending."""
+        assert ctx.ticket is not None
+        t, ev = ctx.ticket, ctx.event
+        self.store.set_cursor(t.repo, f"{ev.attempt_id}:{ev.base_sha}", recheck_key(t.id))
+        log.info(
+            "ticket %d: %s moved to %s; PR #%s's checks re-run on it queued",
+            t.id,
+            t.base_branch,
+            ev.base_sha[:12],
+            t.pr_number,
+        )
+
     def _a_start_rebase(self, ctx: Ctx) -> None:
         """``START_REBASE`` (poll transaction, store only): mark the rebase pending."""
         assert ctx.ticket is not None
@@ -103,10 +183,12 @@ class RebaseSteps:
             run = self._running.get(t.id)
             if run is not None:
                 run.cancel.set()  # its AI review would judge the conflicting change
+        why = "fails its checks on" if isinstance(ctx.event, RecheckFailed) else "conflicts with"
         log.info(
-            "ticket %d: PR #%s conflicts with %s; rebase attempt %d of %d queued",
+            "ticket %d: PR #%s %s %s; rebase attempt %d of %d queued",
             t.id,
             t.pr_number,
+            why,
             t.base_branch,
             lifecycle.count_rebase_attempts(attempts) + 1,
             lifecycle.REBASE_CAP,
@@ -203,9 +285,161 @@ class RebaseSteps:
             endpoint.tier,
             len(rp.conflicted),
         )
+        failed = recheck_failed(self.store, t, attempts)  # #194: the re-check's output
         self._run_and_finish(  # type: ignore[attr-defined]
-            self.store.get_ticket(t.id), att, wt, endpoint, cmd, cancel, conflicted=rp.conflicted
+            self.store.get_ticket(t.id),
+            att,
+            wt,
+            endpoint,
+            cmd,
+            cancel,
+            conflicted=rp.conflicted,
+            base_check=_read_tail(failed[1]) if failed else None,
         )
 
+    # ------------------------------------------------------------------ the re-check (#194)
 
-__all__ = ["FLAG_REBASE_FAILED", "RebaseSteps"]
+    def recheck_job(self, job: Job, cancel: threading.Event) -> None:
+        t = self.store.get_ticket(job.ticket_id)
+        if t.column != "testing" or t.flag_reason:
+            return
+        attempts = self.store.list_attempts(t.id)
+        if not self.recheck_pending(t, attempts):
+            return
+        att = published_attempt(attempts)
+        assert att is not None  # recheck_pending needs one
+        from foreman_inator.worker_attempt import _write_excludes
+
+        mirror = self._mirror(t.repo)  # type: ignore[attr-defined]
+        token = self._token(t.repo)  # type: ignore[attr-defined]
+        mirror.ensure(token)
+        _write_excludes(mirror)
+        try:
+            rp = mirror.replay_onto_base(
+                t.base_branch,
+                t.issue_number,
+                len(attempts) + 1,  # the next attempt's worktree; no attempt row is stored
+                previous=f"refs/remotes/origin/{pr_head_branch(t)}",
+                token=token,
+                fetch=False,
+                side=t.pair_side,
+            )
+        except WorktreeError as exc:
+            self._event(  # type: ignore[attr-defined]
+                t.id, lifecycle.HandedToUser(t.id, f"{FLAG_REBASE_FAILED}: {exc}")
+            )
+            return
+        wt = rp.worktree
+        try:
+            self._recheck_in(t, att, rp, cancel)
+        finally:
+            wt.remove()
+
+    def _recheck_in(self, t: Ticket, att: Attempt, rp: Any, cancel: threading.Event) -> None:
+        wt = rp.worktree
+        base = wt.base_sha
+        done = f"{att.id}:{base}"
+        if base == att.base_commit:  # the base came back to where the checks ran
+            self._recheck_done(t, done)
+            return
+        out = self.traces_dir / str(t.id) / f"recheck-a{att.id}-{base[:12]}-verify.log"  # type: ignore[attr-defined]
+        if rp.conflicted:  # it conflicts after all (GitHub had not caught up)
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_text(
+                f"The change no longer replays cleanly onto {t.base_branch}: git conflicts "
+                "in " + ", ".join(rp.conflicted) + ".\n"
+            )
+            self._recheck_failed(t, att, done, out)
+            return
+        settings = self.store.get_repo_settings(t.repo)
+        cmd = verify_mod.detect(wt.path, override=settings.verify_command if settings else None)
+        if cmd is None:
+            self._event(  # type: ignore[attr-defined]
+                t.id, lifecycle.HandedToUser(t.id, f"{FLAG_NO_VERIFY}: no verify command found")
+            )
+            return
+        if self._sandbox_refused(t, wt):  # type: ignore[attr-defined]
+            return
+        log.info(
+            "ticket %d: re-checking PR #%s on %s at %s (no model call)",
+            t.id,
+            t.pr_number,
+            t.base_branch,
+            base[:12],
+        )
+        vr = self._launch_verify(  # type: ignore[attr-defined]
+            cmd, wt.path, ticket=t, attempt_id=att.id,
+            timeout=self.verify_timeout,  # type: ignore[attr-defined]
+            output_path=out, cancel=cancel,
+        )  # fmt: skip
+        if not vr.passed and not cancel.is_set():
+            vr = self._judge_failures(t, att, wt, cmd, vr, cancel)  # type: ignore[attr-defined]
+        if cancel.is_set():
+            log.info("ticket %d: re-check cancelled; it runs again if still due", t.id)
+            return
+        if not vr.passed:
+            self._recheck_failed(t, att, done, out)
+            return
+        now = self.store.get_ticket(t.id)
+        if now.column != "testing" or not self.recheck_pending(now):
+            log.info("ticket %d: moved on during the re-check; not pushing", t.id)
+            return
+        head = wt.commit_all(
+            f"foreman-inator: issue #{t.issue_number}, attempt {att.id} on {t.base_branch} "
+            f"{base[:12]}\n\nThe change replayed onto the moved base branch; its checks "
+            f"passed there (no model call). Refs #{t.issue_number}."
+        )
+        if head is not None:
+            with (
+                self._trace(t),  # type: ignore[attr-defined]
+                tracing.github_span("branch_pushed", attempt_id=att.id),
+            ):
+                wt.push(self._token(t.repo), remote_branch=pr_head_branch(t), force=True)  # type: ignore[attr-defined]
+        self._recheck_done(t, done)
+        log.info(
+            "ticket %d: PR #%s passed its checks on %s at %s; branch updated",
+            t.id,
+            t.pr_number,
+            t.base_branch,
+            base[:12],
+        )
+
+    def _recheck_done(self, t: Ticket, done: str) -> None:
+        with self.store.transaction():
+            self.store.set_cursor(t.repo, done, recheck_cursor(t.id))
+            self.store.set_cursor(t.repo, "", recheck_key(t.id))
+
+    def _recheck_failed(self, t: Ticket, att: Attempt, done: str, out: Any) -> None:
+        """The re-check failed: a rebase attempt with the output, or the cap's flag."""
+        attempts = self.store.list_attempts(t.id)
+        ev = RecheckFailed(t.id, t.pr_number, lifecycle.count_rebase_attempts(attempts))
+        log.info("ticket %d: PR #%s failed its checks on the moved base", t.id, t.pr_number)
+        self.store.set_cursor(t.repo, f"{done}:{out}", recheck_failed_key(t.id))
+        if not lifecycle.rebase_allowed(attempts):
+            self._event(t.id, ev)  # type: ignore[attr-defined]  # flags (GitHub writes)
+            self._recheck_done(t, done)
+            return
+        with self.store.transaction():
+            self._recheck_done(t, done)
+            self._event(t.id, ev)  # type: ignore[attr-defined]  # store only: START_REBASE
+
+
+def _read_tail(path: str, budget: int = 16_000) -> str | None:
+    """The end of a saved check output (the prompt builder clips it further)."""
+    try:
+        with open(path, "rb") as fh:
+            fh.seek(0, 2)
+            fh.seek(max(0, fh.tell() - budget))
+            return fh.read().decode("utf-8", errors="replace")
+    except OSError:
+        return None
+
+
+__all__ = [
+    "FLAG_REBASE_FAILED",
+    "RebaseSteps",
+    "recheck_failed",
+    "recheck_failed_key",
+    "recheck_key",
+    "recheck_waiting",
+]

@@ -49,6 +49,12 @@ Wave 6b:
   on the tier that wrote the change) while ``rebase_allowed`` (at most ``REBASE_CAP`` = 2
   rebase attempts per ticket); after that → ``testing`` with ``FLAG_TICKET`` (7e). Not a
   kickback: nothing is recorded against the attempt.
+* #194, base moved without a conflict: ``BaseMoved`` (the PR is mergeable but its base
+  head is not the base its checks ran on) on a ticket in ``testing`` → ``testing`` with
+  ``START_RECHECK`` (the worker re-runs the checks on the change replayed onto the new
+  base, no model call). The worker's ``RecheckFailed`` (those checks failed) → as a
+  ``BaseConflict``: ``in_progress`` with ``START_REBASE`` under ``REBASE_CAP``, else
+  ``testing`` with ``FLAG_TICKET``.
 * #44, clarifying questions: ``NeedsInfoAnswered`` (an allowed user answered the
   worker's question on the issue, or removed ``needs-info``) on a ticket in ``todo`` →
   ``todo`` with no action: its cursors (``clarify_cursor`` = how it resumed,
@@ -130,6 +136,7 @@ class Action(StrEnum):
     FLAG_TICKET = "flag_ticket"  # store.flag_ticket: handed to the user (7e)
     RECORD_CI = "record_ci"  # store.set_ci_result (#41); "failed" also saves the log tail
     START_REBASE = "start_rebase"  # #43: one attempt with trigger "rebase" (replay + resolve)
+    START_RECHECK = "start_recheck"  # #194: re-run the checks on the moved base (no model)
     # #34 ab:pair. RELEASE_LOCKS on a paired side: only if pair_locks_releasable(sibling).
     CREATE_PAIR_SIDE = "create_pair_side"  # side B row (copies A's route) + pairs row + start
     CLOSE_OWN_PR = "close_own_pr"  # close the event's own ticket's PR (not the sibling's)
@@ -374,6 +381,25 @@ class BaseConflict(GitHubEvent):
         )
 
 
+@dataclass(frozen=True)
+class BaseMoved(GitHubEvent):
+    """#194: the ticket's PR still merges cleanly (``mergeable`` is ``true``) but its
+    base branch head ``base_sha`` is not the base the checks of the attempt on the PR
+    (``attempt_id``) ran on. The cursor (``recheck_cursor``) records the base head seen,
+    so one base head gives one event."""
+
+    ticket_id: int
+    pr_number: int
+    attempt_id: int
+    base_sha: str
+
+
+def recheck_cursor(ticket_id: int) -> str:
+    """#194: the ``poll_cursors`` name holding ``<attempt id>:<base sha>``, the base the
+    change of that attempt was (or is being) re-checked on."""
+    return f"recheck:{int(ticket_id)}"
+
+
 def clarify_cursor(ticket_id: int) -> str:
     """#44: the ``poll_cursors`` name holding a ticket's clarification state: ``clear`` |
     ``asked`` | ``answered`` | ``released`` | ``resumed`` (no row: not assessed yet)."""
@@ -426,6 +452,24 @@ class AIReviewed:
 
 
 @dataclass(frozen=True)
+class RecheckFailed:
+    """#194: the PR's change, replayed onto the moved base, failed its checks (or no
+    longer replays cleanly). ``rebases_done`` is ``count_rebase_attempts`` now."""
+
+    ticket_id: int
+    pr_number: int | None
+    rebases_done: int = 0
+
+    @property
+    def reason(self) -> str:
+        """The flag reason when the cap is reached (read by the worker's FLAG_TICKET)."""
+        return (
+            f"{FLAG_REBASE_CAP}: PR #{self.pr_number} fails its checks on the moved base"
+            f" branch after {self.rebases_done} rebase attempts"
+        )
+
+
+@dataclass(frozen=True)
 class HandedToUser:
     """Escalation ran out (e.g. tier 3 failed): flag the ticket, column unchanged (7e)."""
 
@@ -448,6 +492,8 @@ Event = (
     | HandedToUser
     | CiResult
     | BaseConflict
+    | BaseMoved
+    | RecheckFailed
     | NeedsInfoAnswered
     | PairRequested
     | PairRemoved
@@ -538,6 +584,12 @@ def apply(column: str | None, event: Event) -> Transition:
         case NeedsInfoAnswered() if col == "todo":
             return Transition(col)
         case BaseConflict() if col == "testing":
+            if event.rebases_done < REBASE_CAP:
+                return Transition("in_progress", (_A.START_REBASE,))
+            return Transition(col, (_A.FLAG_TICKET,))
+        case BaseMoved() if col == "testing":
+            return Transition(col, (_A.START_RECHECK,))
+        case RecheckFailed() if col == "testing":
             if event.rebases_done < REBASE_CAP:
                 return Transition("in_progress", (_A.START_REBASE,))
             return Transition(col, (_A.FLAG_TICKET,))
@@ -804,6 +856,7 @@ __all__ = [
     "AIReviewed",
     "Action",
     "BaseConflict",
+    "BaseMoved",
     "CiDecision",
     "CiResult",
     "CiState",
@@ -824,6 +877,7 @@ __all__ = [
     "IssueEdited",
     "Merged",
     "NeedsInfoAnswered",
+    "RecheckFailed",
     "ReviewSubmitted",
     "TicketRequested",
     "TierOverride",
@@ -837,5 +891,6 @@ __all__ = [
     "format_line_comments",
     "rebase_allowed",
     "rebase_uncounted",
+    "recheck_cursor",
     "split_kickback_note",
 ]

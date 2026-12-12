@@ -20,6 +20,7 @@ last attempt still running                         (none)      —
 ``in_progress`` with a rebase pending (#43)        rebase      no
 ``in_progress``, last attempt passed, no outcome   publish     open-PR cap, ``may_start``
 ``testing``, last attempt passed, no review row    review      no (waits at the CI gate)
+``testing``, a re-check pending (#194)             recheck     no
 ``testing`` otherwise                              (none)      — (waits for you)
 escalation gives a step (#16)                      attempt     ``may_start``, except a
                                                                hand-over
@@ -71,7 +72,7 @@ log = logging.getLogger("foreman_inator.worker")
 JOIN_TIMEOUT = 90.0  # shutdown: how long to wait for running jobs to unwind
 BACKOFF_START, BACKOFF_MAX = 30.0, 900.0  # a repo whose job raised waits, doubling
 
-JobKind = Literal["route", "attempt", "publish", "review", "finalize", "rebase"]
+JobKind = Literal["route", "attempt", "publish", "review", "finalize", "rebase", "recheck"]
 _ORDER = {"in_progress": 0, "testing": 1, "todo": 2}
 _OPEN = tuple(_ORDER)
 #: #77: ``Config.max_open_prs_per_repo``'s default, for configs (test fakes) without it.
@@ -264,6 +265,8 @@ class QueueSteps:
                 return "publish" if self._lock_gate(t) else None
             if t.column == "testing" and not any(r.attempt_id == last.id for r in reviews):
                 return "review"
+            if t.column == "testing" and self.recheck_pending(t, attempts):  # type: ignore[attr-defined]
+                return "recheck"
             return None
         if t.column == "testing":
             return None
@@ -410,6 +413,7 @@ class QueueSteps:
             "review": self.review_job,  # type: ignore[attr-defined]
             "finalize": self.finalize_job,  # type: ignore[attr-defined]
             "rebase": self.rebase_job,  # type: ignore[attr-defined]
+            "recheck": self.recheck_job,  # type: ignore[attr-defined]
         }[job.kind]
         try:
             handler(job, run.cancel)

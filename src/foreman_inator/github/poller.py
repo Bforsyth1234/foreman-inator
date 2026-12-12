@@ -76,6 +76,20 @@ whose PR has ``mergeable is False`` gives one ``BaseConflict`` per PR head (curs
 the same poll wins (its attempt starts from the PR anyway); CI is not read for a ticket
 that conflicts.
 
+Base moved without a conflict (#194, opt-in: ``Poller(..., rechecks=True)``)
+---------------------------------------------------------------------------
+For a ticket in ``testing``, not flagged, whose PR has ``mergeable is True`` (and no other
+event this poll): ``+1`` ``get_branch_sha`` on the PR's base branch, once per base branch
+per repo per poll (Git refs "Get a reference",
+https://docs.github.com/en/rest/git/refs#get-a-reference, checked 2026-12-12: ``object.sha``
+is the branch head; the PR object's ``base.sha`` is not used, because GitHub's docs do not
+say it follows the base branch after the PR was opened). The base the PR's checks ran on
+is ``recheck_cursor``'s sha when it names the attempt on the PR (a re-check already ran or
+is queued for it), else that attempt's ``base_commit``. A base head that differs gives one
+``BaseMoved``, whose cursor records the head: a base that moves again before the worker
+re-checks gives one more event for the new head, which the worker's pending mark absorbs
+(one re-check, on the latest base). Off when the config's ``recheck_on_base_move`` is false.
+
 Clarifying questions (#44)
 --------------------------
 For each ``todo`` ticket whose clarification cursor (``lifecycle.clarify_cursor``) is
@@ -174,6 +188,7 @@ from foreman_inator.tickets.lifecycle import (
     KICKBACK_TAGS,
     AgentLabelRemoved,
     BaseConflict,
+    BaseMoved,
     CiResult,
     ClosedUnmerged,
     GitHubEvent,
@@ -191,6 +206,7 @@ from foreman_inator.tickets.lifecycle import (
     clarify_qa_cursor,
     count_rebase_attempts,
     decide_ci,
+    recheck_cursor,
 )
 
 AGENT_LABEL = "agent"
@@ -302,6 +318,7 @@ class Poller:
         overlap: timedelta = DEFAULT_OVERLAP,
         ci: bool = False,
         conflicts: bool = False,
+        rechecks: bool = False,
         clock: Callable[[], datetime] | None = None,
         pair_label: str = PAIR_LABEL,
     ) -> None:
@@ -317,6 +334,10 @@ class Poller:
         self.ci = ci
         #: #43: emit BaseConflict for a conflicting PR in testing (off until wired).
         self.conflicts = conflicts
+        #: #194: emit BaseMoved for a clean PR in testing whose base moved (off until wired;
+        #: the config's ``recheck_on_base_move`` can turn it off too).
+        self.rechecks = rechecks
+        self._base_heads: dict[tuple[str, str], str] = {}  # (repo, branch) -> head, per poll
         self.clock = clock or (lambda: datetime.now(UTC))
         self._bot: str | None = None
         self._ci_forbidden = False
@@ -328,6 +349,7 @@ class Poller:
         if self._bot is None:
             self._bot = self.api.bot_login()
         result = PollResult()
+        self._base_heads = {}
         for repo in self.repos:
             api = _Counted(self.api)
             events: list[GitHubEvent] = []
@@ -727,6 +749,8 @@ class Poller:
                 self._conflict_event(repo, t, pr, out)
             if self.ci and len(out) == before:
                 self._ci_event(api, repo, t, pr, out)
+            if self.rechecks and len(out) == before:
+                self._recheck_event(api, repo, t, pr, out)
 
     def _clarify_event(
         self,
@@ -834,6 +858,40 @@ class Poller:
                 head_sha=pr.head_sha,
                 rebases_done=count_rebase_attempts(self.store.list_attempts(t.id)),
                 cursors=((conflict_cursor(pr.number), pr.head_sha),),
+            )
+        )
+
+    def _recheck_event(
+        self, api: Any, repo: str, t: Ticket, pr: PullRequest, out: list[GitHubEvent]
+    ) -> None:
+        """#194: the PR merges cleanly but its base moved since its checks ran."""
+        if not getattr(self.config, "recheck_on_base_move", True) or t.flag_reason:
+            return
+        if pr.state != "open" or pr.mergeable is not True or not pr.base_ref:
+            return
+        att = _pr_attempt(self.store.list_attempts(t.id))
+        if att is None or not att.base_commit:
+            return  # nothing known to compare with (rows from before base_commit was kept)
+        key = (repo, pr.base_ref)
+        if key not in self._base_heads:
+            self._base_heads[key] = api.get_branch_sha(repo, pr.base_ref)
+        head = self._base_heads[key]
+        checked = att.base_commit
+        seen = self.store.get_cursor(repo, recheck_cursor(t.id)) or ""
+        seen_att, _, seen_sha = seen.partition(":")
+        if seen_att == str(att.id) and seen_sha:
+            checked = seen_sha
+        if not head or head == checked:
+            return
+        out.append(
+            BaseMoved(
+                repo,
+                t.issue_number,
+                ticket_id=t.id,
+                pr_number=pr.number,
+                attempt_id=att.id,
+                base_sha=head,
+                cursors=((recheck_cursor(t.id), f"{att.id}:{head}"),),
             )
         )
 
@@ -953,6 +1011,14 @@ class Poller:
         if best is None or best.label is None:
             return None, None
         return best.label.split(":", 1)[1].lower(), best.label
+
+
+def _pr_attempt(attempts: list[Attempt]) -> Attempt | None:
+    """The attempt whose change is on the PR (``worker_policy.published_attempt``)."""
+    for a in reversed(attempts):
+        if a.tests_passed and a.outcome != "superseded":
+            return a
+    return None
 
 
 def _load_cursor(raw: str | None) -> tuple[datetime | None, dict[int, str]]:
