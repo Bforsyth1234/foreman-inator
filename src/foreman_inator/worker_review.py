@@ -71,6 +71,7 @@ from foreman_inator.experiments import variants
 from foreman_inator.github.client import IssueEvent
 from foreman_inator.github.poller import REVIEW_SKIP_LABEL
 from foreman_inator.pr.publisher import Handover, PublishError, pr_head_branch
+from foreman_inator.review import merged
 from foreman_inator.review import reviewer as rv
 from foreman_inator.routing import profile as prof
 from foreman_inator.runner import sandbox
@@ -191,6 +192,7 @@ class ReviewSteps:
                 return
         mirror = self._mirror(t.repo)  # type: ignore[attr-defined]
         head = self._head_sha(mirror, t, att)
+        tip = merged.base_tip(mirror, t.base_branch)  # #195: what merged in since
         settings = self.store.get_repo_settings(t.repo)
         log.info(
             "ticket %d: %s review of attempt %d by %s",
@@ -205,7 +207,7 @@ class ReviewSteps:
                 config=self.config,
                 order=order,
                 issue=rv.IssueText(t.issue_number, t.title, t.request),
-                change=rv.ChangeRef(mirror, att.base_commit or "", head),
+                change=rv.ChangeRef(mirror, att.base_commit or "", head, tip),
                 writer=writer,
                 reviewer=reviewer,
                 proxy=self.proxy,

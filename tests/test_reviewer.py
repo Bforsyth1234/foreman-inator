@@ -564,6 +564,7 @@ def test_reviewer_signature_cannot_take_writer_reasoning():
         "changed_files",
         "checks",
         "conventions",  # #39: the base commit's rules files, not writer text
+        "merged_in",  # #195: what merged into the base branch since (repo input)
     ]
     with pytest.raises(TypeError):
         review_change(transcript="x")  # type: ignore[call-arg]

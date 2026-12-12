@@ -58,9 +58,20 @@ order only, at most one second review per attempt by today's pick
 second reuses checks 1-4 and decides. ``cheapest_shadow_challenger`` names the model to
 shadow today's reviewer with (``experiments/shadow.py``) before switching the default.
 
+Merged since (#195). ``ChangeRef.base_tip`` is the base branch's tip in the mirror. When
+it has commits the attempt's base lacks that touch files in the change's directories,
+``merged.collect`` reads them from the mirror (bounded, oldest hunks dropped first) and
+``build_messages`` appends ``prompts/merged-in-v1.md`` to the user message: the commit
+subjects and their diff fenced as data, and one extra question (does the change still do
+what the issue asks on top of them, and does it undo or contradict any). Otherwise the
+messages are byte-for-byte what they were. A git error drops the section, never the
+review. The verdict format is unchanged; the second review and the shadow review get the
+same tip (``ReviewOutcome.base_tip``).
+
 Invariant 7f: check 5's input is exactly ``ReviewInput`` (issue title and body, the diff
 bounded with a visible truncation marker, the changed-file list, the checks 1-4
-summaries, and the base commit's conventions: repo input, not the writer's reasoning).
+summaries, the base commit's conventions, and what merged into the base since: repo
+input, not the writer's reasoning).
 ``review_change`` is keyword-only with no ``**kwargs`` and takes no writer
 transcript, reasoning, final message or writer prompt; only the writer's
 ``ModelEndpoint`` (for the family check).
@@ -107,6 +118,7 @@ from foreman_inator.tickets import conventions as conv
 from foreman_inator.tickets.prompt import clip_head, defuse
 
 from . import checks as C
+from . import merged as M
 
 REVIEWER_PROMPT_NAME = "reviewer-v1"
 DEFAULT_TIMEOUT_S = 30 * 60.0
@@ -221,11 +233,16 @@ class IssueText:
 @dataclass(frozen=True, slots=True)
 class ChangeRef:
     """The change under review: ``base_sha..head_sha`` in ``mirror`` (the worker commits the
-    writer's change onto the attempt branch in the mirror, so both commits are there)."""
+    writer's change onto the attempt branch in the mirror, so both commits are there).
+
+    ``base_tip`` (#195): the base branch's tip in the mirror when the review was asked for
+    (``merged.base_tip``). When it has commits ``base_sha`` lacks, check 5 also sees what
+    merged since in nearby files. None (replays, tests): no such section."""
 
     mirror: RepoMirror
     base_sha: str
     head_sha: str
+    base_tip: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -239,6 +256,9 @@ class ReviewInput:
     # #39: the repo's rules read at the BASE commit (``base_conventions``); None for a
     # template without a ``conventions`` section.
     conventions: conv.Conventions | None = None
+    # #195: what merged into the base since ``base_sha`` in nearby files (already
+    # bounded by ``merged.collect``); None when the base has not moved there.
+    merged_in: M.MergedIn | None = None
 
     @classmethod
     def build(
@@ -248,6 +268,7 @@ class ReviewInput:
         changed_files: Sequence[str],
         checks: Sequence[str],
         conventions: conv.Conventions | None = None,
+        merged_in: M.MergedIn | None = None,
     ) -> ReviewInput:
         return cls(
             IssueText(issue.number, issue.title, issue.body),
@@ -255,6 +276,7 @@ class ReviewInput:
             tuple(changed_files),
             tuple(checks),
             conventions,
+            merged_in,
         )
 
 
@@ -405,6 +427,8 @@ class ReviewOutcome:
     shadow: bool = False
     review: Review | None = None
     kickback: Kickback | None = None
+    # #195: the base tip the review compared against (the shadow review reuses it).
+    base_tip: str | None = None
 
     # The reviews-table columns.
     @property
@@ -673,6 +697,8 @@ def build_messages(review_input: ReviewInput, template: PromptRef) -> list[dict[
         checks="\n".join(f"{i}. {c}" for i, c in enumerate(review_input.checks, 1)),
         diff=defuse(review_input.diff) or "(empty diff)",
     )
+    if review_input.merged_in is not None:  # #195: only then; otherwise byte-identical
+        user = user + "\n\n" + M.render(review_input.merged_in)
     return [
         {"role": "system", "content": s["system"].substitute()},
         {"role": "user", "content": user},
@@ -1289,7 +1315,9 @@ class _Run:
                     global_rules=self.global_rules,
                 )
             otel_trace.get_current_span().set_attribute("review.conventions_sha256", rules.sha256)
-        review_input = ReviewInput.build(self.issue, diff, changed, summaries, rules)
+        review_input = ReviewInput.build(
+            self.issue, diff, changed, summaries, rules, self.merged_in(changed)
+        )
         messages = build_messages(review_input, self.template)
         retry = _sections(self.template.text)["retry"]
         if self.recorder is not None:
@@ -1328,6 +1356,26 @@ class _Run:
                 self.read_diff = verdict.verdict
                 return verdict
         return None
+
+    def merged_in(self, changed: Sequence[str]) -> M.MergedIn | None:
+        """#195: what merged into the base since the attempt started, in nearby files, or
+        None. A git error drops the section (noted on the span); it never fails the review."""
+        span = otel_trace.get_current_span()
+        tip = self.change.base_tip
+        if not tip:
+            return None
+        span.set_attribute("review.base_tip", tip)
+        try:
+            found = M.collect(
+                self.change.mirror, self.change.base_sha, self.change.head_sha, tip, changed
+            )
+        except Exception as exc:
+            span.set_attribute("review.merged_in_error", f"{type(exc).__name__}: {str(exc)[:300]}")
+            return None
+        if found is not None:
+            span.set_attribute("review.merged_in_commits", len(found.commits))
+            span.set_attribute("review.merged_in_dropped_hunks", found.dropped_hunks)
+        return found
 
     # -- results ----------------------------------------------------------------
 
@@ -1374,4 +1422,5 @@ class _Run:
             seconds=self.clock() - self.t0,
             comment_body=body,
             shadow=shadow,
+            base_tip=self.change.base_tip,
         )
