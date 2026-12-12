@@ -525,9 +525,9 @@ class Spend:
         self.store = store
         self.caps = config.spend_caps if isinstance(config, Config) else config
         models = config.models if isinstance(config, Config) else ()
-        self.quota = PlanQuota(store, models)
         self._clock = clock or store.now
         self.tz: tzinfo | None = ZoneInfo(tz) if isinstance(tz, str) else tz
+        self.quota = PlanQuota(store, models, tz=self.tz)
         if approval_usd is None:
             approval_usd = self.caps.daily_usd if self.caps.daily_usd > 0 else SpendCaps.daily_usd
         self.approval_usd = float(approval_usd)
