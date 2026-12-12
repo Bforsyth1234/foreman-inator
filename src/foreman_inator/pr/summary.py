@@ -17,6 +17,13 @@ ab:pair (#34, GH #16, wave 23): for a side of a pair, ``post_summary`` adds the 
 total, both sides' spend (``experiments.pair.ticket_cost``: attempts plus non-shadow
 reviews), right after the ticket's own cost: ``pair total $1.20 (both sides)``. The
 loser's spend is part of what the merged change cost. Unpaired lines are unchanged.
+
+#172 (part 4 of 5 of #166): the cost is what the ticket really cost, by the #169
+pricing (``plan_quota.PlanQuota.prices``): a plan call at its share of its plan's
+monthly fee, a metered call as recorded, the list price beside them for reference:
+``cost $5.18, 150 credits (plan, estimated), $1.58 at list price``. ``post_summary``
+needs the configured models for it (``models=``); without them, or with a plan call
+that cannot be priced, the cost is as recorded (``format_spend``), as before.
 """
 
 from __future__ import annotations
@@ -24,11 +31,21 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
+from typing import TYPE_CHECKING
 
 from foreman_inator.config import AttemptBudget, attempt_budget_of
 from foreman_inator.db.store import Attempt, Kickback, PlanSpend, Review, Store, Ticket
 from foreman_inator.github.client import Comment, GitHubAPI
-from foreman_inator.pr.publisher import format_cost, format_spend, plan_paid_usd
+from foreman_inator.pr.publisher import (
+    format_cost,
+    format_credits,
+    format_spend,
+    plan_paid_usd,
+)
+
+if TYPE_CHECKING:
+    from foreman_inator.config import ModelEndpoint
+    from foreman_inator.plan_quota import Cost
 
 #: ``format_spend``'s separator inside the summary line, whose parts are joined by " · ".
 _SPEND_SEP = ", "
@@ -80,6 +97,7 @@ def summary_line(
     plan: PlanSpend | None = None,
     attempt_plans: Mapping[int, PlanSpend] | None = None,
     pair_plan: PlanSpend | None = None,
+    priced: Cost | None = None,
 ) -> str:
     """One line: who solved it, attempts, kickbacks, cost and time.
 
@@ -89,18 +107,22 @@ def summary_line(
       restart and re-run, not separate tries).
     * kickbacks: all of the ticket's kickbacks, split into yours and the AI reviewer's.
     * cost: every attempt plus every non-shadow review (shadow reviews are experiment
-      spend), formatted like the PR body. With ``attempt_budget_usd`` (#58: one amount,
-      or a lookup by model name such as ``Config.attempt_budget_for``) it adds the most
-      one attempt spent against the limit of that attempt's model, and how many attempts
-      stopped at their budget (``end_reason`` ``budget``) whenever any did.
+      spend). With ``priced`` (#172, ``priced_cost``: the ticket's ledger rows by the #169
+      pricing) and every plan call priced, it is ``_cost_part``'s real cost: ``cost
+      $5.18, 150 credits (plan, estimated), $1.58 at list price``. Otherwise the figure
+      as recorded, formatted like the PR body. With ``attempt_budget_usd`` (#58: one
+      amount, or a lookup by model name such as ``Config.attempt_budget_for``) it adds
+      the most one attempt spent against the limit of that attempt's model, and how many
+      attempts stopped at their budget (``end_reason`` ``budget``) whenever any did.
     * pair total (``pair_total_usd``, #34): both sides' spend when the ticket is a side
       of an ``ab:pair``.
     * flat-fee plan calls: ``plan`` (the ticket's, ``Store.ticket_plan_spend``) and
       ``pair_plan`` (both sides') turn those costs into plan credits plus list price
-      (``format_spend``): ``cost 165 credits (plan), $0.85 at list price`` or ``cost $0.05
-      paid, 165 credits (plan, $0.85 at list price)``. ``attempt_plans`` (attempt id ->
-      its writer's plan calls) makes the per-attempt maximum count money paid only, since
-      plan calls skip the attempt budget; it is left out when every attempt ran on a plan.
+      (``format_spend``): ``cost 165 credits (plan), $0.85 at list price`` or ``cost
+      $0.05 paid, 165 credits (plan, $0.85 at list price)``. ``attempt_plans`` (attempt
+      id -> its writer's plan calls) makes the per-attempt maximum count money paid only,
+      since plan calls skip the attempt budget; it is left out when every attempt ran on
+      a plan.
     * time: ``created_at`` → ``done_at`` (or ``now`` while ``done_at`` is not set yet).
     """
     ordered = sorted(attempts, key=lambda a: a.id)
@@ -126,7 +148,7 @@ def summary_line(
         kb += f" ({user} yours, {ai} AI reviewer)"
     parts.append(kb)
     cost = sum(a.cost_usd for a in attempts) + sum(r.cost_usd for r in reviews if not r.shadow)
-    parts.append(f"cost {format_spend(cost, plan, sep=_SPEND_SEP)}")
+    parts.append(f"cost {_cost_part(cost, plan, priced)}")
     if pair_total_usd is not None:
         pair = format_spend(pair_total_usd, pair_plan, sep=_SPEND_SEP)
         parts.append(f"pair total {pair} (both sides)")
@@ -138,6 +160,20 @@ def summary_line(
         secs = (end - ticket.created_at).total_seconds()
         parts.append(f"{format_duration(secs)} from label to merge")
     return f"{SUMMARY_PREFIX} " + " · ".join(parts)
+
+
+def _cost_part(cost: float, plan: PlanSpend | None, priced: Cost | None) -> str:
+    """The cost figure (#172). With ``priced`` and every plan call priced, what the
+    ticket really cost: ``$5.18, 150 credits (plan, estimated), $1.58 at list price``,
+    with the plan calls' credits (an estimate: the plan meters them) and the list price
+    for reference. Without (no models to price by, no plan call, or a plan call that
+    cannot be priced) ``format_spend`` on the recorded cost, which never shows a plan
+    call as money paid: ``$0.63``, ``165 credits (plan), $0.85 at list price``."""
+    if priced is None or not priced.plan_calls or priced.unpriced:
+        return format_spend(cost, plan, sep=_SPEND_SEP)
+    credits = format_credits(PlanSpend(credits=priced.credits, calls=priced.plan_calls))
+    total, listed = format_cost(priced.usd), format_cost(priced.list_usd)
+    return f"{total}, {credits} (plan, estimated), {listed} at list price"
 
 
 def _attempt_budget_part(
@@ -175,6 +211,7 @@ def summary_comment(
     plan: PlanSpend | None = None,
     attempt_plans: Mapping[int, PlanSpend] | None = None,
     pair_plan: PlanSpend | None = None,
+    priced: Cost | None = None,
 ) -> str:
     """The comment body: the hidden marker, then the one visible line."""
     line = summary_line(
@@ -188,6 +225,7 @@ def summary_comment(
         plan=plan,
         attempt_plans=attempt_plans,
         pair_plan=pair_plan,
+        priced=priced,
     )
     return f"{summary_marker(ticket.id)}\n{line}"
 
@@ -239,27 +277,59 @@ def pair_plan(store: Store, ticket_id: int) -> PlanSpend | None:
     return a + b
 
 
+def priced_cost(
+    store: Store,
+    ticket: Ticket,
+    models: Sequence[ModelEndpoint] = (),
+    *,
+    now: datetime | None = None,
+) -> Cost | None:
+    """#172: what the ticket's live calls really cost, its ledger rows by the #169
+    pricing (``PlanQuota.prices``): a plan call at its share of its plan's monthly fee,
+    a metered call as recorded; ``Cost.list_usd`` is the same calls at list price. The
+    calendar is the system zone's, as ``Spend``'s when it is given no ``tz``. None
+    without ``models`` (a plan's fee is its model's ``plan_usd_month``). A plan call
+    that cannot be priced (no credits recorded, or its model no longer configured) is
+    kept at list price and flagged, ``Cost.unpriced``."""
+    if not models:
+        return None
+    from foreman_inator.plan_quota import PlanQuota
+
+    entries = [e for e in store.spend_entries(since=ticket.created_at) if e.ticket_id == ticket.id]
+    return PlanQuota(store, models).prices(entries, now=now or store.now()).tickets.get(ticket.id)
+
+
 def post_summary(
-    api: GitHubAPI, store: Store, ticket_id: int, *, attempt_budget_usd: AttemptBudget = None
+    api: GitHubAPI,
+    store: Store,
+    ticket_id: int,
+    *,
+    attempt_budget_usd: AttemptBudget = None,
+    models: Sequence[ModelEndpoint] = (),
 ) -> SummaryResult:
     """Post the ticket's summary on its issue once; a retry finds it and does not repost.
 
     Reads the store when called, so call it after the accept is recorded (the worker's
     deferred GitHub write runs after the event's transaction commits).
+
+    ``models`` (the configured ones, ``Config.models``) prices the ticket's plan calls at
+    what they really cost (#172); without them the cost line is as recorded.
     """
     ticket = store.get_ticket(ticket_id)
     attempts = store.list_attempts(ticket.id)
+    now = store.now()
     body = summary_comment(
         ticket,
         attempts,
         store.list_reviews(ticket_id=ticket.id, shadow=False),
         store.list_kickbacks(ticket_id=ticket.id),
-        now=store.now(),
+        now=now,
         attempt_budget_usd=attempt_budget_usd,
         pair_total_usd=pair_total(store, ticket.id),
         plan=store.ticket_plan_spend([ticket.id]).get(ticket.id),
         attempt_plans=store.attempt_plan_spend(a.id for a in attempts),
         pair_plan=pair_plan(store, ticket.id),
+        priced=priced_cost(store, ticket, models, now=now),
     )
     existing = find_summary(api, ticket)
     if existing is not None:
@@ -276,6 +346,7 @@ __all__ = [
     "pair_plan",
     "pair_total",
     "post_summary",
+    "priced_cost",
     "summary_comment",
     "summary_line",
     "summary_marker",

@@ -5,11 +5,18 @@ metrics page's latest closed tickets, the trace view).
 
 Each display is checked with a plan-only attempt (GLM on the Coding Plan), a metered
 attempt (pay per token), a ticket that mixes both (GLM writer, Claude reviewer) and a
-legacy plan row with no credits recorded (before migration 014)."""
+legacy plan row with no credits recorded (before migration 014).
+
+The summary comment is the one exception (#172): given the configured models, its cost
+is what the ticket really cost by the #169 pricing (``plan_quota.PlanQuota.prices``),
+the plan calls at their credits' share of the plan's monthly fee (the credits an
+estimate), with the list price beside them for reference. Without the models, or with a
+plan call that cannot be priced, it shows the cost like every other display."""
 
 from __future__ import annotations
 
 import re
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -19,14 +26,15 @@ from starlette.applications import Starlette
 from starlette.testclient import TestClient
 
 from fakes.github import FakeGitHub
-from foreman_inator.config import Config
+from fakes.worker_env import USER, Env, passing
+from foreman_inator.config import Config, default_models
 from foreman_inator.db.store import PlanSpend, Store
 from foreman_inator.metrics import activity_ui as ui
 from foreman_inator.metrics import forms, trace_view, web
 from foreman_inator.metrics import queries as q
 from foreman_inator.pr import Publisher, format_spend, pr_head_branch
-from foreman_inator.pr.publisher import PLAN_COST_NOTE
-from foreman_inator.pr.summary import post_summary
+from foreman_inator.pr.publisher import PLAN_COST_NOTE, format_cost, format_credits
+from foreman_inator.pr.summary import post_summary, priced_cost
 from foreman_inator.tracing import replay
 from foreman_inator.worker_status import render_status
 
@@ -288,6 +296,110 @@ def test_summary_plan_only_metered_and_legacy(gh, store, clock):
     accept(store, t3, plan_attempt(store, t3, clock, credits=None))
     line = post_summary(gh, store, t3.id).body
     assert "cost credits not recorded (plan), $0.85 at list price" in line
+
+
+# =========================================================================== summary, priced (#172)
+
+#: The configured models, with glm on a $30 a month Lite Coding Plan: what prices a ticket.
+PRICED = tuple(
+    replace(m, plan_usd_month=30.0, plan_tier="lite") if m.name == "glm" else m
+    for m in default_models()
+)
+
+
+def test_summary_prices_plan_calls_at_what_they_cost(gh, store, clock):
+    """#172: GLM writer calls, then Claude. The plan calls count at their credits' share
+    of the plan's monthly fee (150 of the 1,000 credits the plan used this month:
+    $30 x 150 / 1,000), the Claude attempt and its review at what they cost; the credits
+    are an estimate, the list price a reference. The rest of the line is as before."""
+    # Another ticket used 850 of the plan's credits this month.
+    other = gh_ticket(gh, store)
+    store.record_spend("live", 3.00, model="glm", ticket_id=other.id, plan=True, credits=850.0)
+    t = gh_ticket(gh, store)
+    glm = store.add_attempt(t.id, model="glm", tier=2, trigger="first")
+    writer_call(store, glm, 0.60, plan=True, credits=100.0)
+    writer_call(store, glm, 0.30, plan=True, credits=50.0)
+    clock.tick()
+    store.finish_attempt(glm.id, "failed_checks")
+    clock.tick()
+    opus = store.add_attempt(t.id, model="opus", tier=3, trigger="escalation")
+    writer_call(store, opus, 0.63, plan=False)
+    clock.tick()
+    store.finish_attempt(opus.id, None, tests_passed=True)
+    clock.tick()
+    metered_review(store, opus, clock)  # Claude's review of the attempt it wrote: $0.05
+    accept(store, t, opus)
+    body = post_summary(gh, store, t.id, attempt_budget_usd=1.5, models=PRICED).body
+    assert body == (
+        f"<!-- foreman-inator:summary ticket={t.id} -->\n"
+        "foreman-inator summary: solved by opus (tier 3), started on tier 2 · 2 attempts · "
+        "0 kickbacks · cost $5.18, 150 credits (plan, estimated), $1.58 at list price · "
+        "max $0.63 per attempt of $1.50 limit · 5m from label to merge"
+    )
+
+
+def test_summary_cost_as_recorded_when_no_plan_call_can_be_priced(gh, store, clock):
+    """With the models too: a plan call that cannot be priced is not guessed at, and a
+    ticket without plan calls has nothing to price. The line is as without models."""
+    t = gh_ticket(gh, store)
+    accept(store, t, plan_attempt(store, t, clock, credits=None))  # rows from before #85
+    line = post_summary(gh, store, t.id, models=PRICED).body
+    assert "cost credits not recorded (plan), $0.85 at list price" in line
+    assert "estimated" not in line
+
+    t2 = gh_ticket(gh, store)
+    accept(store, t2, plan_attempt(store, t2, clock))
+    line = post_summary(gh, store, t2.id, models=Config().models).body  # glm is off the plan
+    assert "cost 165 credits (plan), $0.85 at list price" in line
+
+    t3 = gh_ticket(gh, store)
+    accept(store, t3, metered_attempt(store, t3, clock))
+    line = post_summary(gh, store, t3.id, attempt_budget_usd=1.5, models=PRICED).body
+    assert "cost $0.63 · max $0.63 per attempt of $1.50 limit" in line
+
+
+def test_priced_cost_reads_the_tickets_live_rows_and_the_whole_month(store, clock):
+    """``priced_cost``: None without the models (no fee to price by). Its figure is the
+    ticket's live rows only (a shadow review is experiments spend), but a plan call's
+    share is over every credit the plan used that month, the shadow review's included."""
+    t = ticket(store, 1)
+    a = plan_attempt(store, t, clock)  # 165 credits
+    shadow = dict(model="glm", ticket_id=t.id, attempt_id=a.id, plan=True, credits=400.0)
+    store.record_spend("experiments", 0.40, **shadow)
+    assert priced_cost(store, t) is None
+    got = priced_cost(store, t, PRICED)
+    assert got is not None
+    assert (got.usd, got.list_usd) == (pytest.approx(30 * 165 / 565), pytest.approx(0.85))
+    assert (got.credits, got.calls, got.plan_calls, got.unpriced) == (165.0, 2, 2, 0)
+
+
+def test_worker_summary_prices_the_plan_calls(tmp_path: Path):
+    """#172, end to end: the worker hands ``post_summary`` its configured models, so the
+    summary on the merged issue shows what the ticket cost, plan calls included."""
+    e = Env(tmp_path, models=PRICED)
+    try:
+        n = e.label("Fix it", "Change feature.", "tier:2")
+        e.once(passing())
+        t = e.ticket(n)
+        e.gh.submit_review(t.repo, t.pr_number, by=USER, state="APPROVE")
+        e.gh.merge_pr(t.repo, t.pr_number, by=USER)
+        e.once()
+        e.once()
+        (summary,) = [c for c in e.issue_comments(n) if "foreman-inator:summary" in c]
+        rows = [r for r in e.store.spend_entries() if r.ticket_id == t.id and r.bucket == "live"]
+        plan = [r for r in rows if r.plan]
+        paid = sum(r.cost_usd for r in rows if not r.plan)
+        credits = sum(r.credits or 0.0 for r in plan)
+        # A fresh store: this ticket's calls are all the plan used that month, so their
+        # share of the fee is the whole fee.
+        assert [r.id for r in e.store.spend_entries() if r.plan] == [r.id for r in plan]
+        assert (
+            f"cost {format_cost(30.0 + paid)}, "
+            f"{format_credits(PlanSpend(credits=credits, calls=len(plan)))} (plan, estimated), "
+            f"{format_cost(paid + sum(r.cost_usd for r in plan))} at list price" in summary
+        )
+    finally:
+        e.close()
 
 
 # =========================================================================== metrics page
