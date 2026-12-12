@@ -595,6 +595,14 @@ def error_response(
 DROPPABLE_PARAMS: frozenset[str] = frozenset(
     {"temperature", "top_p", "top_k", "presence_penalty", "frequency_penalty", "seed"}
 )
+#: The field a model's configured ``reasoning_effort`` is sent in on the OpenAI wire.
+#: z.ai: ``reasoning_effort`` takes max / high / low for GLM-5.4 (default max; thinking
+#: cannot be turned off), and the Coding Plan maps minimal/low -> low, medium/high ->
+#: high, xhigh/max -> max (https://docs.z.ai/guides/capabilities/thinking and
+#: https://docs.z.ai/api-reference/llm/chat-completion, read 2026-12-11). A client's own
+#: ``reasoning_effort`` is never dropped (see above); one the proxy added itself is, when
+#: the model refuses it: the call then runs as it would have without the setting.
+EFFORT_PARAM = "reasoning_effort"
 #: Hard cap on resends per call (each one drops a different parameter).
 MAX_RESENDS = 2
 #: Structured error codes that mean "this parameter is not accepted" (OpenAI's wording).
@@ -627,7 +635,9 @@ def upstream_error_message(data: Any) -> str | None:
     return None
 
 
-def refused_param(status: int, data: Any, sent: dict[str, Any]) -> str | None:
+def refused_param(
+    status: int, data: Any, sent: dict[str, Any], also: frozenset[str] = frozenset()
+) -> str | None:
     """The one allow-listed parameter a 400 clearly says the model does not accept, or None.
 
     Structured first: ``error.param`` naming an allow-listed parameter the request sent,
@@ -636,21 +646,23 @@ def refused_param(status: int, data: Any, sent: dict[str, Any]) -> str | None:
     Fallback: the message names exactly one parameter the request sent, in backticks or
     quotes, that parameter is allow-listed, and the message uses refusal wording
     ("deprecated", "not supported", ...). A vague 400, a bad value ("must be between ...")
-    or a message naming several sent parameters drops nothing."""
+    or a message naming several sent parameters drops nothing. ``also``: further names
+    that may be dropped for this call (a field the proxy added itself)."""
     if status != 400 or not isinstance(data, dict) or not isinstance(data.get("error"), dict):
         return None
+    droppable = DROPPABLE_PARAMS | also
     err = data["error"]
     message = err.get("message") if isinstance(err.get("message"), str) else ""
     code = err.get("code") if isinstance(err.get("code"), str) else ""
     worded = bool(_REFUSAL_WORDS.search(message))
     param = err.get("param")
     if isinstance(param, str) and param:
-        ok = param in DROPPABLE_PARAMS and param in sent and (code in _REFUSAL_CODES or worded)
+        ok = param in droppable and param in sent and (code in _REFUSAL_CODES or worded)
         return param if ok else None
     if not worded:
         return None
     named = {m.group(1) for m in _QUOTED_NAME.finditer(message)} & set(sent)
-    if len(named) == 1 and (only := next(iter(named))) in DROPPABLE_PARAMS:
+    if len(named) == 1 and (only := next(iter(named))) in droppable:
         return only
     return None
 
@@ -1358,6 +1370,19 @@ class ModelProxy:
             # value; an upstream that refuses one gets the usual resend without it.
             body = {**body, "max_tokens": body["max_completion_tokens"]}
             raw = json.dumps(body, separators=(",", ":")).encode()
+        if (
+            rest == "chat/completions"
+            and ep.reasoning_effort is not None
+            and ctx.slot_key is not None  # a writer run or a chat: not router or review
+            and EFFORT_PARAM not in body
+        ):
+            # The model's configured effort (``ModelEndpoint.reasoning_effort``), on every
+            # call of the run (the summary and title calls too). Forwarded only:
+            # ``call.body`` (span, recording) keeps what the client sent. The Messages
+            # route is passed through unchanged, so it never carries it.
+            body = {**body, EFFORT_PARAM: ep.reasoning_effort}
+            raw = json.dumps(body, separators=(",", ":")).encode()
+            call.added = frozenset({EFFORT_PARAM})
         if use is not None and use.near and not call.compaction:
             # Near its attempt budget: the wrap-up notice goes after the conversation in
             # what is forwarded only; `call.body` (span, recording) keeps the client's.
@@ -1512,7 +1537,7 @@ class ModelProxy:
                 )
             await resp.aclose()
             if resp.status_code == 400 and resends < MAX_RESENDS and not anthropic:
-                param = self._refusal(ep, data, upstream_body, dropped)
+                param = self._refusal(ep, data, upstream_body, dropped, call.added)
                 if param is not None:
                     dropped.append(param)
                     resends += 1
@@ -1551,7 +1576,12 @@ class ModelProxy:
             return frozenset(self._refused.get((ep.base_url, ep.model), ()))
 
     def _refusal(
-        self, ep: ModelEndpoint, data: bytes, sent: dict[str, Any], dropped: list[str]
+        self,
+        ep: ModelEndpoint,
+        data: bytes,
+        sent: dict[str, Any],
+        dropped: list[str],
+        also: frozenset[str] = frozenset(),
     ) -> str | None:
         """The parameter to drop for a resend after this 400, learning it; None to pass the
         400 through."""
@@ -1559,7 +1589,7 @@ class ModelProxy:
             parsed = json.loads(data)
         except ValueError:
             return None
-        param = refused_param(400, parsed, sent)
+        param = refused_param(400, parsed, sent, also)
         if param is None or param in dropped:
             return None
         with self._refused_lock:
@@ -1732,6 +1762,7 @@ class _Call:
         self.fallback_note: str | None = None  # decision 2: "local slot busy, used <model>"
         self.budget_notice = False  # the wrap-up notice was added upstream (budget_notice)
         self.compaction = False  # OpenCode's compaction (summary) call
+        self.added: frozenset[str] = frozenset()  # fields the proxy added (EFFORT_PARAM)
 
     def release_slot(self) -> None:
         """Give the local slot back (once). Safe to call when none is held."""

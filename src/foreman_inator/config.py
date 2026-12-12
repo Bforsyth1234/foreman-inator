@@ -94,6 +94,7 @@ Layout (every key optional; missing keys take the defaults below)::
     # attempt_budget_usd = 3.0  # one attempt's cloud spend on this model (default: the
     #                    # global attempt_budget_usd); for a pricier model that needs room
     # max_output_tokens = 64000  # the most one writer reply may be, reasoning included
+    # reasoning_effort = "high"  # writer and chat calls; unset = the provider's default
     #                    # (default: OpenCode's own 32,000)
 
 Unknown keys are an error, and so is anything that looks like a plain-text key.
@@ -268,6 +269,11 @@ class ModelEndpoint:
     #: that before it writes a file, and the reply then comes back empty (four attempts
     #: of issue #159, 2026-12-10). See ``runner.opencode.server_env``.
     max_output_tokens: int | None = None
+    #: How hard the model reasons before it answers, sent as ``reasoning_effort`` on this
+    #: model's writer and chat calls (``proxy.server``); None: nothing is sent and the
+    #: provider's default applies. Reasoning is billed as output: on glm-5.4 the default
+    #: is ``max``, and reasoning was about 40% of an attempt's plan credits (#187).
+    reasoning_effort: str | None = None
 
     @property
     def is_cloud(self) -> bool:
@@ -883,6 +889,16 @@ def _validate_model(m: ModelEndpoint) -> None:
             f"{where}: max_output_tokens must be from {MAX_OUTPUT_TOKENS_MIN:,} to "
             f"{MAX_OUTPUT_TOKENS_MAX:,}"
         )
+    if m.reasoning_effort is not None and m.reasoning_effort not in REASONING_EFFORTS:
+        raise ConfigError(
+            f"{where}: reasoning_effort must be one of {', '.join(REASONING_EFFORTS)}"
+        )
+
+
+#: Names a ``reasoning_effort`` may have. Which of them a provider accepts is the
+#: provider's business (z.ai's Coding Plan maps them onto low / high / max); the proxy
+#: stops sending the field to a model that refuses it.
+REASONING_EFFORTS = ("minimal", "low", "medium", "high", "xhigh", "max")
 
 
 def plan_tiers() -> tuple[str, ...]:
@@ -999,6 +1015,7 @@ def _model_from_dict(raw: Any, where: str) -> ModelEndpoint:
         "plan_tier",
         "attempt_budget_usd",
         "max_output_tokens",
+        "reasoning_effort",
     }
     missing = sorted(allowed - optional - set(raw))
     if missing:
@@ -1019,6 +1036,9 @@ def _model_from_dict(raw: Any, where: str) -> ModelEndpoint:
             raw.get("attempt_budget_usd"), f"{where}.attempt_budget_usd"
         ),
         max_output_tokens=_int_or_none(raw.get("max_output_tokens"), f"{where}.max_output_tokens"),
+        reasoning_effort=_typed(
+            raw.get("reasoning_effort"), (str, type(None)), f"{where}.reasoning_effort"
+        ),
     )
 
 
