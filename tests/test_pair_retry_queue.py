@@ -8,6 +8,7 @@ side-B dirs (``issue-<n>-b-a<k>``) to side B; the open-PR cap counts each side's
 
 from __future__ import annotations
 
+import inspect
 import threading
 from datetime import UTC, datetime
 from pathlib import Path
@@ -145,6 +146,35 @@ def test_serial_mirror_cleanup_issue_passes_the_side(tmp_path, monkeypatch):
     m.cleanup_issue(4)
     m.cleanup_issue(4, "b")
     assert seen == [(4, None), (4, "b")]
+
+
+def test_serial_mirror_takes_the_serial_lock_before_every_mirror_locked_method(
+    tmp_path, monkeypatch
+):
+    """Seen live (2026-12-12): ``replay_onto_base`` took the mirror lock and then called
+    ``create`` (serial lock), while another ticket's ``ensure`` held the serial lock and
+    waited for the mirror lock. Nothing ran in that repo for the 30-minute lock timeout.
+    Every method that takes the mirror lock must take the serial lock first."""
+    locked = sorted(n for n, f in vars(RepoMirror).items() if hasattr(f, "__wrapped__"))
+    assert {"ensure", "create", "replay_onto_base", "create_chat"} <= set(locked)
+    assert [n for n in locked if n not in vars(SerialMirror)] == []
+    serial = threading.RLock()
+    m = SerialMirror(tmp_path, REPO, "https://github.com/me/toy.git", serial=serial)
+    owned: list[tuple[str, bool]] = []
+
+    def spy(name: str):
+        return lambda self, *a, **k: owned.append((name, serial._is_owned()))
+
+    for name in locked:
+        monkeypatch.setattr(RepoMirror, name, spy(name))
+        params = inspect.signature(getattr(SerialMirror, name)).parameters.values()
+        needed = [
+            p for p in list(params)[1:]
+            if p.kind is p.POSITIONAL_OR_KEYWORD and p.default is p.empty
+        ]  # fmt: skip
+        getattr(m, name)(*(["x"] * len(needed)))
+        assert not serial._is_owned(), name
+    assert owned == [(name, True) for name in locked]
 
 
 class _FakeMirror:

@@ -129,6 +129,11 @@ class _Running:
 class SerialMirror(RepoMirror):
     """A ``RepoMirror`` whose mutating git operations hold one lock per repo (#19 note 4).
 
+    Lock order: the serial lock first, then the mirror's own lock (``MirrorLock``). Every
+    ``RepoMirror`` method that takes the mirror lock is overridden here to take the serial
+    lock first; one that is not would take them in the other order when it calls another
+    such method, and deadlock against a thread already holding the serial lock.
+
     Worktrees made through it keep a reference to it, so their ``remove()`` is
     serialised too, including the reviewer's scratch worktrees. Pushes and commits in a
     worktree are not: they touch only that worktree's own branch."""
@@ -152,6 +157,18 @@ class SerialMirror(RepoMirror):
     def create(self, *args: Any, **kw: Any) -> Any:
         with self._serial:
             return super().create(*args, **kw)
+
+    def replay_onto_base(self, *args: Any, **kw: Any) -> Any:
+        # Takes the mirror lock and then calls ``create``: without the serial lock first,
+        # it deadlocks against another thread's ``ensure`` (serial lock, then mirror lock)
+        # until the mirror lock times out. Seen live 2026-12-12: a rebase and an attempt
+        # of two tickets of one repo, nothing ran for the 30-minute timeout.
+        with self._serial:
+            return super().replay_onto_base(*args, **kw)
+
+    def create_chat(self, *args: Any, **kw: Any) -> Any:
+        with self._serial:
+            return super().create_chat(*args, **kw)
 
     def scratch(self, *args: Any, **kw: Any) -> Any:
         with self._serial:
