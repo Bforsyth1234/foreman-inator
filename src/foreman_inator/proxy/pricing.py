@@ -200,6 +200,18 @@ def cost_usd(endpoint: ModelEndpoint, tokens_in: int, tokens_out: int, **cache: 
 #: 4,096 leaves room for a long edit without pricing every call at its ``max_tokens``.
 EXPECTED_OUT_TOKENS = 4_096
 
+#: The output the spend caps reserve for a review call (#165). The reviewer asks for up
+#: to 16,000 output tokens (``review.reviewer.MODEL_MAX_TOKENS``) because on an Anthropic
+#: model effort is thinking, which counts toward ``max_tokens``, so the old 1,500 cap
+#: could cut the verdict off. The verdict itself is a few hundred tokens, so a review is
+#: reserved like a writer call, at this many output tokens (``ModelProxy._estimate`` takes
+#: the smaller of this and the request's ``max_tokens``): priced at the whole 16,000,
+#: every review near a cap would be refused over headroom it does not use. Worst case
+#: when a review does run past it: all 16,000 output tokens cost $0.32 on Opus 5.5 ($20
+#: per MTok), $0.24 more than the $0.08 reserved; a model with no price in the table is
+#: reserved at ``CONSERVATIVE_DEFAULT`` ($0.20) and can cost $0.80.
+REVIEW_OUT_TOKENS = EXPECTED_OUT_TOKENS
+
 
 def expected_cost_usd(
     endpoint: ModelEndpoint, tokens_in: int, max_out: int, *, cached: bool = True

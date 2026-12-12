@@ -69,8 +69,9 @@ Spend hook (#18 replaces the no-op default). Called twice per call:
 
 ``phase="estimate"`` before anything is sent (``cost_usd`` is a deliberately high
 estimate: prompt chars/3 tokens in, ``max_tokens``/``max_completion_tokens`` or 4,096
-out). For a call that counts toward an attempt, the context also carries
-``expected_usd``: the same input priced at the model's prompt-cache read rate and at most
+out; for a review's call, at most 4,096 out however many it asks for, #165). For a call
+that counts toward an attempt, the context also carries ``expected_usd``: the same input
+priced at the model's prompt-cache read rate and at most
 4,096 output tokens (``pricing.expected_cost_usd``), and ``expected_cold_usd``: the same
 with the input at the plain rate (a first call, cache cold). The per-attempt budget uses
 them; the spend caps use ``cost_usd``. Returning False (or raising) refuses the call
@@ -118,6 +119,18 @@ not recorded: the call still has one spend estimate, one ``actual``, one span an
 recorder row. Responses say what was dropped in ``x-fman-dropped-params``; the span has
 ``llm.dropped_params`` and ``llm.resends``. A refusal arrives as a plain JSON 400 before any
 stream bytes, so streaming requests are resent the same way.
+
+Effort (#165): a client asks for a thinking-effort level with the `x-fman-effort` request
+header (`EFFORT_LEVELS`; anything else is ignored), as the AI reviewer does for its one
+call. The header is never forwarded. The proxy carries the level upstream only for a model
+on the Anthropic wire, as the Messages API's `output_config: {"effort": ...}`; a model on
+the OpenAI wire gets the request as it came, so no provider is sent a field it may refuse.
+When such an upstream answers 400 and the error names no parameter the client sent, the
+proxy takes `output_config` back off and resends once (it counts toward `MAX_RESENDS`), and
+remembers the (base_url, model) pair, so no later call to that model carries an effort.
+`x-fman-dropped-params` and `llm.dropped_params` list only parameters the client sent. A
+review call is also reserved against the spend caps for `pricing.REVIEW_OUT_TOKENS` of
+output, not the 16,000 it asks for (`_estimate`).
 
 Upstream errors: for any non-2xx answer the provider's message (``error.message``, or the
 body text) is scrubbed of the API key and anything shaped like an Authorization/x-api-key
@@ -590,8 +603,9 @@ def error_response(
 #:                               that hint
 #: Never here: model, messages, prompt, input, tools, tool_choice, max_tokens,
 #: max_completion_tokens, stop, n, response_format, logit_bias, logprobs, stream,
-#: stream_options, reasoning_effort: each changes what is asked, what comes back or what
-#: it may cost.
+#: stream_options, reasoning_effort, output_config: each changes what is asked, what
+#: comes back or what it costs. (The effort the proxy adds itself, in ``output_config``,
+#: it may take off again: ``ModelProxy._forward``.)
 DROPPABLE_PARAMS: frozenset[str] = frozenset(
     {"temperature", "top_p", "top_k", "presence_penalty", "frequency_penalty", "seed"}
 )
@@ -618,6 +632,13 @@ _REFUSAL_WORDS = re.compile(
 _QUOTED_NAME = re.compile(r"[`'\"]([A-Za-z_][A-Za-z0-9_.]*)[`'\"]")
 DROPPED_HEADER = "x-fman-dropped-params"
 ERROR_TEXT_LIMIT = 500
+#: #165: the request header a client sends to ask for a thinking-effort level (the AI
+#: reviewer's call does), and the Anthropic Messages API parameter the proxy carries it
+#: in for a model on the Anthropic wire. The levels are what ``output_config.effort``
+#: takes; any other header value is ignored.
+EFFORT_HEADER = "x-fman-effort"
+EFFORT_PARAM = "output_config"
+EFFORT_LEVELS: tuple[str, ...] = ("low", "medium", "high")
 
 
 def upstream_error_message(data: Any) -> str | None:
@@ -1348,7 +1369,7 @@ class ModelProxy:
             ep = self._endpoint_for(body.get("model"))
             key = self._check_endpoint(ep)
             stream = bool(body.get("stream")) and rest != "embeddings"
-            estimate = self._estimate(ep, raw, body, rest)
+            estimate = self._estimate(ep, raw, body, rest, review=ctx.label == "review")
             use = self._preflight(ep, estimate, ctx, self._expected(ep, raw, body, rest))
         except _Refused as r:
             return error_response(r.status, r.code, r.message, r.type, anthropic=anthropic)
@@ -1431,7 +1452,15 @@ class ModelProxy:
         url, headers, passthrough = self._target(request, ep, key, body, raw, rest, stream)
         try:
             response = await self._forward(
-                call, ep, url, headers, body, stream, key, passthrough=passthrough
+                call,
+                ep,
+                url,
+                headers,
+                body,
+                stream,
+                key,
+                passthrough=passthrough,
+                asked_effort=request.headers.get(EFFORT_HEADER),  # #165; never forwarded
             )
         except BaseException:
             call.release_slot()
@@ -1482,16 +1511,23 @@ class ModelProxy:
         key: str | None,
         *,
         passthrough: bytes | None = None,
+        asked_effort: str | None = None,
     ) -> Response | _TeeStream:
         """Send the call upstream. ``passthrough``: the exact bytes to send (the Messages
         route); then nothing in the body is changed and no refused parameter is resent."""
         client = self._upstream()
         anthropic = passthrough is not None
         dropped = [] if anthropic else [p for p in sorted(self.refused_params(ep)) if p in body]
+        # #165: the effort is the proxy's own addition, so it is not among `dropped` (what
+        # of the client's went without). On a 400 that names no client parameter it comes
+        # off and the call is sent once more.
+        effort = None if anthropic else self._effort_for(ep, body, asked_effort)
         resends = 0
         while True:
             upstream_body = {k: v for k, v in body.items() if k not in dropped}
             upstream_body["model"] = ep.model
+            if effort is not None:
+                upstream_body[EFFORT_PARAM] = {"effort": effort}
             if stream and "stream_options" not in upstream_body and not anthropic:
                 upstream_body["stream_options"] = {"include_usage": True}
             call.dropped, call.resends = tuple(dropped), resends
@@ -1542,6 +1578,13 @@ class ModelProxy:
                     dropped.append(param)
                     resends += 1
                     continue  # the refused try was not billed; nothing is recorded for it
+                if effort is not None:
+                    # #165: nothing of the client's is to blame and the proxy's addition may
+                    # be (a provider may name no parameter). Take it off, send once more.
+                    effort = None
+                    resends += 1
+                    self._learn_refusal(ep, EFFORT_PARAM)
+                    continue
             break
         call.tee.parse_body(data)
         err = None
@@ -1592,6 +1635,23 @@ class ModelProxy:
         param = refused_param(400, parsed, sent, also)
         if param is None or param in dropped:
             return None
+        self._learn_refusal(ep, param)
+        return param
+
+    def _effort_for(self, ep: ModelEndpoint, body: dict[str, Any], asked: str | None) -> str | None:
+        """#165: the effort the proxy carries upstream for this call, or None. Only what a
+        client asked for with ``EFFORT_HEADER`` (any other value is ignored), only for a
+        model on the Anthropic wire, and not when the client sent ``output_config``
+        itself or this model has refused it."""
+        if asked not in EFFORT_LEVELS or ep.wire != "anthropic":
+            return None
+        if EFFORT_PARAM in body or EFFORT_PARAM in self.refused_params(ep):
+            return None
+        return asked
+
+    def _learn_refusal(self, ep: ModelEndpoint, param: str) -> None:
+        """Remember that this endpoint refuses ``param``: it is left out of its requests
+        from now on. Says so the first time."""
         with self._refused_lock:
             known = self._refused.setdefault((ep.base_url, ep.model), set())
             learned = param not in known
@@ -1603,7 +1663,6 @@ class ModelProxy:
                 ep.model,
                 param,
             )
-        return param
 
     @staticmethod
     def _with_dropped(response: Response, dropped: list[str]) -> Response:
@@ -1622,11 +1681,25 @@ class ModelProxy:
             }
         )
 
-    def _estimate(self, ep: ModelEndpoint, raw: bytes, body: dict[str, Any], rest: str) -> float:
+    def _estimate(
+        self,
+        ep: ModelEndpoint,
+        raw: bytes,
+        body: dict[str, Any],
+        rest: str,
+        *,
+        review: bool = False,
+    ) -> float:
+        """The call's worst case at list price. ``review``: the call is a review's (#165),
+        which asks for far more output than its verdict uses; the caps reserve
+        ``pricing.REVIEW_OUT_TOKENS`` of output for it, or its own ``max_tokens`` if less."""
         tokens_in = pricing.estimate_tokens(raw)
         if rest == "embeddings":
             return pricing.cost_usd(ep, tokens_in, 0)
-        return pricing.cost_usd(ep, tokens_in, _max_out(body))
+        out = _max_out(body)
+        if review:
+            out = min(out, pricing.REVIEW_OUT_TOKENS)
+        return pricing.cost_usd(ep, tokens_in, out)
 
     def _expected(
         self, ep: ModelEndpoint, raw: bytes, body: dict[str, Any], rest: str

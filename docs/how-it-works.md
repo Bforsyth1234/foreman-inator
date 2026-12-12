@@ -267,7 +267,12 @@ handed to you unreviewed. The five checks, cheapest first:
 4. Run the change when it can run on its own (a console script or `__main__`
    with `--help`, or `npm run start`); otherwise record `not_runnable`.
 5. Give the model the issue, the changed files, the results of checks 1–4 and
-   the diff, and ask whether the change does what was asked.
+   the diff, and ask whether the change does what was asked. The call asks
+   for high effort (`reviewer_effort`) and allows up to 16,000 output tokens:
+   on a Claude model the effort is thinking, which counts toward that limit,
+   while the verdict itself is a short JSON object. The effort is sent only to
+   a model on Anthropic's wire; a provider that refuses the field gets the
+   call once more without it.
 
 Checks 1–4 are plain code. A hard finding from checks 2–4 (vacuous tests, an
 untested new function, a regression against the base) sends the change back
@@ -314,6 +319,12 @@ call let through can cost more than expected: an attempt can end above its
 budget by at most one call; the
 daily and monthly caps still reserve the high estimate, so they bound total
 spend.
+
+The AI reviewer's call is the one exception: it asks for 16,000 output
+tokens but answers in a few hundred, so the caps reserve 4,096 for it (or
+its `max_tokens`, if less) and a review near a cap is not refused over
+headroom it will not use. One that did use all 16,000 would cost about
+$0.24 more on Claude Opus than was reserved.
 
 GLM is priced at its pay-as-you-go list price even on the flat-fee Coding Plan,
 so it over-counts toward the caps on purpose.

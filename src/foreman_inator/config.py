@@ -454,6 +454,10 @@ class Config:
     #: before) or "cheapest" (the cheapest model of another family, one Opus review more
     #: when its verdict is low-confidence).
     reviewer_order: str = "configured"
+    #: #165: how hard the AI reviewer's model is asked to think on check 5: "low",
+    #: "medium" or "high". It is sent only to a model that takes an effort setting (one
+    #: on the Anthropic wire); lower it when a review is too slow or too dear.
+    reviewer_effort: str = "high"
     #: #45: bound on one dependency install (the step fails, and the ticket is flagged).
     install_timeout_seconds: float = 900.0
     #: #57: when an offline install (after a model edit) misses the package cache and the
@@ -669,10 +673,12 @@ def _validate(cfg: Config) -> None:
         raise ConfigError("split_large must be true or false")
     if not isinstance(cfg.pair_enabled, bool):
         raise ConfigError("pair_enabled must be true or false")
-    from foreman_inator.review.reviewer import REVIEWER_ORDERS
+    from foreman_inator.review.reviewer import REVIEWER_EFFORTS, REVIEWER_ORDERS
 
     if cfg.reviewer_order not in REVIEWER_ORDERS:
         raise ConfigError(f"reviewer_order must be one of {', '.join(REVIEWER_ORDERS)}")
+    if cfg.reviewer_effort not in REVIEWER_EFFORTS:
+        raise ConfigError(f"reviewer_effort must be one of {', '.join(REVIEWER_EFFORTS)}")
     for cap in fields(SpendCaps):
         if getattr(cfg.spend_caps, cap.name) < 0:
             raise ConfigError(f"spend_caps.{cap.name} must be >= 0")
@@ -1110,6 +1116,8 @@ def from_dict(data: Mapping[str, Any]) -> Config:
         kw["pair_enabled"] = _typed(data["pair_enabled"], bool, "pair_enabled")
     if "reviewer_order" in data:
         kw["reviewer_order"] = _typed(data["reviewer_order"], str, "reviewer_order")
+    if "reviewer_effort" in data:
+        kw["reviewer_effort"] = _typed(data["reviewer_effort"], str, "reviewer_effort")
     if "install_refill_cache" in data:
         kw["install_refill_cache"] = _typed(
             data["install_refill_cache"], bool, "install_refill_cache"
@@ -1241,6 +1249,7 @@ def to_dict(cfg: Config) -> dict[str, Any]:
     out["pair_enabled"] = cfg.pair_enabled
     out["split_timeout_seconds"] = cfg.split_timeout_seconds
     out["reviewer_order"] = cfg.reviewer_order
+    out["reviewer_effort"] = cfg.reviewer_effort
     out["install_timeout_seconds"] = cfg.install_timeout_seconds
     out["install_refill_cache"] = cfg.install_refill_cache
     out["attempt_budget_usd"] = cfg.attempt_budget_usd

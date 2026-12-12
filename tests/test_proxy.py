@@ -785,6 +785,198 @@ async def test_resends_are_capped_per_call(fake, spans):
     assert s.attributes["llm.resends"] == 2 and not s.status.is_ok
 
 
+# --------------------------------------------------------------------------- reviewer effort (#165)
+
+EFFORT_HEADER = "x-fman-effort"
+EFFORT_PARAM = "output_config"
+#: What ``review.reviewer.ProxyReviewModel`` asks for, besides the model and messages.
+REVIEW_CALL = {"max_tokens": 16_000, "temperature": 0, "stream": False}
+
+
+def opus_on_anthropic_wire() -> ModelEndpoint:
+    """Built directly: a model on the Anthropic wire. The proxy does not route on ``wire``
+    and translates nothing, so the reviewer's ``chat/completions`` call goes to
+    ``<base_url>/chat/completions`` like any other."""
+    return ModelEndpoint(
+        "opus-wire",
+        3,
+        "cloud",
+        "claude-opus-5-5",
+        "https://api.anthropic.com/v1",
+        "claude",
+        key_ref("anthropic"),
+        wire="anthropic",
+    )
+
+
+async def test_a_review_reaches_an_anthropic_wire_model_with_high_effort_and_its_max_tokens(
+    fake, spans
+):
+    """(1) A call that asks with the header: for a model on the Anthropic wire the proxy
+    carries the level in ``output_config.effort`` and changes nothing else. The same model
+    called without the header (a writer's call) gets its body as it came."""
+    opus = opus_on_anthropic_wire()
+    proxy = ModelProxy((opus,), transport=fake.transport)
+    body = chat("opus-wire", **REVIEW_CALL)
+    with proxy.context(review_id=9, attempt_id=4, label="review") as ctx:
+        path = ctx.base_url.removeprefix(proxy.url) + "/chat/completions"
+        async with client_for(proxy) as c:
+            r = await c.post(path, json=body, headers={EFFORT_HEADER: "high"})
+            assert r.status_code == 200 and r.content == fake.sent[-1]
+            r2 = await c.post(path, json=chat("opus-wire", **REVIEW_CALL))
+            assert r2.status_code == 200
+    review, writer = fake.requests
+    assert review.json["output_config"] == {"effort": "high"}
+    assert review.json["max_tokens"] == 16_000  # the larger output limit, passed on
+    assert {k: v for k, v in review.json.items() if k != EFFORT_PARAM} == writer.json
+    assert writer.json == {**body, "model": "claude-opus-5-5"}
+    assert EFFORT_PARAM not in writer.json  # no header asked for it
+    assert "x-fman-dropped-params" not in r.headers
+    for sent in fake.requests:  # between the client and the proxy; never the provider's
+        assert EFFORT_HEADER not in sent.headers
+    first, second = llm_spans(spans)
+    assert first.status.is_ok and second.status.is_ok
+    assert "llm.resends" not in first.attributes
+
+
+async def test_an_openai_wire_model_is_sent_no_effort_field_whatever_the_header_says(fake, spans):
+    """(2) No OpenAI-compatible provider is known to take the field, so a model on the
+    OpenAI wire gets the request exactly as it came."""
+    fake.queue_reply("ok", tokens=(120, 30))
+    proxy = make_proxy(fake)
+    async with client_for(proxy) as c:
+        r = await c.post(
+            "/v1/chat/completions",
+            json=chat("claude", **REVIEW_CALL),
+            headers={EFFORT_HEADER: "high"},
+        )
+    assert r.status_code == 200
+    (up,) = fake.requests
+    assert set(up.json) == {"model", "messages", "max_tokens", "temperature", "stream"}
+    assert EFFORT_HEADER not in up.headers
+
+
+@pytest.mark.parametrize("asked", ["max", "HIGH", ""])
+async def test_an_effort_level_the_api_does_not_have_is_ignored(fake, asked):
+    proxy = ModelProxy((opus_on_anthropic_wire(),), transport=fake.transport)
+    async with client_for(proxy) as c:
+        r = await c.post(
+            "/v1/chat/completions",
+            json=chat("opus-wire", **REVIEW_CALL),
+            headers={EFFORT_HEADER: asked},
+        )
+    assert r.status_code == 200 and EFFORT_PARAM not in fake.requests[0].json
+
+
+async def test_an_output_config_the_client_sent_itself_is_left_alone(fake):
+    proxy = ModelProxy((opus_on_anthropic_wire(),), transport=fake.transport)
+    body = chat("opus-wire", output_config={"effort": "low"}, max_tokens=100)
+    async with client_for(proxy) as c:
+        r = await c.post("/v1/chat/completions", json=body, headers={EFFORT_HEADER: "high"})
+    assert r.status_code == 200
+    assert fake.requests[0].json[EFFORT_PARAM] == {"effort": "low"}  # not overwritten
+
+
+EFFORT_REFUSED = [
+    # the provider names the proxy's own addition
+    {
+        "error": {
+            "message": "Unknown parameter: 'output_config'.",
+            "param": "output_config",
+            "type": "invalid_request_error",
+        }
+    },
+    # a provider that says nothing useful
+    {"error": {"message": "Invalid request.", "type": "invalid_request_error"}},
+]
+
+
+@pytest.mark.parametrize("error", EFFORT_REFUSED)
+async def test_a_provider_that_refuses_the_effort_field_still_gets_the_review_answered(
+    fake, spans, caplog, error
+):
+    """(2) A rejected field must not break reviews. Nothing of the client's is to blame
+    (the strict rule finds no parameter to drop), so the proxy's own addition comes off
+    and the call is sent once more; learned, like a refused parameter."""
+    opus = opus_on_anthropic_wire()
+    proxy = ModelProxy((opus,), transport=fake.transport)
+    fake.refuse_param(EFFORT_PARAM, times=None, body=error)
+    fake.queue_reply('{"verdict": "approve"}', tokens=(900, 40))
+    fake.queue_reply('{"verdict": "approve"}', tokens=(800, 30))
+    async with client_for(proxy) as c:
+        r = await c.post(
+            "/v1/chat/completions",
+            json=chat("opus-wire", **REVIEW_CALL),
+            headers={EFFORT_HEADER: "high"},
+        )
+        assert r.status_code == 200 and r.json()["choices"][0]["message"]["content"] == (
+            '{"verdict": "approve"}'
+        )
+        assert "x-fman-dropped-params" not in r.headers  # nothing of the client's went without
+        first, second = fake.requests
+        assert first.json[EFFORT_PARAM] == {"effort": "high"}
+        assert {k: v for k, v in first.json.items() if k != EFFORT_PARAM} == second.json
+        # learned: the next call sends no effort, in one request
+        r2 = await c.post(
+            "/v1/chat/completions",
+            json=chat("opus-wire", **REVIEW_CALL),
+            headers={EFFORT_HEADER: "high"},
+        )
+    assert r2.status_code == 200 and len(fake.requests) == 3
+    assert EFFORT_PARAM not in fake.requests[2].json
+    assert proxy.refused_params(opus) == {EFFORT_PARAM}
+    learned = [x for x in caplog.records if "refuses 'output_config'" in x.getMessage()]
+    assert len(learned) == 1  # one log line, the first time it is learned
+    s, s2 = llm_spans(spans)
+    assert s.attributes["llm.resends"] == 1 and s.status.is_ok
+    assert "llm.dropped_params" not in s.attributes
+    assert "llm.resends" not in s2.attributes
+
+
+async def test_a_review_near_a_spend_cap_is_not_refused_over_its_max_tokens(fake, spans, tmp_path):
+    """(4) The same 16,000-token request, against the real caps: over the cap as an
+    ordinary call, under it as a review, which is reserved 4,096 output tokens for."""
+    from foreman_inator.config import Config, SpendCaps
+    from foreman_inator.spend import Spend
+
+    opus = opus_on_anthropic_wire()
+    raw = json.dumps(chat("opus-wire", **REVIEW_CALL)).encode()
+    tokens_in = pricing.estimate_tokens(raw)
+    as_review = pricing.cost_usd(opus, tokens_in, pricing.REVIEW_OUT_TOKENS)
+    as_any_call = pricing.cost_usd(opus, tokens_in, 16_000)
+    assert pricing.REVIEW_OUT_TOKENS == 4_096 and as_review < as_any_call
+    store = Store(tmp_path / "db.sqlite")
+    store.migrate()
+    spend = Spend(
+        store,
+        Config(spend_caps=SpendCaps(daily_usd=(as_review + as_any_call) / 2, monthly_usd=50.0)),
+    )
+    estimates: list[tuple[str | None, float]] = []
+
+    def hook(ep, cost, ctx, *, phase):
+        if phase == "estimate":
+            estimates.append((ctx.label, cost))
+        return spend.hook(ep, cost, ctx, phase=phase)
+
+    proxy = ModelProxy((opus,), transport=fake.transport, spend_hook=hook, store=store)
+    headers = {"content-type": "application/json", EFFORT_HEADER: "high"}
+    async with client_for(proxy) as c:
+        refused = await c.post("/a/1/v1/chat/completions", content=raw, headers=headers)
+        assert refused.status_code == 429
+        assert refused.json()["error"]["code"] == "spend_cap_reached"
+        with proxy.context(review_id=9, attempt_id=4, label="review") as ctx:
+            r = await c.post(
+                ctx.base_url.removeprefix(proxy.url) + "/chat/completions",
+                content=raw,
+                headers=headers,
+            )
+    assert r.status_code == 200 and len(fake.requests) == 1  # only the review was sent
+    assert estimates[0][0] != "review" and estimates[0][1] == pytest.approx(as_any_call)
+    assert estimates[1] == ("review", pytest.approx(as_review))
+    assert spend._state.reservations == {}  # settled
+    store.close()
+
+
 # --------------------------------------------------------------------------- provider error text
 
 

@@ -366,6 +366,7 @@ class BackgroundSteps:
                 timeout=float(self.config.experiments.shadow_timeout_s),
                 cancel=self.shadow_lane.cancel,
                 rules_file=self._rules_file(t.repo),  # type: ignore[attr-defined]
+                effort=rv.reviewer_effort(self.config),  # production's, as live (#165)
                 **extra,
             )
         log.info(

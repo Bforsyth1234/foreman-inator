@@ -250,6 +250,38 @@ def test_low_confidence_cheap_verdict_triggers_exactly_one_opus_review():
     assert res.reason and "coverage unknown" in res.reason
 
 
+@pytest.mark.parametrize(
+    ("setting", "effort"), [(None, "high"), ("medium", "medium"), ("low", "low")]
+)
+def test_the_configs_effort_is_what_both_reviews_are_asked_for(setting, effort):
+    """#165: every review goes through here (live, shadow and replayed), so both get the
+    config's effort; unset, it is the default."""
+    cfg = Config(**({"reviewer_effort": setting} if setting else {}))
+    cheap = _outcome(reviewer="glm", nonvacuous=None, coverage=None)
+    strong = _outcome(reviewer="claude-opus", nonvacuous=None, coverage=None, cost=0.30)
+    fake = FakeReview(cheap, strong)
+    review_with_escalation(
+        fake, config=cfg, writer=cfg.model("qwen3.8-27b"), reviewer=cfg.model("glm"),
+        order="cheapest", attempt_id=7,
+    )  # fmt: skip
+    assert [c["effort"] for c in fake.calls] == [effort, effort]
+
+
+def test_an_effort_the_config_cannot_hold_is_refused():
+    assert R.reviewer_effort(Config(reviewer_effort="low")) == "low"
+
+    class Unset:  # anything that carries the setting, or does not
+        reviewer_effort = None
+
+    assert R.reviewer_effort(Unset()) == R.DEFAULT_REVIEWER_EFFORT == "high"
+
+    class Max:
+        reviewer_effort = "max"
+
+    with pytest.raises(ValueError, match="unknown reviewer effort"):
+        R.reviewer_effort(Max())
+
+
 def test_confident_cheap_verdict_is_not_escalated():
     cfg = Config()
     fake = FakeReview(_outcome())

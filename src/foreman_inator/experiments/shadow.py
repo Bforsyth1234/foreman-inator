@@ -266,6 +266,7 @@ def shadow_review(
     clock: Callable[[], float] = time.monotonic,
     precomputed: tuple[Any, Any, Any, Any] | None = None,
     rules_file: Any = None,
+    effort: str = rv.DEFAULT_REVIEWER_EFFORT,
 ) -> ShadowResult:
     """Review ``change`` with the challenger, store the row as ``shadow=1``, post nothing.
     Never raises ``Exception``; see the module docstring for every rule.
@@ -274,7 +275,8 @@ def shadow_review(
     passed through to ``review_change`` so the challenger only reads the diff (check 5);
     checks 1-4 are plain code, the same for every reviewer. ``rules_file``: the repo's
     configured rules file, the one the live review reads, so the challenger is judged
-    with production's rules."""
+    with production's rules. ``effort`` (#165): production's ``reviewer_effort``, so the
+    shadow review thinks exactly as hard as the live one."""
     t0 = clock()
     repo: str | None = None
     try:
@@ -295,7 +297,7 @@ def shadow_review(
             champion=champion,
             spend=spend,
         )
-        watched = _WatchedModel(model_client or rv.ProxyReviewModel())
+        watched = _WatchedModel(model_client or rv.ProxyReviewModel(effort=effort))
         kw: dict[str, Any] = dict(
             issue=issue,
             change=change,
@@ -416,7 +418,8 @@ def _preconditions(
     if champion is not None and champion.read_diff == "skipped":
         raise _Skip("no_model_step", f"the champion's {champion.verdict} came from checks 1-4")
     if spend is not None and challenger.is_cloud:
-        estimate = pricing.cost_usd(challenger, 20_000, rv.MODEL_MAX_TOKENS)
+        # What the caps reserve for a review's output (#165), not the 16,000 it may ask for.
+        estimate = pricing.cost_usd(challenger, 20_000, rv.NOMINAL_REVIEW_TOKENS_OUT)
         if not spend.allow(estimate, "experiments"):
             raise _Skip("experiments_budget", "the monthly experiments budget is spent")
 

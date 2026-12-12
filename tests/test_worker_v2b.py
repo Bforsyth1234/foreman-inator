@@ -28,6 +28,7 @@ from fakes.worker_env import (
 from foreman_inator.db.store import Store
 from foreman_inator.github.poller import CI_PERMISSION_WARNING
 from foreman_inator.metrics import queries as q
+from foreman_inator.review.reviewer import MODEL_MAX_TOKENS
 from foreman_inator.runner import sandbox as sb
 from foreman_inator.runner.sandbox import SeatbeltBackend
 from foreman_inator.tickets.lifecycle import clarify_cursor
@@ -519,7 +520,7 @@ def test_review_drops_its_verdict_if_a_conflict_moved_the_ticket(env: Env) -> No
     real = env.responder
 
     def responder(body):
-        if body.get("max_tokens") == 1_500:  # the reviewer's call
+        if body.get("max_tokens") == MODEL_MAX_TOKENS:  # the reviewer's call (#165: 16,000)
             env.store.set_column(env.ticket(n).id, "in_progress")  # as START_REBASE does
         return real(body)
 
