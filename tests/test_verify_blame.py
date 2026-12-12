@@ -536,6 +536,46 @@ def test_confirmation_counts_that_do_not_add_up_leave_the_failure(tmp_path, conf
     assert v.charged and v.notes
 
 
+def _long_xdist_confirm(passed: int, first: str = "") -> str:
+    """A confirmation log as the real one is: the xdist header at the top, then ``-rA``'s
+    line per passing test (far more than ``PARSE_TAIL_BYTES``), then the summary, which
+    under xdist never says "deselected"."""
+    listing = "".join(f"PASSED tests/test_many.py::test_number_{i:05d}_{'x' * 80}\n"
+                      for i in range(4000))  # fmt: skip
+    assert len(listing) > 1.5 * blame.PARSE_TAIL_BYTES
+    return (
+        "created: 16/16 workers\n16 workers [3145 items]\n\n"
+        "===== short test summary info =====\n"
+        f"{first}{listing}===== {passed} passed in 186.19s =====\n"
+    )
+
+
+def test_a_long_confirmation_log_under_xdist_still_clears_base_failures(tmp_path):
+    """Seen live (2026-12-12, attempts 209 and 211): every failure also failed at the base,
+    the confirmation passed, and the failure still stood ("0 deselected ... not the 3
+    expected"), because the xdist header was beyond the part of the log that was read."""
+    head = "16 workers [11 items]\n" + _summary([OLD], 10)
+    runs = FakeRuns(tmp_path, {"base": (1, _summary([OLD], 0)),
+                               "confirm": (0, _long_xdist_confirm(10))})  # fmt: skip
+    v = _judge(tmp_path, runs, FakeBase(tmp_path, ["tests/test_old.py"]), text=head)
+    assert v.cleared and not v.charged
+    assert v.set_aside == (SetAside(OLD, blame.AT_BASE),)
+    # the counts are still checked: one test too few is not cleared
+    runs = FakeRuns(tmp_path, {"base": (1, _summary([OLD], 0)),
+                               "confirm": (0, _long_xdist_confirm(9))})  # fmt: skip
+    v = _judge(tmp_path, runs, FakeBase(tmp_path, ["tests/test_old.py"]), text=head)
+    assert not v.cleared and "not the 10 expected" in v.notes[-1]
+
+
+def test_a_passed_line_early_in_a_long_confirmation_log_is_seen(tmp_path):
+    confirm = _long_xdist_confirm(11, first=f"PASSED {OLD}\n")
+    runs = FakeRuns(
+        tmp_path, {"base": (0, "===== 3 passed in 0.1s =====\n"), "confirm": (0, confirm)}
+    )
+    v = _judge(tmp_path, runs, FakeBase(tmp_path, ["tests/test_old.py"]))
+    assert v.cleared and v.set_aside == (SetAside(OLD, blame.ONCE),)
+
+
 @pytest.mark.parametrize("shown", [True, False])
 def test_failed_once_must_be_shown_passing_in_the_confirmation(tmp_path, shown):
     passed = f"PASSED {OLD}\n" if shown else ""
