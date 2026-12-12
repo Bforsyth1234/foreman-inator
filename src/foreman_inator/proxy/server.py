@@ -616,7 +616,7 @@ DROPPABLE_PARAMS: frozenset[str] = frozenset(
 #: https://docs.z.ai/api-reference/llm/chat-completion, read 2026-12-11). A client's own
 #: ``reasoning_effort`` is never dropped (see above); one the proxy added itself is, when
 #: the model refuses it: the call then runs as it would have without the setting.
-EFFORT_PARAM = "reasoning_effort"
+WRITER_EFFORT_PARAM = "reasoning_effort"
 #: Hard cap on resends per call (each one drops a different parameter).
 MAX_RESENDS = 2
 #: Structured error codes that mean "this parameter is not accepted" (OpenAI's wording).
@@ -1395,15 +1395,15 @@ class ModelProxy:
             rest == "chat/completions"
             and ep.reasoning_effort is not None
             and ctx.slot_key is not None  # a writer run or a chat: not router or review
-            and EFFORT_PARAM not in body
+            and WRITER_EFFORT_PARAM not in body
         ):
             # The model's configured effort (``ModelEndpoint.reasoning_effort``), on every
             # call of the run (the summary and title calls too). Forwarded only:
             # ``call.body`` (span, recording) keeps what the client sent. The Messages
             # route is passed through unchanged, so it never carries it.
-            body = {**body, EFFORT_PARAM: ep.reasoning_effort}
+            body = {**body, WRITER_EFFORT_PARAM: ep.reasoning_effort}
             raw = json.dumps(body, separators=(",", ":")).encode()
-            call.added = frozenset({EFFORT_PARAM})
+            call.added = frozenset({WRITER_EFFORT_PARAM})
         if use is not None and use.near and not call.compaction:
             # Near its attempt budget: the wrap-up notice goes after the conversation in
             # what is forwarded only; `call.body` (span, recording) keeps the client's.
@@ -1835,7 +1835,7 @@ class _Call:
         self.fallback_note: str | None = None  # decision 2: "local slot busy, used <model>"
         self.budget_notice = False  # the wrap-up notice was added upstream (budget_notice)
         self.compaction = False  # OpenCode's compaction (summary) call
-        self.added: frozenset[str] = frozenset()  # fields the proxy added (EFFORT_PARAM)
+        self.added: frozenset[str] = frozenset()  # fields the proxy added (WRITER_EFFORT_PARAM)
 
     def release_slot(self) -> None:
         """Give the local slot back (once). Safe to call when none is held."""
