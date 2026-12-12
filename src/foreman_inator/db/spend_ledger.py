@@ -143,6 +143,23 @@ class SpendLedgerMixin(StoreBase):
         row = self._one(sql, [*models, _ts(since), _ts(until)])
         return float(row["total"]) if row else 0.0
 
+    def plan_call_credits(
+        self, models: Sequence[str], *, since: datetime
+    ) -> list[tuple[datetime, float]]:
+        """#175: the ``models``' plan calls with ``created_at >= since``, both buckets,
+        oldest first, as ``(created_at, credits)`` (0 without an estimate): the ledger
+        behind ``plan_quota``'s 5-hour windows."""
+        if not models:
+            return []
+        marks = ", ".join("?" for _ in models)
+        rows = self.query(
+            "SELECT created_at, COALESCE(credits, 0.0) AS credits FROM spend_ledger"
+            f" WHERE plan = 1 AND model IN ({marks}) AND created_at >= ?"
+            " ORDER BY created_at, id",
+            [*models, _ts(since)],
+        )
+        return [(datetime.fromisoformat(r["created_at"]), float(r["credits"])) for r in rows]
+
     def spend_entries(
         self, *, since: datetime | None = None, until: datetime | None = None
     ) -> list[SpendEntry]:

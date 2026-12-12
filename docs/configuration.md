@@ -191,6 +191,7 @@ every model is one rung of the escalation ladder.
 | `reasoning_effort` | no | How hard the model reasons before it answers: one of `minimal`, `low`, `medium`, `high`, `xhigh`, `max`. Sent as `reasoning_effort` on this model's writer and chat calls on the OpenAI wire (a run's summary and title calls included); the router, the clarify check and the reviewer are not touched, and a model on the Anthropic wire never gets it. Unset: nothing is sent and the provider's default applies. Reasoning is billed as output, and on `glm-5.4` the default is `max` (z.ai's Coding Plan maps `minimal`/`low` to low, `medium`/`high` to high, `xhigh`/`max` to max), so `high` or `low` uses fewer credits. Less reasoning can cost quality: compare the first-try pass rate before and after, not only the credits. A model that refuses the field gets the call without it (logged once). Takes effect when the worker restarts. |
 | `max_output_tokens` | no | The most output tokens one writer model call on this model may use, reasoning included: a whole number from 1,000 to 1,000,000. Unset: OpenCode's default, 32,000. Raise it for a model that reasons at length: when the whole limit goes to reasoning, the reply comes back with no text and no file edit, and the attempt fails with "The attempt changed no files". It must not be above what the provider accepts for the model. It applies to writer attempts, not to chat sessions, the reviewer or the router. |
 | `plan_tier` | no | The GLM Coding Plan tier, `"lite"`, `"pro"` or `"max"` (needs `plan_usd_month`). Sets the credit limits per 5 hours and per week (Lite 2,000 / 10,000, Pro 12,000 / 60,000, Max 28,000 / 140,000). `fman status` shows the credits used, estimated locally from token counts (z.ai has no usage API). When z.ai answers a call with a quota error (HTTP 429, codes 1308–1321) the model is paused until the reset time it gives: its tickets wait (not a failed attempt, no escalation to Claude) and resume on their own. |
+| `plan_week_reset` | no | When the GLM Coding Plan's week resets, as z.ai's dashboard shows it: a weekday, a time and the UTC offset, for example `"Saturday 00:19 +08:00"` (needs `plan_usd_month`). With it the plan's weekly credits are counted from one reset to the next and `fman status` shows when the week ends; without it they cover the last 7 days. Every model on the subscription uses it: set it on one of them, or the same value on all (two different values are a config error). See "The plan's two windows" below. |
 
 Several models can share one subscription (for example `glm-small` at tier 1 and
 `glm` at tier 2 on the same z.ai plan). Models are on one subscription when they
@@ -207,6 +208,34 @@ calls of all its models added up, for example `glm-small, glm plan
 $12.60/month, not capped: 631 calls this month, $15.13 at list price`. If the
 models' fees or tiers in the file differ, the entry says so and shows the
 first model's fee; credits use the tier of the first model that has one.
+
+**The plan's two windows.** The credits are counted in the plan's own two
+windows, and `fman status` and the activity page show each with the time it
+resets, in the Mac's local time: `GLM credits (glm, lite, estimates): 30 of
+2,000 in the 5h window (resets 00:19 local), 130 of 10,000 this week (resets
+Sat 00:19 local)`. They stay estimates (z.ai has no usage API): calls made
+outside this worker, on the z.ai chat or another machine, are not seen.
+
+The 5-hour window opens at the plan's first call after the last one ended and
+closes 5 hours later. Between two windows the figure is 0 and the line says
+`none open`. The week runs from one weekly reset to the next once the plan has
+`plan_week_reset`; until then it is the last 7 days, and the line says
+`(rolling; set the reset time for the plan's own week)`.
+
+To read the weekly reset time off z.ai's dashboard, open the Coding Plan's
+usage page: the weekly limit is shown with the time it resets, in UTC+8. Copy
+that weekday and time with the offset `+08:00`, as in `"Saturday 00:19 +08:00"`,
+without converting it to your own time zone; the weekday is the one z.ai
+shows, which can differ from yours.
+
+Every model on the subscription shares the one week: set `plan_week_reset` on
+one of them, or the same value on all. Two values that are not the same
+moment are a config error (`"Wednesday 14:00 +08:00"` and `"Wed 14:00 +0800"`
+are the same moment). When a weekly quota error names a reset time more than
+five minutes from the setting, z.ai's time is used from then on and the
+worker logs the disagreement. A 5-hour quota error's reset time likewise
+ends the window that is open at that moment. Both are kept in the store, so
+they survive a restart.
 
 The defaults:
 

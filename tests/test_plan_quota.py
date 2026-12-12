@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import json
+import logging
+import os
+import time
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -12,10 +15,11 @@ import pytest
 
 from fakes.models import FakeModels
 from fakes.worker_env import Env, passing
-from foreman_inator.config import Config, ConfigError, SpendCaps, default_models
+from foreman_inator.config import Config, ConfigError, ModelEndpoint, SpendCaps, default_models
 from foreman_inator.config import from_dict as config_from_dict
 from foreman_inator.config import to_dict as config_to_dict
 from foreman_inator.db.store import Store
+from foreman_inator.plan_quota import ANCHOR_SLACK, week_anchor, week_window
 from foreman_inator.proxy import ModelProxy
 from foreman_inator.proxy.pricing import is_peak, plan_credits
 from foreman_inator.proxy.server import CallContext
@@ -130,9 +134,12 @@ class Clock:
 PLAN = replace(Config().model("glm"), plan_usd_month=18.0, plan_tier="lite")
 
 
-def plan_config() -> Config:
-    models = tuple(PLAN if m.name == "glm" else m for m in default_models())
-    return Config(spend_caps=SpendCaps(), models=models)
+def plan_config(*models: ModelEndpoint) -> Config:
+    """The default config with ``PLAN`` in place of ``glm`` and each of ``models`` added:
+    one that has a default's name replaces it, any other is one more model on its key."""
+    extra = {m.name: m for m in (PLAN, *models)}
+    kept = tuple(extra.pop(m.name, m) for m in default_models())
+    return Config(spend_caps=SpendCaps(), models=kept + tuple(extra.values()))
 
 
 @pytest.fixture
@@ -147,6 +154,27 @@ def store(tmp_path: Path, clock: Clock) -> Store:
     s.close()
 
 
+needs_tzset = pytest.mark.skipif(not hasattr(time, "tzset"), reason="needs time.tzset")
+
+
+@pytest.fixture
+def local_tz():
+    """Set the Mac's time zone for a test from a POSIX ``TZ`` string (``"EST5"`` is
+    UTC-5, ``"CST-8"`` UTC+8), and put the real one back afterwards."""
+    saved = os.environ.get("TZ")
+
+    def set_tz(name: str) -> None:
+        os.environ["TZ"] = name
+        time.tzset()
+
+    yield set_tz
+    if saved is None:
+        os.environ.pop("TZ", None)
+    else:
+        os.environ["TZ"] = saved
+    time.tzset()
+
+
 def ctx(attempt_id: int | None = None) -> CallContext:
     kind = "attempt" if attempt_id is not None else "none"
     return CallContext(kind=kind, attempt_id=attempt_id)  # type: ignore[arg-type]
@@ -159,9 +187,18 @@ def ticket_attempt(store: Store) -> tuple[int, int]:
     return t.id, store.add_attempt(t.id, model="glm", tier=2, trigger="first").id
 
 
-def test_status_line_shows_credits_against_the_plan_limits(store, clock):
+def call(store: Store, clock: Clock, model: ModelEndpoint, at: datetime, credits: float):
+    """A finished plan call on the ledger at ``at`` (the clock is left there)."""
+    clock.at = at
+    Spend(store, plan_config(model), tz="UTC").hook(
+        model, 0.5, ctx(), phase="actual", credits=credits
+    )
+
+
+def test_status_line_shows_credits_against_the_plan_limits(store, clock, local_tz):
+    local_tz("UTC")
     spend = Spend(store, plan_config(), tz="UTC")
-    clock.at = NOW - timedelta(days=2)  # in the week, not in the last 5 h
+    clock.at = NOW - timedelta(days=2)  # in the week, not in the 5h window
     spend.hook(PLAN, 0.5, ctx(), phase="actual", credits=100.0)
     clock.at = NOW - timedelta(hours=1)
     spend.hook(PLAN, 0.2, ctx(), phase="actual", credits=20.0)
@@ -170,9 +207,14 @@ def test_status_line_shows_credits_against_the_plan_limits(store, clock):
     (c,) = spend.summary().credits
     assert (c.used_5h, c.limit_5h, c.used_week, c.limit_week) == (30.0, 2_000, 130.0, 10_000)
     line = spend.summary().status_line()
-    assert "GLM credits (glm, lite, estimates): 30 of 2,000 in the last 5h" in line
-    assert "130 of 10,000 this week" in line
-    assert "starts at first use" in line and "at purchase" in line
+    assert (
+        "GLM credits (glm, lite, estimates): 30 of 2,000 in the 5h window (resets 11:00 local)"
+        in line
+    )
+    assert (
+        "130 of 10,000 in the last 7 days (rolling; set the reset time for the plan's own week)"
+        in line
+    )
 
 
 @pytest.fixture
