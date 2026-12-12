@@ -7,6 +7,7 @@ import logging
 import secrets
 import threading
 import time
+from dataclasses import replace
 from pathlib import Path
 
 import httpx
@@ -941,3 +942,68 @@ async def test_opencode_2_5s_output_cap_also_goes_as_max_tokens(fake, spans):
         await c.post("/a/42/v1/chat/completions", json=chat(max_tokens=100))
         assert "max_completion_tokens" not in fake.requests[-1].json
         assert fake.requests[-1].json["max_tokens"] == 100
+
+
+# --------------------------------------------------------------------------- reasoning effort
+
+
+def _with_effort(effort: str = "high") -> tuple[ModelEndpoint, ...]:
+    return tuple(replace(m, reasoning_effort=effort) if m.name == "claude" else m for m in MODELS)
+
+
+async def test_a_models_reasoning_effort_goes_on_its_writer_and_chat_calls(fake, spans):
+    """#187: reasoning is billed as output and glm-5.4 defaults to ``max``. A model's
+    configured ``reasoning_effort`` is added to what is forwarded for a writer run."""
+    proxy = ModelProxy(_with_effort(), transport=fake.transport)
+    async with client_for(proxy) as c:
+        fake.queue_reply("ok", tokens=(5, 2))
+        r = await c.post("/a/42/v1/chat/completions", json=chat("claude"))
+        assert r.status_code == 200
+        assert fake.requests[-1].json["reasoning_effort"] == "high"
+        # what the client itself asked for wins
+        fake.queue_reply("ok", tokens=(5, 2))
+        await c.post("/a/42/v1/chat/completions", json=chat("claude", reasoning_effort="low"))
+        assert fake.requests[-1].json["reasoning_effort"] == "low"
+        # a model without the setting gets nothing new
+        fake.queue_reply("ok", tokens=(5, 2))
+        await c.post("/a/42/v1/chat/completions", json=chat("qwen-small"))
+        assert "reasoning_effort" not in fake.requests[-1].json
+    (first, *_rest) = llm_spans(spans)
+    assert "reasoning_effort" not in first.attributes.get("input.value", "")  # the client's body
+
+
+async def test_router_review_and_other_one_shot_calls_never_get_the_effort(fake):
+    proxy = ModelProxy(_with_effort(), transport=fake.transport)
+    async with client_for(proxy) as c:
+        fake.queue_reply("ok", tokens=(5, 2))
+        r = await c.post("/v1/chat/completions", json=chat("claude"))  # no attempt context
+        assert r.status_code == 200 and "reasoning_effort" not in fake.requests[-1].json
+        with proxy.context(attempt_id=42, review_id=7, label="review") as ctx:
+            fake.queue_reply("ok", tokens=(5, 2))
+            r = await c.post(f"{ctx.base_url}/chat/completions", json=chat("claude"))
+            assert r.status_code == 200 and "reasoning_effort" not in fake.requests[-1].json
+
+
+async def test_a_model_that_refuses_the_effort_still_gets_the_call(fake, caplog):
+    """The proxy added the field, so it may drop it (a client's own is never dropped)."""
+    refusal = {"error": {"message": "Unsupported parameter: 'reasoning_effort' is not supported."}}
+    fake.refuse_param("reasoning_effort", times=None, body=refusal)
+    proxy = ModelProxy(_with_effort(), transport=fake.transport)
+    async with client_for(proxy) as c:
+        r = await c.post("/a/42/v1/chat/completions", json=chat("claude"))
+        assert r.status_code == 200
+        first, second = fake.requests
+        assert first.json["reasoning_effort"] == "high" and "reasoning_effort" not in second.json
+        r2 = await c.post("/a/42/v1/chat/completions", json=chat("claude"))  # dropped up front
+        assert r2.status_code == 200 and len(fake.requests) == 3
+        assert "reasoning_effort" not in fake.requests[2].json
+    assert len([x for x in caplog.records if "refuses 'reasoning_effort'" in x.getMessage()]) == 1
+
+
+async def test_a_clients_own_refused_effort_is_not_dropped(fake):
+    refusal = {"error": {"message": "Unsupported parameter: 'reasoning_effort' is not supported."}}
+    fake.refuse_param("reasoning_effort", times=None, body=refusal)
+    proxy = make_proxy(fake)  # no model sets it: the client sent it
+    async with client_for(proxy) as c:
+        r = await c.post("/a/42/v1/chat/completions", json=chat("claude", reasoning_effort="high"))
+    assert r.status_code == 400 and len(fake.requests) == 1

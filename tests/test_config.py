@@ -667,3 +667,23 @@ def test_plan_account_is_the_key_ref_else_the_base_url() -> None:
     assert config.same_plan(keyless, replace(other, api_key_ref=None, base_url=glm.base_url))
     assert not config.same_plan(keyless, replace(other, api_key_ref=None))
     assert plan_quota.account_of is config.plan_account  # credits and pauses: the same rule
+
+
+def test_a_models_reasoning_effort_is_read_checked_and_written_back() -> None:
+    """#187: optional per model; unset stays unset (nothing is sent, nothing is written)."""
+    from foreman_inator.config import REASONING_EFFORTS, from_dict, to_dict
+
+    def cfg(**extra):
+        data = to_dict(Config())
+        data["models"][0].update(extra)
+        return from_dict(data)
+
+    assert cfg().models[0].reasoning_effort is None
+    assert "reasoning_effort" not in to_dict(cfg())["models"][0]
+    for name in REASONING_EFFORTS:
+        got = cfg(reasoning_effort=name)
+        assert got.models[0].reasoning_effort == name
+        assert to_dict(got)["models"][0]["reasoning_effort"] == name
+    for bad in ("extreme", "", 3):
+        with pytest.raises(ConfigError):
+            cfg(reasoning_effort=bad)
