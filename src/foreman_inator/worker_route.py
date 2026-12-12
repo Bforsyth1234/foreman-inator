@@ -82,6 +82,22 @@ issue's comments once and then:
 Nothing creates a sub-issue or applies a label. A ticket whose flag is cleared later
 runs on its stored tier 3 route.
 
+Planning before the first attempt (#164)
+----------------------------------------
+When the router's own pick is tier 1 or 2 (``plan.eligible``: never a ``tier:N`` label,
+never a router fallback; tier 3 is the split's case above) and ``plan.skip_reason``
+finds no reason not to (``plan_first_attempt`` off, a ticket in an ``ab:pair``, no tier 3
+model, or a cloud tier 3 model on a repo that may not use cloud models:
+``plan_cloud_allowed(repo)``, default True), the route job makes one tier 3 call
+(``plan.write``: the issue's title and body in, a short plan out, through the proxy
+inside the spend caps) before the routing transaction. A ``Plan`` is stored there in the
+``plan:<ticket>`` cursor, with ``; plan written by <model>`` on the ``route_reason``,
+and ``prompt.build_writer_prompt`` shows it to the writer in a BEGIN/END section on
+every attempt. A ``Skipped`` (the call failed, was refused or came back unusable) is
+logged and the ticket starts as it would have without a plan, with the reason on
+``route_reason``. A ``tier:N`` label that re-routes a ticket before its first attempt
+clears a stored plan: that route is explicit.
+
 ab:pair side B (#16)
 --------------------
 Side B of a pair (``ticket.pair_side == 'b'``) is never routed, clarified or split on
@@ -129,8 +145,8 @@ from foreman_inator.locks import flag_kind
 from foreman_inator.routing import classifier, explore, knn
 from foreman_inator.routing import profile as prof
 from foreman_inator.routing.escalation import DEFAULT_LIMITS, Limits, with_cloud
-from foreman_inator.tickets import clarify, decompose, lifecycle
-from foreman_inator.tickets.lifecycle import clarify_cursor, clarify_qa_cursor
+from foreman_inator.tickets import clarify, decompose, lifecycle, plan
+from foreman_inator.tickets.lifecycle import clarify_cursor, clarify_qa_cursor, plan_cursor
 
 if TYPE_CHECKING:
     from foreman_inator.worker_queue import Job
@@ -142,6 +158,8 @@ CLARIFY_DONE = ("clear", "resumed")
 #: #50: module default for the ``split_large`` / ``split_timeout_seconds`` config keys.
 DEFAULT_SPLIT_LARGE = decompose.DEFAULT_ENABLED
 DEFAULT_SPLIT_TIMEOUT = decompose.DEFAULT_TIMEOUT
+#: #164: module default for the ``plan_first_attempt`` config key.
+DEFAULT_PLAN = plan.DEFAULT_ENABLED
 #: #51: the ``poll_cursors`` row holding a ticket's (profile-shifted) start tier.
 START_CURSOR_PREFIX = "start:"
 #: #16: what side B's ``route_reason`` starts with (the rest is side A's).
@@ -169,6 +187,8 @@ class RouteSteps:
     #: #50/#49: ``repo -> bool``, False for a local-only repo (its issue is never sent to
     #: a cloud splitter). None: every repo may (the wiring step passes the #49 check).
     split_cloud_allowed: Callable[[str], bool] | None = None
+    #: #164: the same check for the plan call before a tier 1/2 ticket's first attempt.
+    plan_cloud_allowed: Callable[[str], bool] | None = None
 
     # ------------------------------------------------------------------ clarify (#44)
 
@@ -297,8 +317,12 @@ class RouteSteps:
         )
         reason = r.reason + prof.shift_reason(p, r.tier, start)
         flag: str | None = None
+        plan_text: str | None = None
         if override is None and decompose.eligible(r):
             flag, note = self._split(t, r, p)
+            reason += note
+        elif override is None and plan.eligible(r):
+            plan_text, note = self._plan(t)
             reason += note
         ex = explore.should_explore(
             t.id,
@@ -314,18 +338,25 @@ class RouteSteps:
             cur = self.store.update_ticket(t.id, routed_tier=r.tier, route_reason=reason)
             self.store.set_cursor(t.repo, explore.encode(ex), explore.explore_cursor(t.id))
             self.store.set_cursor(t.repo, str(start), start_cursor(t.id))
+            plan_key = plan_cursor(t.id)
+            if plan_text is not None:
+                self.store.set_cursor(t.repo, plan_text, plan_key)
+            elif override is not None and self.store.get_cursor(t.repo, plan_key):
+                # #164: a ``tier:N`` route is explicit; drop the plan an earlier route stored.
+                self.store.set_cursor(t.repo, "", plan_key)
             if flag is not None:
                 cur = self.store.flag_ticket(t.id, flag)
         if flag is not None:
             log.info("ticket %d: split proposed on the issue; flagged, not worked", t.id)
             return cur
         log.info(
-            "ticket %d: routed to tier %d (%s)%s%s",
+            "ticket %d: routed to tier %d (%s)%s%s%s",
             t.id,
             r.tier,
             r.source,
             f"; profile {p.writer} starts on tier {start}" if start != r.tier else "",
             "; exploring one tier lower" if ex else "",
+            "; plan written" if plan_text is not None else "",
         )
         return cur
 
@@ -428,8 +459,46 @@ class RouteSteps:
             return None, f"; split fallback: proposal not posted ({type(exc).__name__})"
         return decompose.flag_reason(result), ""
 
+    # ------------------------------------------------------------------ plan (#164)
+
+    def _plan(self, t: Ticket) -> tuple[str | None, str]:
+        """For a ticket the router itself sent to tier 1 or 2: ``(plan text, note for
+        route_reason)``. ``(None, ...)`` when no plan was written; never raises, and the
+        ticket then starts as it would have without one (see the module docstring)."""
+        skip = plan.skip_reason(
+            repo=t.repo,
+            models=self.config,
+            enabled=bool(getattr(self.config, "plan_first_attempt", DEFAULT_PLAN)),
+            paired=getattr(t, "pair_side", None) is not None,
+            cloud_allowed=self._plan_cloud_allowed,
+        )
+        if skip is not None:
+            log.info("ticket %d: not planning: %s", t.id, skip)
+            return None, "" if skip == "planning is off" else f"; no plan: {skip}"
+        with self._trace(t):  # type: ignore[attr-defined]
+            result = plan.write(
+                t,
+                config=self.config,
+                proxy=self.proxy,
+                cloud_allowed=self._plan_cloud_allowed,
+                timeout=plan.DEFAULT_TIMEOUT,
+                watch=self.ollama_watch,  # type: ignore[attr-defined]
+                cold_load_allowance=float(self.config.cold_load_timeout_seconds),
+                attempt_budget_usd=self.config.attempt_budget_usd,
+                max_input_tokens_cloud=self.config.attempt_max_input_tokens_cloud,
+                max_input_tokens_local=self.config.attempt_max_input_tokens_local,
+            )
+        if isinstance(result, plan.Skipped):
+            log.warning("ticket %d: %s", t.id, result.reason)
+            return None, f"; {result.reason}"
+        return result.text, f"; plan written by {result.planner}"
+
     def _cloud_allowed(self, repo: str) -> bool:
         check = self.split_cloud_allowed
+        return True if check is None else bool(check(repo))
+
+    def _plan_cloud_allowed(self, repo: str) -> bool:
+        check = self.plan_cloud_allowed
         return True if check is None else bool(check(repo))
 
     def _knn_route(self, t: Ticket) -> routing.Route | None:

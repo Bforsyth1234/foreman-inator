@@ -22,6 +22,7 @@ Layout (every key optional; missing keys take the defaults below)::
     writer_timeout_seconds = 1200  # one writer session; raise it for large repos
     sandbox = "on"       # on | off: model-written code runs under sandbox-exec (#40)
     clarify = true       # ask on a vague issue before working on it (#44)
+    plan_first_attempt = true  # a tier 3 model plans a small issue before its first attempt (#164)
     embedding_model = "embeddinggemma"   # kNN router (#23); local, never a writer rung
     # classifier_model = "inkling-2-mini"  # local model that only sorts issues (never a rung)
     knn_threshold = 50   # accepted tickets before the kNN start rule replaces the rules
@@ -514,6 +515,8 @@ class Config:
     chat_turn_budget_usd: float | None = None
     chat_idle_minutes: float = 30.0  # an idle session ends (worktree kept) after this
     chat_max_sessions: int = 1  # open chat sessions at once
+    #: #164: a tier 3 model writes a short plan before a tier 1/2 ticket's first attempt.
+    plan_first_attempt: bool = True
 
     def attempt_budget_for(self, model: str | None) -> float:
         """The per-attempt USD budget of an attempt on ``model`` (a ``[[models]]`` entry
@@ -636,6 +639,8 @@ def _validate(cfg: Config) -> None:
         raise ConfigError("split_large must be true or false")
     if not isinstance(cfg.pair_enabled, bool):
         raise ConfigError("pair_enabled must be true or false")
+    if not isinstance(cfg.plan_first_attempt, bool):
+        raise ConfigError("plan_first_attempt must be true or false")
     from foreman_inator.review.reviewer import REVIEWER_ORDERS
 
     if cfg.reviewer_order not in REVIEWER_ORDERS:
@@ -1047,6 +1052,8 @@ def from_dict(data: Mapping[str, Any]) -> Config:
         kw["split_large"] = _typed(data["split_large"], bool, "split_large")
     if "pair_enabled" in data:
         kw["pair_enabled"] = _typed(data["pair_enabled"], bool, "pair_enabled")
+    if "plan_first_attempt" in data:
+        kw["plan_first_attempt"] = _typed(data["plan_first_attempt"], bool, "plan_first_attempt")
     if "reviewer_order" in data:
         kw["reviewer_order"] = _typed(data["reviewer_order"], str, "reviewer_order")
     if "install_refill_cache" in data:
@@ -1190,6 +1197,7 @@ def to_dict(cfg: Config) -> dict[str, Any]:
         out["chat_turn_budget_usd"] = cfg.chat_turn_budget_usd
     out["chat_idle_minutes"] = cfg.chat_idle_minutes
     out["chat_max_sessions"] = cfg.chat_max_sessions
+    out["plan_first_attempt"] = cfg.plan_first_attempt
     for key in _LEARNING_TYPES:
         if getattr(cfg, key) is not None:
             out[key] = getattr(cfg, key)

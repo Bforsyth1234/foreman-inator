@@ -64,7 +64,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from fde_kit.prompts import PromptRef, load_prompt
 
 from foreman_inator.db.store import KICKBACK_BY, TAGS, Attempt, Kickback, Review, Store, Ticket
-from foreman_inator.tickets.lifecycle import clarify_qa_cursor, split_kickback_note
+from foreman_inator.tickets.lifecycle import clarify_qa_cursor, plan_cursor, split_kickback_note
 
 if TYPE_CHECKING:  # conventions imports this module's bounding helpers
     from foreman_inator.github.client import Comment
@@ -83,6 +83,7 @@ FAILURE_OUTPUT_BUDGET = 4_000  # the tail is kept: the end of a test run says wh
 NOTE_BUDGET = 2_000  # per note
 NOTES_TOTAL_BUDGET = 6_000  # all notes; the newest are kept
 CLARIFICATION_BUDGET = 10_100  # the Q&A text (#44; ``clarify.QA_BUDGET`` plus room)
+PLAN_BUDGET = 6_000  # the plan written before the first attempt (#164, ``tickets/plan.py``)
 LINE_COMMENTS_BUDGET = 6_000  # a review's line comments (#42), the first ones kept
 ISSUE_COMMENT_BUDGET = 2_000  # per issue comment (#25 / todo #48)
 ISSUE_COMMENTS_BUDGET = 6_000  # all issue comments; the newest are kept
@@ -262,6 +263,7 @@ def build_writer_prompt(
     template: PromptRef | None = None,
     conflicted_files: Sequence[str] = (),
     clarification: str | None = None,
+    plan: str | None = None,
     issue_comments: str | None = None,
     images: str | None = None,
     earlier_change: EarlierChange | None = None,
@@ -277,6 +279,10 @@ def build_writer_prompt(
     ``conflicted_files`` is ``Replay.conflicted`` for a ``rebase`` attempt (#43).
     ``clarification`` is the Q&A text of the worker's clarifying questions (#44,
     ``clarify.answered``), shown right after the issue on every attempt.
+    ``plan`` is the plan a tier 3 model wrote before the first attempt (#164, the
+    ``plan_cursor`` text), shown after the clarification on every attempt. It is a
+    model's text about an untrusted issue: defused, and never part of the trusted head
+    or tail (``trusted_parts``).
     ``issue_comments`` is ``issue_comments_text``'s result (#25, todo #48): the allowed
     users' comments, already clipped to ``ISSUE_COMMENTS_BUDGET``; it goes after the
     issue body inside the issue fence, defused.
@@ -315,6 +321,9 @@ def build_writer_prompt(
                 clarification=defuse(clip_head(clarification.strip(), CLARIFICATION_BUDGET))
             )
         )
+    # A template recorded (or written) before #164 has no plan section: then none is shown.
+    if plan and plan.strip() and "plan" in s:
+        blocks.append(s["plan"].substitute(plan=defuse(clip_head(plan.strip(), PLAN_BUDGET))))
     if isinstance(conventions, str):
         if conventions.strip():
             blocks.append(
@@ -729,7 +738,8 @@ def writer_prompt_for(
 ) -> WriterPrompt:
     """Caller-side convenience for the worker (#14): read everything, then build.
     ``conflicted_files``: ``Replay.conflicted`` for a ``rebase`` attempt (#43). The
-    clarification Q&A (#44) is read from the store's ``clarify-qa:<ticket>`` cursor.
+    clarification Q&A (#44) is read from the store's ``clarify-qa:<ticket>`` cursor, and
+    the plan (#164) from its ``plan:<ticket>`` cursor.
     ``rules_file`` is the repo's configured rules file (#38); ``global_rules`` overrides
     ``paths.rules_path()`` (tests). ``issue_comments``: ``fetch_issue_comments`` (#25).
     ``images``: ``images.images_text``, or for a replay ``images.stored_text`` (#78)."""
@@ -744,6 +754,7 @@ def writer_prompt_for(
         conventions=conv,
         conflicted_files=conflicted_files,
         clarification=store.get_cursor(ticket.repo, clarify_qa_cursor(ticket.id)),
+        plan=store.get_cursor(ticket.repo, plan_cursor(ticket.id)),
         issue_comments=issue_comments,
         images=images,
     )
