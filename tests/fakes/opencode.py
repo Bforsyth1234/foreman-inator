@@ -127,8 +127,8 @@ def hang() -> dict[str, Any]:
     return {"op": "hang"}
 
 
-def fail(message: str = "model error") -> dict[str, Any]:
-    return {"op": "fail", "message": message}
+def fail(message: str = "model error", kind: str = "provider.error") -> dict[str, Any]:
+    return {"op": "fail", "message": message, "kind": kind}
 
 
 def crash(code: int = 3) -> dict[str, Any]:
@@ -542,7 +542,7 @@ class FakeOpenCodeServer:
                 while True:
                     time.sleep(3600)
         elif op == "fail":
-            return {"type": "provider.error", "message": step["message"]}
+            return {"type": step.get("kind", "provider.error"), "message": step["message"]}
         elif op == "crash":
             os._exit(int(step.get("code", 3)))
         elif op == "spawn_child":

@@ -911,6 +911,23 @@ def test_a_failed_compaction_is_reported_as_such(tmp_path: Path, worktree):
     assert not run(plain, worktree).compaction_failed
 
 
+def test_a_reply_that_never_arrived_is_reported_as_a_provider_stall(tmp_path: Path, worktree):
+    """Seen live on 2.5 with GLM (attempts 195, 197): the reply stalled, OpenCode gave up
+    and failed the session with ``provider.transport``. The result says so, so the worker
+    sets the attempt aside; any other provider error is still the attempt's failure."""
+    message = "Timed out waiting for response data"
+    for n, kind in enumerate(sorted(oc.PROVIDER_STALLS)):
+        fake = FakeOpenCode(tmp_path / f"oc{n}", Script([read("app.py"), fail(message, kind)]))
+        result = run(fake, worktree)
+        assert result.status == "errored" and result.provider_stalled
+        assert result.error == f"{kind}: {message}"
+    for n, kind in enumerate(["provider.error", "provider.quota", "provider.auth"]):
+        fake = FakeOpenCode(tmp_path / f"other{n}", Script([fail(message, kind)]))
+        result = run(fake, worktree)
+        assert result.status == "errored" and not result.provider_stalled
+    assert not run(FakeOpenCode(tmp_path / "ok", Script([say("hi")])), worktree).provider_stalled
+
+
 def test_a_compaction_keeps_the_writers_own_final_text(tmp_path: Path, worktree):
     fake = FakeOpenCode(tmp_path / "oc", Script([read("app.py"), compact(), say("Done it.")]))
     result = run(fake, worktree)

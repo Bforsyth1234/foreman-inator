@@ -396,6 +396,25 @@ def test_a_forbidden_tool_call_sets_the_attempt_aside(env: Env) -> None:
     assert att.outcome == "superseded" and env.ticket(n).flag_reason is None
 
 
+def test_a_provider_timeout_is_rerun_on_the_same_model_not_counted(env: Env) -> None:
+    """Seen live on OpenCode 2.5 (tickets 56, 57): GLM's reply stalled, the session failed
+    with ``provider.transport`` and the attempt "failed its checks (0 files)", using up
+    a retry round. It is now set aside and re-run on the same model; a plain model error
+    still fails the attempt."""
+    n = env.label()
+    env.once(Script([fail("Timed out waiting for response data", "provider.transport")]))
+    (first,) = env.attempts(n)
+    assert first.outcome == "superseded" and first.verify_output_path is None
+    assert env.ticket(n).flag_reason is None
+    env.once(Script([edit("status.txt", "pass\n"), say("Done.")]))
+    first, second = env.attempts(n)
+    assert (second.tier, second.model, second.trigger) == (first.tier, first.model, "first")
+    assert second.outcome is None and env.ticket(n).column == "testing"
+    m = env.label("Another feature")
+    env.once(Script([fail("upstream model error")]))
+    assert [a.outcome for a in env.attempts(m)] == ["failed_checks"]
+
+
 def test_a_removal_that_finished_before_the_abort_still_sets_the_attempt_aside(
     env: Env,
 ) -> None:
