@@ -515,7 +515,14 @@ def test_a_slow_router_model_times_out_and_the_classifier_sizes_the_issue(fake, 
     finally:
         rig.close()
     assert (r.tier, r.classifier) == (1, INKLING.name)
-    assert "router model glm failed (timed out after 0.3s)" in r.reason
+    # The router's own timeout gave the sizing call up. Which of its two messages says
+    # so is a race, both being set to ``timeout``: httpx's read timeout in the request
+    # thread and the wall-clock deadline beside it. ``test_routing_rules`` allows both
+    # for the classifier's call too.
+    assert any(
+        f"router model glm failed (timed out {how})" in r.reason
+        for how in ("after 0.3s", "(ReadTimeout)")
+    )
     assert elapsed < 2.5  # gave up at the timeout; margin for a loaded (parallel) run
 
 
