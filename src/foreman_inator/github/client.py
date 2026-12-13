@@ -736,9 +736,7 @@ class GitHubClient:
         )
         return issue_from_json(data)
 
-    def open_issue(
-        self, repo: str, title: str, body: str, *, labels: Sequence[str] = ()
-    ) -> Issue:
+    def open_issue(self, repo: str, title: str, body: str, *, labels: Sequence[str] = ()) -> Issue:
         """Create an issue (#177: the sub-issues of an accepted split). A 403 means the App
         lacks the ``issues: write`` permission."""
         o, r = _split(repo)

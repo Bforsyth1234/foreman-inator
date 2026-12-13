@@ -781,8 +781,7 @@ def failed_comment(created: Sequence[int], missing: Sequence[int], why: str) -> 
         "foreman-inator could not create the sub-issues of this issue's accepted split "
         f"because {why}.",
         "",
-        f"Created: {_listed(f'#{n}' for n in created) or 'none'}. Not created: "
-        f"{_parts(missing)}.",
+        f"Created: {_listed(f'#{n}' for n in created) or 'none'}. Not created: {_parts(missing)}.",
         "",
         "Create the missing ones yourself from the proposal above and add the `agent` "
         "label to each: each one then runs as its own ticket. Labels the bot applies "

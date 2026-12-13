@@ -488,9 +488,7 @@ class FakeGitHub:
             self._close(item, self._bot, reason)
         return self._issue_dc(item)
 
-    def open_issue(
-        self, repo: str, title: str, body: str, *, labels: Sequence[str] = ()
-    ) -> Issue:
+    def open_issue(self, repo: str, title: str, body: str, *, labels: Sequence[str] = ()) -> Issue:
         """#177: the App creates an issue. Checked before anything is written, so a denied
         App creates nothing. Labels set at creation are the bot's own ``labeled`` events."""
         self._require("issues", "open_issue")
