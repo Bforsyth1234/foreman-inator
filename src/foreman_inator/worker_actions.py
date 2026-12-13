@@ -407,6 +407,7 @@ class ActionHandlers:
                 self.store,
                 t.id,
                 attempt_budget_usd=getattr(self.config, "attempt_budget_for", None),
+                models=self.config.models,  # #172: prices the plan calls
             )
             if res.posted:
                 log.info("ticket %d: summary comment posted", t.id)

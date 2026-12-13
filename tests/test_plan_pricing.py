@@ -2,7 +2,7 @@
 of its subscription's monthly fee over every credit the plan used that calendar month
 (the amortised cost), read against the plan's allowance rate (the fee over the month's
 credit allowance). A metered call costs what it cost; a plan call without recorded
-credits keeps its list price. Nothing displays these figures yet."""
+credits keeps its list price. The summary comment shows these figures (#172)."""
 
 from __future__ import annotations
 

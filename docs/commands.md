@@ -139,9 +139,13 @@ credits (plan) · $0.85 at list price`. An attempt with both kinds of call shows
 `$0.05 paid · 165 credits (plan, $0.85 at list price)`. Plan calls recorded
 before credits were estimated show `credits not recorded (plan)`, and `165+
 credits` when only some have none. The same wording is used on `/activity`, the
-metrics page's latest closed tickets, the trace view, the PR body ("This
-attempt", "Total spend on this ticket", the review cost and the attempt history)
-and the summary comment on the issue.
+metrics page's latest closed tickets, the trace view and the PR body ("This
+attempt", "Total spend on this ticket", the review cost and the attempt
+history). The summary comment on the issue is the exception: its cost is what
+the ticket really cost, with plan calls at their credits' share of the plan's
+monthly fee (an estimate, over every credit the plan used that month) and the
+list price kept for reference: `cost $5.18, 150 credits (plan, estimated),
+$1.58 at list price`.
 
 | Option | Meaning |
 | --- | --- |
