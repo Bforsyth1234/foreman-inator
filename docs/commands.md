@@ -134,18 +134,25 @@ that can never be met shows as `FLAGGED: dependency: ...` (see
 An attempt's cost is in dollars for pay-per-token models (`$0.63 of $1.50`,
 against `attempt_budget_usd`). An attempt on a flat-fee plan (a model with
 `plan_usd_month`, such as GLM on the Coding Plan) costs nothing extra, so it
-shows the plan credits it used and its list price for reference only: `165
-credits (plan) · $0.85 at list price`. An attempt with both kinds of call shows
-`$0.05 paid · 165 credits (plan, $0.85 at list price)`. Plan calls recorded
-before credits were estimated show `credits not recorded (plan)`, and `165+
-credits` when only some have none. The same wording is used on `/activity`, the
-metrics page's latest closed tickets, the trace view and the PR body ("This
-attempt", "Total spend on this ticket", the review cost and the attempt
-history). The summary comment on the issue is the exception: its cost is what
-the ticket really cost, with plan calls at their credits' share of the plan's
-monthly fee (an estimate, over every credit the plan used that month) and the
-list price kept for reference: `cost $5.18, 150 credits (plan, estimated),
-$1.58 at list price`.
+shows the plan credits it used (an estimate), what they cost and its list
+price for reference only: `165 credits (plan, estimated) · $0.14 amortised so
+far · $0.85 at list price`. The amortised figure is the calls' share of the
+plan's monthly fee: the fee spread over every credit the plan used in the
+calls' calendar month. While that month runs it is spread over the credits
+used so far (hence "so far": it falls as the plan uses more); once the month
+is over the figure is final. An attempt with both kinds of call shows `$0.05
+paid · 165 credits (plan, estimated) · $0.14 amortised so far · $0.85 at list
+price`. Plan calls recorded before credits were estimated cannot be priced,
+so an attempt with any shows no amortised figure: `credits not recorded
+(plan)` when none of its plan calls have credits, `165+ credits (plan,
+estimated)` when only some have none. `/activity`, the metrics page's latest
+closed tickets, the trace view and the PR body ("This attempt", "Total spend on
+this ticket", the review cost and the attempt history) show the credits and the
+list price only: `165 credits (plan) · $0.85 at list price`. The summary
+comment on the issue shows what the ticket really cost, with plan calls at
+their credits' share of the plan's monthly fee (an estimate, over every credit
+the plan used that month) and the list price kept for reference: `cost $5.18,
+150 credits (plan, estimated), $1.58 at list price`.
 
 | Option | Meaning |
 | --- | --- |
