@@ -89,6 +89,9 @@ Layout (every key optional; missing keys take the defaults below)::
     #                    # caps and are logged at list price to show what the plan saved
     # plan_tier = "lite" # #85: lite | pro | max: the plan's credit limits per 5 hours and
     #                    # per week; `fman status` shows estimated credits against them
+    # plan_week_reset = "Saturday 00:19 +08:00"  # #175: when z.ai resets the plan's week
+    #                    # (its dashboard shows the time in UTC+8): the weekly credits are
+    #                    # counted from one reset to the next, not over 7 rolling days
     # wire = "openai"    # openai | anthropic: how OpenCode talks to it through the proxy
     #                    # (#52). "anthropic": the native Messages route, with prompt caching.
     # attempt_budget_usd = 3.0  # one attempt's cloud spend on this model (default: the
@@ -274,6 +277,12 @@ class ModelEndpoint:
     #: provider's default applies. Reasoning is billed as output: on glm-5.4 the default
     #: is ``max``, and reasoning was about 40% of an attempt's plan credits (#187).
     reasoning_effort: str | None = None
+    #: #175: when z.ai resets the plan's week, ``"<weekday> <HH:MM> <UTC offset>"`` as its
+    #: dashboard shows it (``"Saturday 00:19 +08:00"``). The weekly credits are then
+    #: counted from one reset to the next instead of over 7 rolling days, and every
+    #: model on the plan shares the one value (``plan_quota.week_anchor``). None: the
+    #: last 7 days.
+    plan_week_reset: str | None = None
 
     @property
     def is_cloud(self) -> bool:
@@ -737,6 +746,7 @@ def _validate(cfg: Config) -> None:
         raise ConfigError("model names must be unique")
     for m in cfg.models:
         _validate_model(m)
+    _validate_week_resets(cfg.models)
     for tier in TIERS:
         if not cfg.models_for_tier(tier):
             raise ConfigError(f"tier {tier} has no model")
@@ -899,6 +909,35 @@ def _validate_model(m: ModelEndpoint) -> None:
         raise ConfigError(
             f"{where}: reasoning_effort must be one of {', '.join(REASONING_EFFORTS)}"
         )
+    if m.plan_week_reset is not None:
+        from foreman_inator.plan_quota import week_anchor  # plan_quota imports config
+
+        if m.plan_usd_month is None:
+            raise ConfigError(f"{where}: plan_week_reset needs plan_usd_month")
+        if week_anchor(m.plan_week_reset) is None:
+            raise ConfigError(
+                f"{where}: plan_week_reset must be a weekday, a time and a UTC offset,"
+                ' such as "Saturday 00:19 +08:00"'
+            )
+
+
+def _validate_week_resets(models: tuple[ModelEndpoint, ...]) -> None:
+    """#175: a plan (``plan_account``) has one weekly reset: every model on it that sets
+    ``plan_week_reset`` must name the same moment, however it is written."""
+    from foreman_inator.plan_quota import week_anchor  # plan_quota imports config
+
+    first: dict[str, tuple[Any, ModelEndpoint]] = {}
+    for m in models:
+        anchor = week_anchor(m.plan_week_reset)
+        if anchor is None:
+            continue
+        seen = first.setdefault(plan_account(m), (anchor, m))
+        if seen[0] != anchor:
+            raise ConfigError(
+                f"model {m.name!r}: plan_week_reset {m.plan_week_reset!r} is not the weekly"
+                f" reset of model {seen[1].name!r} ({seen[1].plan_week_reset!r}) on the same"
+                " plan; set the same reset on every model of the plan"
+            )
 
 
 #: Names a ``reasoning_effort`` may have. Which of them a provider accepts is the
@@ -949,12 +988,20 @@ def set_plan(
     where = f"model {name!r}"
     fee = _plan_fee(usd_month, f"{where}: plan_usd_month")
     tier = _typed(tier, (str, type(None)), f"{where}: plan_tier")
+
+    def on_plan(m: ModelEndpoint) -> ModelEndpoint:
+        # #175: a model that leaves the plan (fee None) loses its weekly reset with it
+        return replace(
+            m,
+            plan_usd_month=fee,
+            plan_tier=tier,
+            plan_week_reset=None if fee is None else m.plan_week_reset,
+        )
+
     named = next(m for m in group if m.name == name)
-    _validate_model(replace(named, plan_usd_month=fee, plan_tier=tier))  # errors name it
+    _validate_model(on_plan(named))  # errors name it
     names = {m.name for m in group}
-    models = tuple(
-        replace(m, plan_usd_month=fee, plan_tier=tier) if m.name in names else m for m in cfg.models
-    )
+    models = tuple(on_plan(m) if m.name in names else m for m in cfg.models)
     return replace(cfg, models=models), group
 
 
@@ -1022,6 +1069,7 @@ def _model_from_dict(raw: Any, where: str) -> ModelEndpoint:
         "attempt_budget_usd",
         "max_output_tokens",
         "reasoning_effort",
+        "plan_week_reset",
     }
     missing = sorted(allowed - optional - set(raw))
     if missing:
@@ -1044,6 +1092,9 @@ def _model_from_dict(raw: Any, where: str) -> ModelEndpoint:
         max_output_tokens=_int_or_none(raw.get("max_output_tokens"), f"{where}.max_output_tokens"),
         reasoning_effort=_typed(
             raw.get("reasoning_effort"), (str, type(None)), f"{where}.reasoning_effort"
+        ),
+        plan_week_reset=_typed(
+            raw.get("plan_week_reset"), (str, type(None)), f"{where}.plan_week_reset"
         ),
     )
 

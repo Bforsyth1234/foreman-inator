@@ -5,15 +5,17 @@ works from what the worker itself sees:
 
 * **Credits.** The proxy estimates each plan call's credits from its token counts
   (``proxy.pricing.plan_credits``) and ``Spend`` stores them on the call's ``plan = 1``
-  ledger row (migration 014). ``usage`` sums them over the last 5 hours and the last 7
-  days. Both are estimates: z.ai's 5-hour window starts at the first call after a reset
-  and its weekly window at purchase, not on rolling local windows, and calls made
-  outside this worker (another machine, the z.ai chat) are not seen.
+  ledger row (migration 014). ``usage`` sums them over the plan's own two windows
+  (#175): the week from one weekly reset to the next (``ModelEndpoint.plan_week_reset``;
+  without it the last 7 days, rolling), and the 5-hour window that opens at the plan's
+  first call after the last one ended (worked out from the ledger). Both are estimates:
+  calls made outside this worker (another machine, the z.ai chat) are not seen, so
+  z.ai's windows may have opened earlier.
 * **Pauses.** A 429 quota error (``proxy.zai_quota``) pauses the plan's account until the
   reset time it names (or ``FALLBACK_RETRY`` from now when it names none; an expired
   plan until the user says it is renewed). The pause is kept in the store's
   ``poll_cursors`` table (repo ``""``, name ``plan_pause:<account>``) so a restart keeps
-  it.
+  it. The reset time also sets the end of the window it is for (#175), kept beside it.
 * **Prices** (#169). A plan call is written to the ledger at list price, but what it
   really cost is its credits' share of the subscription's monthly fee
   (``PlanQuota.prices``): the fee over every credit the subscription used in the call's
@@ -27,8 +29,10 @@ every model on it shares the plan's quota, so credits are summed and a pause cov
 from __future__ import annotations
 
 import json
+import logging
+import re
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta, tzinfo
+from datetime import UTC, datetime, timedelta, timezone, tzinfo
 from typing import TYPE_CHECKING
 
 from foreman_inator.config import plan_account
@@ -36,15 +40,31 @@ from foreman_inator.proxy.pricing import PLAN_LIMITS, amortised_usd, plan_allowa
 from foreman_inator.proxy.zai_quota import FALLBACK_RETRY, QuotaHit, plausible_reset
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Iterable, Sequence
+    from typing import Any
 
     from foreman_inator.config import ModelEndpoint
     from foreman_inator.db.rows import SpendEntry
     from foreman_inator.db.store import Store
 
+log = logging.getLogger(__name__)
+
 FIVE_HOURS = timedelta(hours=5)
 WEEK = timedelta(days=7)
+#: #175: how far the weekly reset a quota error names may be from the configured
+#: ``plan_week_reset`` before it replaces it (a minute read off z.ai's dashboard and
+#: z.ai's own clock need not agree to the second).
+ANCHOR_SLACK = timedelta(minutes=5)
 _CURSOR_REPO = ""  # poll_cursors rows not tied to a repo
+
+#: ``plan_week_reset``: ``Saturday 00:19 +08:00``, ``Sat 00:19 +0800``, ``saturday 0:19:00 +08:00``.
+_WEEK_RESET = re.compile(
+    r"(mon(?:day)?|tue(?:s(?:day)?)?|wed(?:nes(?:day)?|s)?|thu(?:r(?:s(?:day)?)?)?"
+    r"|fri(?:day)?|sat(?:ur(?:day)?)?|sun(?:day)?)"
+    r"\s+(\d{1,2}):(\d{2})(?::(\d{2}))?\s*([+-]\d{2}:?\d{2})",
+    re.IGNORECASE,
+)
+_WEEKDAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")  # as ``datetime.weekday()``
 
 
 #: The plan account a model's calls count against: the one "same subscription" rule.
@@ -71,6 +91,12 @@ class PlanCredits:
     used_week: float
     limit_week: int
     paused: PlanPause | None = None
+    #: #175: when the open 5-hour window ends (UTC); None when none is open, so
+    #: ``used_5h`` is 0 and the plan's next call starts one.
+    resets_5h: datetime | None = None
+    #: #175: when the plan's week ends (UTC); None when no weekly reset is known, so
+    #: ``used_week`` covers the last 7 days.
+    resets_week: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -194,9 +220,8 @@ class PlanQuota:
     # ------------------------------------------------------------------ pauses
 
     def pause(self, ep: ModelEndpoint, hit: QuotaHit, now: datetime) -> PlanPause:
-        until = plausible_reset(hit.resets_at, now)
-        if until is None and hit.kind != "expired":
-            until = now + FALLBACK_RETRY
+        reset = plausible_reset(hit.resets_at, now)
+        until = reset if reset is not None or hit.kind == "expired" else now + FALLBACK_RETRY
         p = PlanPause(account_of(ep), hit.code, hit.kind, until, hit.message)
         value = {
             "code": p.code,
@@ -205,6 +230,8 @@ class PlanQuota:
             "message": p.message,
         }
         self.store.set_cursor(_CURSOR_REPO, json.dumps(value), _key(p.account))
+        if reset is not None:  # #175: it is also the end of the window the error is for
+            self._fix_window(self.accounts.get(p.account) or [ep], hit.kind, reset, now)
         return p
 
     def paused(self, ep_or_account: ModelEndpoint | str, now: datetime) -> PlanPause | None:
@@ -228,22 +255,130 @@ class PlanQuota:
     def clear(self, account: str) -> None:
         self.store.set_cursor(_CURSOR_REPO, "", _key(account))
 
+    # ------------------------------------------------------------------ windows (#175)
+
+    def _learned(self, account: str) -> dict[str, Any]:
+        """What z.ai has said about the account's windows (``_fix_window``), kept in the
+        store's ``poll_cursors`` table (repo ``""``, name ``plan_windows:<account>``)
+        so a restart keeps it; a broken record counts as nothing said."""
+        raw = self.store.get_cursor(_CURSOR_REPO, _windows_key(account))
+        try:
+            state = json.loads(raw) if raw else {}
+        except ValueError:
+            return {}
+        return state if isinstance(state, dict) else {}
+
+    def _fix_window(
+        self, models: Sequence[ModelEndpoint], kind: str, reset: datetime, now: datetime
+    ) -> None:
+        """A quota error of ``kind`` names when the window it is for ends: ``reset``.
+        A ``"weekly"`` one makes that the plan's weekly reset from then on, also when
+        it is not the one configured (``plan_week_reset``): z.ai's time is the newer
+        word, and the disagreement is logged. A ``"five_hour"`` one ends the 5-hour
+        window open at ``now``, whose start the ledger gives when it has one."""
+        account = account_of(models[0])
+        state = self._learned(account)
+        if kind == "weekly":
+            configured = _configured_anchor(models)
+            state["week"] = reset.isoformat()
+            state["instead_of"] = configured.isoformat() if configured is not None else None
+            if configured is not None and _apart(configured, reset) > ANCHOR_SLACK:
+                log.warning(
+                    "plan_quota: z.ai resets the week of %s at %s local, %s from the"
+                    " configured plan_week_reset %r; the week is counted from z.ai's time",
+                    ", ".join(m.name for m in models),
+                    f"{reset.astimezone():%Y-%m-%d %H:%M}",
+                    _apart(configured, reset),
+                    next(m.plan_week_reset for m in models if m.plan_week_reset),
+                )
+        elif kind == "five_hour":
+            if reset - now > FIVE_HOURS + ANCHOR_SLACK:
+                return  # not the end of a window that is open now
+            known = self._fixed_windows(account)
+            calls = self._calls(models, now)
+            open_now = _open_window(_five_hour_windows(calls, known), known, now)
+            start = reset - FIVE_HOURS
+            if open_now is not None and reset - open_now[0] <= FIVE_HOURS + ANCHOR_SLACK:
+                start = open_now[0]
+            state["five_hour"] = [
+                [a.isoformat(), b.isoformat()] for a, b in known if now - WEEK < b <= start
+            ] + [[start.isoformat(), reset.isoformat()]]
+        else:
+            return
+        self.store.set_cursor(_CURSOR_REPO, json.dumps(state), _windows_key(account))
+
+    def _fixed_windows(self, account: str) -> tuple[tuple[datetime, datetime], ...]:
+        """The 5-hour windows z.ai has named (``_fix_window``), oldest first; one that
+        could not be a 5-hour window, or that overlaps the one before it, is dropped."""
+        out: list[tuple[datetime, datetime]] = []
+        for item in self._learned(account).get("five_hour") or ():
+            if isinstance(item, (list, tuple)) and len(item) == 2:
+                start, end = _instant(item[0]), _instant(item[1])
+                if (
+                    start is not None
+                    and end is not None
+                    and start < end <= start + FIVE_HOURS + ANCHOR_SLACK
+                    and (not out or start >= out[-1][1])
+                ):
+                    out.append((start, end))
+        return tuple(out)
+
+    def _calls(
+        self, models: Sequence[ModelEndpoint], now: datetime
+    ) -> list[tuple[datetime, float]]:
+        """The ``models``' plan calls of the last week up to ``now``, oldest first, as
+        ``(created_at, credits)``: the ledger the 5-hour windows are worked out from."""
+        calls = self.store.plan_call_credits([m.name for m in models], since=now - WEEK)
+        return [(at, c) for at, c in calls if _utc(at) <= now]
+
+    def _week_start(
+        self, account: str, models: Sequence[ModelEndpoint], now: datetime
+    ) -> datetime | None:
+        """When the plan's week holding ``now`` began (UTC); None when no weekly reset
+        is known, so the last 7 days are counted instead. z.ai's reset (``_fix_window``)
+        stands while it replaces the setting it met; a ``plan_week_reset`` changed
+        since then is the newer word."""
+        configured = _configured_anchor(models)
+        state = self._learned(account)
+        learned = _instant(state.get("week"))
+        if learned is not None and not _same(_instant(state.get("instead_of")), configured):
+            learned = None
+        if learned is not None and (
+            configured is None or _apart(configured, learned) > ANCHOR_SLACK
+        ):
+            configured = learned
+        return None if configured is None else week_window(configured, now)[0]
+
     # ------------------------------------------------------------------ credits
 
     def usage(self, now: datetime) -> tuple[PlanCredits, ...]:
-        """Each account that has a ``plan_tier``: credits in the last 5 h and 7 days."""
+        """Each account that has a ``plan_tier``: its estimated credits in the plan's
+        two windows (#175), each with when it ends. The 5-hour window is the one open
+        at ``now`` (``resets_5h`` None: none is, so no credits); the week is the one
+        from the plan's last weekly reset (``_week_start``), else the last 7 days
+        (``resets_week`` None)."""
+        now = _utc(now)
         out = []
         for account, models in self.accounts.items():
             tier = next((m.plan_tier for m in models if m.plan_tier), None)
             if tier is None:
                 continue
             limit_5h, limit_week = PLAN_LIMITS[tier]
-            names = tuple(m.name for m in models)
-            used_5h = sum(self.store.plan_credits(n, since=now - FIVE_HOURS) for n in names)
-            used_week = sum(self.store.plan_credits(n, since=now - WEEK) for n in names)
+            calls = self._calls(models, now)
+            known = self._fixed_windows(account)
+            window = _open_window(_five_hour_windows(calls, known), known, now)
+            week_start = self._week_start(account, models, now)
             out.append(
                 PlanCredits(
-                    names, tier, used_5h, limit_5h, used_week, limit_week, self.paused(account, now)
+                    tuple(m.name for m in models),
+                    tier,
+                    sum(c for at, c in calls if window is not None and at >= window[0]),
+                    limit_5h,
+                    sum(c for at, c in calls if week_start is None or at >= week_start),
+                    limit_week,
+                    self.paused(account, now),
+                    resets_5h=window[1] if window is not None else None,
+                    resets_week=week_start + WEEK if week_start is not None else None,
                 )
             )
         return tuple(out)
@@ -321,7 +456,136 @@ def _key(account: str) -> str:
     return f"plan_pause:{account}"
 
 
+def _windows_key(account: str) -> str:
+    return f"plan_windows:{account}"
+
+
+# ------------------------------------------------------------------ the plan's week (#175)
+
+
+def week_anchor(text: str | None) -> datetime | None:
+    """A ``plan_week_reset`` setting as one instant (UTC) on the lattice of weekly
+    resets it names: ``"Saturday 00:19 +08:00"`` (also ``"Sat 00:19 +0800"``,
+    ``"saturday 0:19:00 +08:00"``) is the Saturday 00:19 UTC+8 of 2024's first week,
+    and every seventh day before and after it is a reset too (``week_window``). None
+    when ``text`` is not a weekday, a time and a UTC offset."""
+    found = _WEEK_RESET.fullmatch(text.strip()) if isinstance(text, str) else None
+    if found is None:
+        return None
+    day, hour, minute, second, offset = found.groups()
+    try:
+        return datetime(
+            2024,
+            1,
+            1 + _WEEKDAYS.index(day[:3].lower()),  # 2024-01-01 was a Monday
+            int(hour),
+            int(minute),
+            int(second or 0),
+            tzinfo=_utc_offset(offset),
+        ).astimezone(UTC)
+    except ValueError:  # 25:00, 00:60, an offset of 24 hours
+        return None
+
+
+def week_window(anchor: datetime, now: datetime) -> tuple[datetime, datetime]:
+    """The plan's week holding ``now``: from the latest instant on ``anchor``'s lattice
+    (``week_anchor``) that is at or before ``now``, until the next one."""
+    start = anchor + WEEK * ((_utc(now) - anchor) // WEEK)
+    return start, start + WEEK
+
+
+def _apart(a: datetime, b: datetime) -> timedelta:
+    """How far ``a`` is from ``b`` around the week (at most 3.5 days): two weekly resets
+    are compared by where in the week they fall."""
+    d = (a - b) % WEEK
+    return min(d, WEEK - d)
+
+
+def _same(a: datetime | None, b: datetime | None) -> bool:
+    """Whether two weekly resets (``week_anchor``) are the same one, to the slack."""
+    if a is None or b is None:
+        return a is b
+    return _apart(a, b) <= ANCHOR_SLACK
+
+
+def _utc_offset(text: str) -> timezone:
+    """``"+08:00"`` or ``"-0500"`` as a ``timezone``."""
+    minutes = int(text[1:3]) * 60 + int(text[-2:])
+    return timezone(timedelta(minutes=-minutes if text[0] == "-" else minutes))
+
+
+def _configured_anchor(models: Iterable[ModelEndpoint]) -> datetime | None:
+    """The ``plan_week_reset`` the ``models`` of one plan set, if any (they agree:
+    ``config`` validates it)."""
+    for m in models:
+        anchor = week_anchor(m.plan_week_reset)
+        if anchor is not None:
+            return anchor
+    return None
+
+
+def _utc(at: datetime) -> datetime:
+    return at if at.tzinfo else at.replace(tzinfo=UTC)
+
+
+def _instant(value: Any) -> datetime | None:
+    """A stored instant (``PlanQuota._fix_window``) as UTC; None without one, or
+    when it cannot be read."""
+    if not isinstance(value, str):
+        return None
+    try:
+        return _utc(datetime.fromisoformat(value))
+    except ValueError:
+        return None
+
+
+# ------------------------------------------------------------------ the plan's 5-hour window (#175)
+
+
+def _five_hour_windows(
+    calls: Sequence[tuple[datetime, float]], known: Sequence[tuple[datetime, datetime]] = ()
+) -> list[tuple[datetime, datetime]]:
+    """The plan's 5-hour windows in which the ledger ``calls`` fall, oldest first, as
+    ``(start, end)``. From the ledger alone (z.ai's rule): a call made while no window
+    is open starts one that ends 5 hours later. A window z.ai has named (``known``,
+    from a quota error) stands as it is: a call inside it starts nothing, and a window
+    the ledger had opened before it ends when it starts (``_give_way``)."""
+    out: list[tuple[datetime, datetime]] = []
+    for at, _ in calls:
+        _give_way(out, known)
+        if not out or at >= out[-1][1]:
+            out.append(next((w for w in known if w[0] <= at < w[1]), None) or (at, at + FIVE_HOURS))
+    _give_way(out, known)
+    return out
+
+
+def _give_way(
+    out: list[tuple[datetime, datetime]], known: Sequence[tuple[datetime, datetime]]
+) -> None:
+    """Settle the last window of ``out`` against the first known one it meets: a window
+    the ledger opened inside a known one is that known one, and one it opened before a
+    known one starts ends there."""
+    if not out:
+        return
+    start, end = out[-1]
+    first = next((w for w in known if w[1] > start), None)
+    if first is None or first[0] >= end:
+        return
+    out[-1] = first if first[0] <= start else (start, first[0])
+
+
+def _open_window(
+    windows: Iterable[tuple[datetime, datetime]],
+    known: Iterable[tuple[datetime, datetime]],
+    now: datetime,
+) -> tuple[datetime, datetime] | None:
+    """The 5-hour window open at ``now``, or None. A known one with no call of ours in
+    it is not among the ledger's ``windows``, so ``known`` is looked at too."""
+    return next((w for w in (*windows, *known) if w[0] <= now < w[1]), None)
+
+
 __all__ = [
+    "ANCHOR_SLACK",
     "FIVE_HOURS",
     "WEEK",
     "CallPrice",
@@ -332,4 +596,6 @@ __all__ = [
     "PlanPause",
     "PlanQuota",
     "account_of",
+    "week_anchor",
+    "week_window",
 ]

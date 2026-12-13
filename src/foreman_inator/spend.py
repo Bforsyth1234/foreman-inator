@@ -130,8 +130,10 @@ Rules as implemented:
   (``chat_spend_total`` leaves plan rows out).
 * **Plan quota** (#85). A plan call's estimated GLM Coding Plan credits (from the proxy)
   go on its ledger row; ``summary().credits`` sums them against the plan tier's limits
-  (``plan_quota``). A 429 quota error from z.ai (``phase="quota"``) pauses the plan's
-  account until the reset it names: its calls are refused before they are sent (cap
+  (``plan_quota``) in the plan's own windows (#175: its 5-hour window and the week
+  between two weekly resets), and ``status_line`` shows each with the time it resets,
+  in the Mac's local time. A 429 quota error from z.ai (``phase="quota"``) pauses the
+  plan's account until the reset it names: its calls are refused before they are sent (cap
   ``plan_quota``), ``plan_gate`` holds back a writer attempt on it, and the refusal
   pauses the ticket like a spend cap (flag ``FLAG_PLAN_QUOTA``, a ``spend_cap`` pause:
   never a failed attempt, never an escalation). It lifts itself at the reset time, or
@@ -364,6 +366,17 @@ def _plan_differs(models: Sequence[ModelEndpoint]) -> str:
     return "; ".join(out)
 
 
+_WEEKDAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")  # as ``datetime.weekday()``
+
+
+def _local_time(at: datetime, *, weekday: bool = False) -> str:
+    """#175: a plan window's reset time in the Mac's own time zone, as ``status_line``
+    shows it: ``00:19``, or ``Sat 00:19`` with ``weekday``."""
+    local = at.astimezone()
+    day = f"{_WEEKDAYS[local.weekday()]} " if weekday else ""
+    return f"{day}{local:%H:%M}"
+
+
 @dataclass(frozen=True)
 class SpendSummary:
     """Read-only numbers for `fman status` and the metrics page."""
@@ -417,11 +430,20 @@ class SpendSummary:
                 f" {p.calls} calls this month, ${p.list_usd:.2f} at list price"
             )
         for c in self.credits:
+            window = (
+                f"in the 5h window (resets {_local_time(c.resets_5h)} local)"
+                if c.resets_5h is not None
+                else "in the 5h window (none open: the plan's next call starts one)"
+            )
+            week = (
+                f"this week (resets {_local_time(c.resets_week, weekday=True)} local)"
+                if c.resets_week is not None
+                else "in the last 7 days (rolling; set the reset time for the plan's own week)"
+            )
             line += (
                 f"; GLM credits ({', '.join(c.models)}, {c.tier}, estimates): "
-                f"{c.used_5h:,.0f} of {c.limit_5h:,} in the last 5h, "
-                f"{c.used_week:,.0f} of {c.limit_week:,} this week"
-                " (z.ai's 5h window starts at first use, its week at purchase)"
+                f"{c.used_5h:,.0f} of {c.limit_5h:,} {window}, "
+                f"{c.used_week:,.0f} of {c.limit_week:,} {week}"
             )
             if c.paused is not None:
                 until = c.paused.until
