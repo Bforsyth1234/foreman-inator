@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import json
 import secrets
+import sqlite3
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -379,3 +380,49 @@ def test_crash_after_posting_flags_without_a_second_call(env: Env) -> None:
     t = env.ticket(n)
     assert t.flag_reason.startswith(FLAG_SPLIT_PROPOSED) and env.attempts(n) == []
     assert env.split_calls == 1 and len(split_comments(env, n)) == 1
+
+
+def test_the_posted_proposal_is_stored_with_the_ticket(env: Env) -> None:
+    """#176: what the store reads back is the proposal as posted, in order."""
+    n = env.label()
+    env.once(passing(model_call=False))
+    t = env.ticket(n)
+    stored = env.store.split_proposal(t.id)
+    assert stored is not None and stored.ticket_id == t.id
+    expected = decompose.parse_answer(answer(3))
+    assert [(s.position, s.title, s.body, s.files) for s in stored.sub_issues] == [
+        (i, s.title, s.body, s.files) for i, s in enumerate(expected, 1)
+    ]
+    # What was posted is what is stored: rendering the stored sub-issues gives the
+    # text inside the comment's fence, line for line.
+    body = split_comments(env, n)[0]
+    lines = body.split("\n")
+    open_fence = next(line for line in lines if line.startswith("`") and line.endswith("text"))
+    fence = open_fence[: -len("text")]
+    posted = body.split(open_fence + "\n", 1)[1].split("\n" + fence + "\n", 1)[0]
+    assert decompose.render(stored.sub_issues) == posted
+    # The others read as "none": no issue created from it yet, no acceptance.
+    assert env.store.split_acceptance(t.id) is None
+    assert env.store.split_issue_for(REPO, n) is None
+
+
+def test_a_proposal_that_cannot_be_stored_is_still_posted_and_flagged(env: Env) -> None:
+    """#176: the store is a record of the proposal, not a step the user waits on."""
+
+    def refuse(ticket_id: int, sub_issues: Any) -> None:
+        raise sqlite3.OperationalError("database is locked")
+
+    env.store.record_split_proposal = refuse  # type: ignore[method-assign]
+    n = env.label()
+    env.once(passing(model_call=False))
+    t = env.ticket(n)
+    assert len(split_comments(env, n)) == 1 and t.flag_reason.startswith(FLAG_SPLIT_PROPOSED)
+    assert env.store.split_proposal(t.id) is None and env.attempts(n) == []
+    assert [c.method for c in env.gh.writes] == ["post_comment"]
+
+
+def test_a_failed_split_call_stores_no_proposal(env: Env) -> None:
+    env.split_reply = "not json"
+    n = env.label()
+    env.once(passing(model_call=False))
+    assert split_comments(env, n) == [] and env.store.split_proposal(env.ticket(n).id) is None

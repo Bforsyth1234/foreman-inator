@@ -381,3 +381,44 @@ class Pair:
         if ticket_id == self.ticket_b:
             return self.ticket_a
         raise StoreError(f"ticket {ticket_id} is not in pair {self.id}")
+
+
+@dataclass(frozen=True, slots=True)
+class SplitSubIssue:
+    """#176 (migration 020): one sub-issue of a stored split proposal, as posted."""
+
+    position: int
+    title: str
+    body: str
+    files: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class SplitProposal:
+    """#176 (migration 020): the split proposed for one ticket; a ticket has at most one.
+    A ticket routed before 020 has none."""
+
+    ticket_id: int
+    created_at: datetime
+    sub_issues: tuple[SplitSubIssue, ...] = ()  # filled in by ``Store.split_proposal``
+
+
+@dataclass(frozen=True, slots=True)
+class SplitAcceptance:
+    """#176 (migration 020): the user accepted a ticket's proposed split."""
+
+    ticket_id: int
+    accepted_by: str
+    label_event_id: int
+    accepted_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class SplitIssue:
+    """#176 (migration 020): the GitHub issue created for one sub-issue of an accepted
+    split (the table's ``issue_created_at``)."""
+
+    ticket_id: int
+    position: int
+    issue_number: int
+    created_at: datetime
