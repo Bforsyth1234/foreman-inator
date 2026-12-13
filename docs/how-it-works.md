@@ -68,11 +68,18 @@ Step by step:
    nearest-neighbor router embeds the issue with `embeddinggemma`, finds the 10
    most similar accepted tickets, and starts on the tier most of them were
    accepted on (a tie goes to the cheaper tier). Below the threshold, or if
-   embedding fails, the rules router asks the same small local model to call
-   the issue small, normal or large (tier 1, 2 or 3); any error falls back to
-   tier 2. On about 10% of tickets (`explore_rate`) the start is one tier lower,
-   so the data covers cheaper models too; a failed exploration attempt goes
-   straight to the routed tier and is not counted against the model.
+   embedding fails, the rules router asks a model to call the issue small,
+   normal or large (tier 1, 2 or 3): the `router_model` entry of `[[models]]`
+   when one is set, else the same small local model. The call goes through
+   the proxy like every other model call, so the spend checks apply to it. If
+   that model is skipped or fails in any way (an error, a timeout, a
+   spend-cap refusal, another answer), the local classifier sizes the issue
+   instead; when there is none, or it fails too, the start is tier 2. Nothing
+   is paused or flagged either way, and a local-only repo never sends its
+   issue to a cloud `router_model`: it goes to its local classifier. On about
+   10% of tickets (`explore_rate`) the start is one tier lower, so the data
+   covers cheaper models too; a failed exploration attempt goes straight to
+   the routed tier and is not counted against the model.
 4. **Write.** The worker makes a git worktree on `fman/issue-<n>/a<attempt>`,
    builds the writer prompt (the issue, the repo's `AGENTS.md` or `CLAUDE.md`,
    earlier notes and check output), and starts one `opencode serve` for the
