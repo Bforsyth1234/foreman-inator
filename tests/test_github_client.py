@@ -38,6 +38,7 @@ from foreman_inator.github import (
     label_applied_by,
 )
 from foreman_inator.github.app_auth import AppAuth, InstallationAuth
+from foreman_inator.github.client import MissingPermission
 
 FIXTURES = Path(__file__).parent / "fixtures" / "github"
 REPO = "octo/widgets"
@@ -264,6 +265,38 @@ def test_post_is_not_retried_on_5xx(rsa_pem: str) -> None:
     with pytest.raises(GitHubError):
         client.post_comment(REPO, 1, "hi")
     assert sleeps == [] and len(route.seen) == 1  # type: ignore[attr-defined]
+
+
+def test_open_issue_posts_once_and_maps_403_to_a_missing_permission(rsa_pem: str) -> None:
+    """#177: one POST per sub-issue; a 403 is the App lacking ``issues: write``."""
+    created = {
+        "number": 7,
+        "title": "Part 1",
+        "body": "Part 1 of 2 of #3",
+        "state": "open",
+        "labels": [{"name": "agent"}],
+        "user": {"login": "foreman-inator[bot]"},
+        "created_at": "2026-11-23T09:00:00Z",
+        "updated_at": "2026-11-23T09:00:00Z",
+    }
+    route = _seq(httpx.Response(201, json=created))
+    client, _, sleeps = make_client(rsa_pem, route)
+    issue = client.open_issue(REPO, "Part 1", "Part 1 of 2 of #3", labels=["agent"])
+    assert type(issue) is Issue and issue.number == 7 and issue.labels == ("agent",)
+    assert sleeps == [] and len(route.seen) == 1  # type: ignore[attr-defined]
+    request = route.seen[0]  # type: ignore[attr-defined]
+    assert request.method == "POST" and request.url.path == "/repos/octo/widgets/issues"
+    assert json.loads(request.content) == {
+        "title": "Part 1",
+        "body": "Part 1 of 2 of #3",
+        "labels": ["agent"],
+    }
+
+    route = _seq(httpx.Response(403, json={"message": "Resource not accessible by integration"}))
+    client, _, sleeps = make_client(rsa_pem, route)
+    with pytest.raises(MissingPermission) as err:
+        client.open_issue(REPO, "Part 1", "b")
+    assert err.value.permission == "issues" and sleeps == []
 
 
 def test_pagination_follows_link_header(rsa_pem: str) -> None:
@@ -583,6 +616,7 @@ def test_fake_records_every_write_and_can_forbid_them() -> None:
     posted = fake.post_comment(REPO, 1, "hi")
     fake.update_comment(REPO, posted.id, "hi again")
     fake.close_issue(REPO, 1)
+    fake.open_issue(REPO, "Part 1", "Part 1 of 2 of #1")
     fake.close_pr(REPO, pr.number)
     fake.delete_branch(REPO, BRANCH)
     assert {c.method for c in fake.writes} == WRITE_METHODS

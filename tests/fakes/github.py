@@ -155,8 +155,8 @@ class FakeGitHub:
         )
 
     def deny_permission(self, permission: str) -> None:
-        """Answer 403 on endpoints needing ``permission`` ("checks", "actions"), as GitHub
-        does for an App installed without it."""
+        """Answer 403 on endpoints needing ``permission`` ("checks", "actions", "issues"),
+        as GitHub does for an App installed without it."""
         self._denied.add(permission)
 
     def _require(self, permission: str, method: str) -> None:
@@ -486,6 +486,18 @@ class FakeGitHub:
         item = self._item(repo, number)
         if item.state == "open":
             self._close(item, self._bot, reason)
+        return self._issue_dc(item)
+
+    def open_issue(
+        self, repo: str, title: str, body: str, *, labels: Sequence[str] = ()
+    ) -> Issue:
+        """#177: the App creates an issue. Checked before anything is written, so a denied
+        App creates nothing. Labels set at creation are the bot's own ``labeled`` events."""
+        self._require("issues", "open_issue")
+        self._write("open_issue", repo=repo, title=title, body=body, labels=list(labels))
+        item = self._new_item(repo, title, body, self._bot)
+        for label in labels:
+            self._label(item, label, self._bot)
         return self._issue_dc(item)
 
     # ------------------------------------------------------------------ GitHubAPI: branches
