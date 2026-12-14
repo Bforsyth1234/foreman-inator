@@ -318,6 +318,7 @@ class _LifecycleMixin:
             base_commit=getattr(wt, "base_sha", None),
             model=rung.endpoint.name,
             tier=rung.tier,
+            reasoning_effort=getattr(rung.endpoint, "reasoning_effort", None),  # #206
             repo=row.repo,
             ladder=[
                 {"tier": r.tier, "model": r.endpoint.name, "kind": r.endpoint.kind} for r in ladder

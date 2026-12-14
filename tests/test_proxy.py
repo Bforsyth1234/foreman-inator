@@ -1192,6 +1192,36 @@ async def test_a_model_that_refuses_the_effort_still_gets_the_call(fake, caplog)
     assert len([x for x in caplog.records if "refuses 'reasoning_effort'" in x.getMessage()]) == 1
 
 
+async def test_a_dropped_effort_is_named_on_the_call_span_and_the_response_header(fake, spans):
+    """#206: the attempt's recording says what the model was configured with, so a call
+    the proxy dropped it for says so: ``llm.dropped_params`` on the span (the resend, then
+    the calls that drop it up front) and ``x-fman-dropped-params`` on the response."""
+    refusal = {"error": {"message": "Unsupported parameter: 'reasoning_effort' is not supported."}}
+    fake.refuse_param("reasoning_effort", times=None, body=refusal)
+    proxy = ModelProxy(_with_effort(), transport=fake.transport)
+    async with client_for(proxy) as c:
+        r = await c.post("/a/42/v1/chat/completions", json=chat("claude"))  # sent, refused, resent
+        r2 = await c.post("/a/42/v1/chat/completions", json=chat("claude"))  # dropped up front
+    assert r.status_code == 200 and r.headers["x-fman-dropped-params"] == "reasoning_effort"
+    assert r2.status_code == 200 and r2.headers["x-fman-dropped-params"] == "reasoning_effort"
+    s, s2 = llm_spans(spans)
+    assert s.attributes["llm.dropped_params"] == "reasoning_effort"
+    assert s.attributes["llm.resends"] == 1 and s.status.is_ok
+    assert s2.attributes["llm.dropped_params"] == "reasoning_effort"
+    assert "llm.resends" not in s2.attributes
+
+
+async def test_a_call_that_kept_the_models_effort_drops_nothing(fake, spans):
+    proxy = ModelProxy(_with_effort(), transport=fake.transport)
+    async with client_for(proxy) as c:
+        fake.queue_reply("ok", tokens=(5, 2))
+        r = await c.post("/a/42/v1/chat/completions", json=chat("claude"))
+    assert r.status_code == 200 and fake.requests[-1].json["reasoning_effort"] == "high"
+    assert "x-fman-dropped-params" not in r.headers
+    (s,) = llm_spans(spans)
+    assert "llm.dropped_params" not in s.attributes
+
+
 async def test_a_clients_own_refused_effort_is_not_dropped(fake):
     refusal = {"error": {"message": "Unsupported parameter: 'reasoning_effort' is not supported."}}
     fake.refuse_param("reasoning_effort", times=None, body=refusal)
