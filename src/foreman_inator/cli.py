@@ -7,8 +7,8 @@ status | promote`` and ``replay`` (#29), ``repo add | remove | list`` (#56), ``p
 ``experiment split start | stop | status`` (#34), ``experiment run --mode seeded``
 (#35), ``sweep`` (#77), ``experiment propose | approve-draft | discard-draft`` (#49),
 ``replay --fork`` (#18), ``retry`` (#73), ``repo set-chat-network`` (#71), ``chat
-OWNER/NAME | list | resume | pr | discard`` (#71, wave 21, ``chat_cli``). Later waves
-add ``@app.command()`` functions here.
+OWNER/NAME | list | resume | pr | discard`` (#71, wave 21, ``chat_cli``),
+``plan-purchase`` (#205). Later waves add ``@app.command()`` functions here.
 
 The callback below keeps `app` a multi-command group, so adding commands
 never changes how `--version` works.
@@ -226,6 +226,101 @@ def approve_spend_command(
     typer.echo(
         f"Approved (approval #{approval.id}): ticket #{ticket} may spend up to ${usd:.2f} of "
         "cloud calls past the caps on its next attempt. The worker resumes it on its next pass."
+    )
+
+
+@app.command("plan-purchase")
+def plan_purchase_command(
+    model: Annotated[
+        str | None,
+        typer.Argument(help="A model on the plan (or the plan's account).", show_default=False),
+    ] = None,
+    usd: Annotated[
+        float | None, typer.Argument(help="What was paid, in USD.", show_default=False)
+    ] = None,
+    note: Annotated[str | None, typer.Option("--note", help="What it was for.")] = None,
+    at: Annotated[
+        str | None,
+        typer.Option("--at", help="When it was paid: YYYY-MM-DD or a date-time (local time)."),
+    ] = None,
+    reset: Annotated[
+        bool,
+        typer.Option(
+            "--reset",
+            help="Also lift the plan's quota pause and count its windows afresh from then.",
+        ),
+    ] = False,
+    list_: Annotated[bool, typer.Option("--list", help="List the recorded purchases.")] = False,
+    remove: Annotated[
+        int | None, typer.Option("--remove", help="Remove the purchase with this id.")
+    ] = None,
+) -> None:
+    """Record one-off money paid for a flat-fee plan (e.g. a GLM Coding Plan limit reset).
+
+    It adds to the plan's cost of the month it was paid in (`fman status`, `fman
+    metrics`) and never counts toward the spend caps. With --reset, a bought limit
+    reset also lifts the plan's pause (what `fman approve-spend` does for a plan-paused
+    ticket) and starts its 5-hour and weekly windows afresh, so `fman status` stops
+    showing the limit as used up.
+    """
+    from datetime import datetime
+
+    from foreman_inator import config as config_mod
+    from foreman_inator import paths
+    from foreman_inator.db.store import NotFoundError, Store
+    from foreman_inator.spend import Spend, SpendError
+
+    if remove is not None or list_:
+        if model is not None or usd is not None:
+            typer.echo("--list and --remove take no model or amount.", err=True)
+            raise typer.Exit(1)
+        with Store(paths.db_path()) as store:
+            if remove is not None:
+                try:
+                    store.delete_plan_purchase(remove)
+                except NotFoundError as exc:
+                    typer.echo(f"Not removed: {exc}", err=True)
+                    raise typer.Exit(1) from exc
+                typer.echo(f"Removed plan purchase #{remove}.")
+                return
+            purchases = store.plan_purchases()
+        if not purchases:
+            typer.echo("No plan purchases recorded.")
+            return
+        for p in purchases:
+            note_text = f"  {p.note}" if p.note else ""
+            typer.echo(
+                f"#{p.id}  {p.account}  {p.purchased_at.astimezone():%Y-%m-%d %H:%M} local"
+                f"  ${p.usd:.2f}{note_text}"
+            )
+        return
+    if model is None or usd is None:
+        typer.echo("Give a model and an amount: fman plan-purchase glm 9", err=True)
+        raise typer.Exit(1)
+    when: datetime | None = None
+    if at is not None:
+        try:
+            when = datetime.fromisoformat(at).astimezone()  # a date or naive time is local
+        except ValueError as exc:
+            typer.echo(f"--at {at!r} is not a date (YYYY-MM-DD) or a date-time.", err=True)
+            raise typer.Exit(1) from exc
+    cfg = config_mod.load()
+    with Store(paths.db_path()) as store:
+        try:
+            purchase = Spend(store, cfg).plan_purchase(model, usd, note=note, at=when, reset=reset)
+        except SpendError as exc:
+            typer.echo(f"Not recorded: {exc}", err=True)
+            raise typer.Exit(1) from exc
+    typer.echo(
+        f"Recorded plan purchase #{purchase.id}: ${purchase.usd:.2f} for {purchase.account}"
+        + (f" ({purchase.note})" if purchase.note else "")
+        + f", {purchase.purchased_at:%Y-%m-%d %H:%M} UTC. It counts in the plan's cost of"
+        " that month, never toward the spend caps."
+        + (
+            " The plan's pause is lifted and its 5-hour and weekly windows count from then."
+            if reset
+            else ""
+        )
     )
 
 

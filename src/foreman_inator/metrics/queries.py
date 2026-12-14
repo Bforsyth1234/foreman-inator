@@ -90,13 +90,16 @@ import statistics
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, time, timedelta, tzinfo
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from foreman_inator.config import DEFAULT_CHAT_MONTHLY_USD, ModelEndpoint
 from foreman_inator.db.store import PlanSpend, Store
 from foreman_inator.experiments import pair as pair_mod
 from foreman_inator.experiments.pair import PairRecord
 from foreman_inator.plan_quota import CallPrice, PlanMonth, PlanQuota
+
+if TYPE_CHECKING:  # spend imports this module's peers: only its names are needed here
+    from foreman_inator.spend import PlanUse
 
 Bucket = Literal["day", "week", "month"]
 BUCKETS: tuple[str, ...] = ("day", "week", "month")
@@ -968,7 +971,11 @@ class SpendSplit:
     the decision-2 cloud fallback ("local slot busy, used <model>"). Plan rows count here
     (a fallback to a flat-fee plan model is still a fallback). It over-counts only when
     the session's ``small_model`` (tier 1) is a cloud model and was called during a turn
-    on another model; the exact note lives in the turn's span (``chat.local_fallback``)."""
+    on another model; the exact note lives in the turn's span (``chat.local_fallback``).
+
+    ``plans`` (#205) is passed in by the caller (``Spend.plan_uses`` of the caps' month;
+    this module does not read the config): each flat-fee plan with its fee, this month's
+    calls and this month's one-off purchases. They are outside every figure above."""
 
     tickets_usd: float
     chat_usd: float
@@ -983,6 +990,7 @@ class SpendSplit:
     # charged to. The sums above stay metered calls at list price.
     plan: PlanCost | None = None
     plan_months: tuple[PlanMonthCost, ...] = ()
+    plans: tuple[PlanUse, ...] = ()
     live_usd: float = field(init=False)  # tickets + chat: what daily/monthly caps see
     total_usd: float = field(init=False)
 
@@ -1101,6 +1109,7 @@ def spend_split(
     chat_monthly_usd: float = DEFAULT_CHAT_MONTHLY_USD,
     month: tuple[datetime, datetime] | None = None,
     prices: PlanPrices | None = None,
+    plans: Sequence[PlanUse] = (),
 ) -> SpendSplit:
     """Live ticket spend vs chat spend vs experiments in the filter's range (ledger
     ``created_at``; repo applies, model ignored), chat sessions and turns started in the
@@ -1109,7 +1118,9 @@ def spend_split(
     #170: with ``prices``, the flat-fee plan ledger rows in the range are picked too and
     priced: ``plan`` is what they cost, each at its share of its plan's monthly fee,
     with the plan months they were charged to (``plan_months``). The three sums stay
-    metered calls (plan calls are not in the caps)."""
+    metered calls (plan calls are not in the caps).
+
+    ``plans`` (#205) is kept as given, for the spend block to show beside the rest."""
     params = _p(filt)
     tickets, chat, experiments = _split_sums(store, params)
     in_range = (
@@ -1157,6 +1168,7 @@ def spend_split(
         chat_subcap=chat_subcap(store, chat_monthly_usd=chat_monthly_usd, month=month),
         plan=_plan_cost(in_plan),
         plan_months=_months_of(in_plan, prices) if prices is not None else (),
+        plans=tuple(plans),
     )
 
 
@@ -1284,10 +1296,12 @@ def report(
     month: tuple[datetime, datetime] | None = None,
     models: Iterable[ModelEndpoint] | None = None,
     tz: tzinfo | None = None,
+    plans: Sequence[PlanUse] = (),
 ) -> Report:
     """Every metric for the filter: an overall row plus one row per writer model, one
     row per reviewer model, the pipeline comparison and the trend lines, plus the spend
-    split (#60; ``chat_monthly_usd`` and ``month`` are for its chat sub-cap).
+    split (#60; ``chat_monthly_usd`` and ``month`` are for its chat sub-cap, ``plans``
+    the flat-fee plans to show with it, #205).
 
     #170: with ``models`` (the configured ones), every flat-fee plan call is priced
     once (``plan_prices``, on the calendar of ``tz``) for the figures that count a
@@ -1312,7 +1326,12 @@ def report(
         trend=trend(store, filt, bucket=bucket, prices=prices),
         recent=recent_tickets(store, filt),
         spend=spend_split(
-            store, filt, chat_monthly_usd=chat_monthly_usd, month=month, prices=prices
+            store,
+            filt,
+            chat_monthly_usd=chat_monthly_usd,
+            month=month,
+            prices=prices,
+            plans=plans,
         ),
         spend_trend=spend_trend(store, filt, bucket=bucket),
         pairs=pair_record(store, filt),

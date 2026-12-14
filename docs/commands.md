@@ -14,6 +14,7 @@ current text. `fman --version` prints the version.
 | [`fman metrics`](#fman-metrics) | Serve the metrics page on 127.0.0.1. |
 | [`fman chat`](#fman-chat) | Interactive coding sessions through the same tiers, caps and sandbox as tickets. |
 | [`fman approve-spend`](#fman-approve-spend) | Allow one more cloud attempt (and its review) of a ticket past the spend caps. |
+| [`fman plan-purchase`](#fman-plan-purchase) | Record money paid for a flat-fee plan on top of its fee (a limit reset); `--reset` also lifts the plan's pause. |
 | [`fman repo add`](#fman-repo-add) | Add repos to the list the worker polls. |
 | [`fman repo remove`](#fman-repo-remove) | Take repos out of the list the worker polls. |
 | [`fman repo list`](#fman-repo-list) | The repos in `config.toml`, marking any the installation no longer covers. |
@@ -152,7 +153,11 @@ list price only: `165 credits (plan) · $0.85 at list price`. The summary
 comment on the issue shows what the ticket really cost, with plan calls at
 their credits' share of the plan's monthly fee (an estimate, over every credit
 the plan used that month) and the list price kept for reference: `cost $5.18,
-150 credits (plan, estimated), $1.58 at list price`.
+150 credits (plan, estimated), $1.58 at list price`. Money paid for a plan on
+top of its monthly fee ([`fman plan-purchase`](#fman-plan-purchase)) is part of
+that cost: the spend line adds `plan top-ups this month: $9.00 (1)` after the
+plan, and the amortised figures spread the fee plus that month's purchases over
+its credits.
 
 | Option | Meaning |
 | --- | --- |
@@ -175,7 +180,9 @@ and providers per tier, reviewer order, a Test button per endpoint; API keys go
 to the Keychain and are never shown) and `/chat` (start, follow and finish chat
 sessions; see [`fman chat`](#fman-chat)). The main page has a "Spend: tickets ·
 chat · experiments" block for the range, with chat's share of this month against
-`chat_monthly_usd`. A cost of a flat-fee plan call is shown as plan credits plus
+`chat_monthly_usd` and one row per flat-fee plan: its cost this month, the fee
+plus the top-ups of [`fman plan-purchase`](#fman-plan-purchase), which the caps
+never count. A cost of a flat-fee plan call is shown as plan credits plus
 its list price, never as money paid (see [`fman status`](#fman-status)), with a
 note under the table that says so; the cost per accepted ticket (headline,
 tables and trend) still counts plan calls at list price. The "Share of tickets
@@ -257,6 +264,49 @@ fman approve-spend <ticket>
 Allow one more cloud attempt (and its review) of the ticket past the spend
 caps, up to one daily cap's worth. `<ticket>` is the ticket id from
 `fman status`, not the issue number.
+
+## `fman plan-purchase`
+
+```bash
+fman plan-purchase <model-or-plan> <usd> [--note "<what it bought>"] [--at <date>] [--reset]
+fman plan-purchase --list
+fman plan-purchase --remove <id>
+```
+
+Record one-off money paid for a flat-fee plan on top of its monthly fee, such
+as a $9 GLM Coding Plan limit reset: `fman plan-purchase glm 9 --note "limit
+reset"`. `<model-or-plan>` is a model with `plan_usd_month` (`glm`) or the
+plan's account, which is the model's `api_key_ref` (its `base_url` when it has
+none), e.g. `keychain:foreman-inator/glm`. `<usd>` must be a positive number.
+Nothing is sent to the provider.
+
+The purchase is kept on its own list, never in the spend ledger: it does not
+count toward `daily_usd`, `monthly_usd` or `experiments_monthly_usd`, and it
+never blocks or unblocks a pay-per-token model. It is part of the plan's cost
+for the month it was paid in (the month of `--at`, this one by default): the
+spend line of [`fman status`](#fman-status) ends with `plan top-ups this
+month: $9.00 (1)`, the spend block of [`fman metrics`](#fman-metrics) lists the
+plan at its fee plus those purchases with a `Plan top-ups this month` row under
+it, and the estimated cost of a plan call (the summary comment on the issue)
+spreads that cost over the credits the plan used that month.
+
+`--reset` is for a purchase that bought the limit back: it also lifts the
+plan's pause (what `fman approve-spend` does for a plan-paused ticket) and
+starts the plan's 5-hour and weekly windows at `--at`, so `fman status` stops
+showing the limit as used up. Without it the pause stands and the worker waits
+for z.ai's own reset time.
+
+`--list` prints every purchase, oldest first: `#id  plan  when (local)  $usd
+note`. `--remove <id>` deletes a mistaken entry; the plan's cost figures follow,
+and a pause already lifted stays lifted.
+
+| Option | Meaning |
+| --- | --- |
+| `--note <text>` | What the money was for. |
+| `--at <date>` | When it was paid: `YYYY-MM-DD` or a date-time, local time. Default now. Not in the future. |
+| `--reset` | Also lift the plan's pause and count its 5-hour and weekly windows from `--at`. |
+| `--list` | List the recorded purchases instead of recording one. |
+| `--remove <id>` | Remove the purchase with that id. |
 
 ## `fman repo add`
 

@@ -172,6 +172,7 @@ Rules as implemented:
 from __future__ import annotations
 
 import logging
+import math
 import re
 import threading
 from collections import deque
@@ -182,7 +183,14 @@ from zoneinfo import ZoneInfo
 
 from foreman_inator import config as config_defaults
 from foreman_inator.config import Config, ModelEndpoint, SpendCaps
-from foreman_inator.db.store import NotFoundError, SpendApproval, SpendEntry, Store, Ticket
+from foreman_inator.db.store import (
+    NotFoundError,
+    PlanPurchase,
+    SpendApproval,
+    SpendEntry,
+    Store,
+    Ticket,
+)
 from foreman_inator.plan_quota import PlanCredits, PlanPause, PlanQuota, account_of
 from foreman_inator.proxy.budget_notice import BudgetUse
 
@@ -334,13 +342,18 @@ class PlanUse:
 
     ``fee_usd_month`` is the first model's fee (``plan_quota`` takes the tier from the
     first model that has one); ``differs`` says how the models' fees or tiers differ when
-    they do (only by hand-editing config.toml), else is empty."""
+    they do (only by hand-editing config.toml), else is empty. ``purchases_usd`` /
+    ``purchases`` (#205): the one-off money paid for the plan this month (limit resets)
+    and how many purchases that is; the month's cost (``cost_usd``) is the fee plus
+    them."""
 
     models: tuple[str, ...]
     fee_usd_month: float
     calls: int
     list_usd: float  # the same calls at pay-per-token list price
     differs: str = ""
+    purchases_usd: float = 0.0
+    purchases: int = 0
 
     @property
     def model(self) -> str:
@@ -348,8 +361,13 @@ class PlanUse:
         return ", ".join(self.models)
 
     @property
+    def cost_usd(self) -> float:
+        """What the plan cost this month: its fee plus this month's purchases (#205)."""
+        return self.fee_usd_month + self.purchases_usd
+
+    @property
     def saved_usd(self) -> float:
-        return self.list_usd - self.fee_usd_month
+        return self.list_usd - self.cost_usd
 
 
 def _plan_differs(models: Sequence[ModelEndpoint]) -> str:
@@ -429,6 +447,8 @@ class SpendSummary:
                 f"; {p.model} plan ${p.fee_usd_month:.2f}/month{differs}, not capped:"
                 f" {p.calls} calls this month, ${p.list_usd:.2f} at list price"
             )
+            if p.purchases:  # #205: one-off money for the plan this month
+                line += f"; plan top-ups this month: ${p.purchases_usd:.2f} ({p.purchases})"
         for c in self.credits:
             window = (
                 f"in the 5h window (resets {_local_time(c.resets_5h)} local)"
@@ -1553,6 +1573,54 @@ class Spend:
             self.store.close_spend_approval(existing.id)
         return self.store.approve_spend(ticket_id)
 
+    def plan_purchase(
+        self,
+        model_or_account: str,
+        usd: float,
+        *,
+        note: str | None = None,
+        at: datetime | None = None,
+        reset: bool = False,
+    ) -> PlanPurchase:
+        """`fman plan-purchase MODEL USD` (#205): one-off money paid for the plan
+        ``model_or_account`` is on (a model's name, or the account itself) on top of its
+        monthly fee, such as a limit reset. Kept in ``plan_purchases``, never a ledger
+        row: it changes no cap and holds back no cash-priced model, and only adds to
+        the plan's cost of the month ``at`` falls in (now by default; a naive ``at`` is
+        UTC). With ``reset``, a bought limit reset also lifts the plan's pause and
+        starts its windows afresh at ``at`` (``PlanQuota.reset``); without it, a pause
+        stands. Nothing is sent to the provider."""
+        try:
+            amount = float(usd)
+        except (TypeError, ValueError) as exc:
+            raise SpendError(f"{usd!r} is not a USD amount") from exc
+        if not math.isfinite(amount) or amount <= 0:
+            raise SpendError(f"the amount must be a positive number of USD, not {usd!r}")
+        now = self.now()
+        at = at if at is not None else now
+        at = at if at.tzinfo else at.replace(tzinfo=UTC)
+        if at > now:
+            raise SpendError(f"{at.isoformat()} is in the future")
+        models = self.quota.accounts.get(model_or_account) or next(
+            (
+                eps
+                for eps in self.quota.accounts.values()
+                if model_or_account in {m.name for m in eps}
+            ),
+            None,
+        )
+        if models is None:
+            raise SpendError(
+                f"{model_or_account!r} is not a model on a flat-fee plan (plan_usd_month in"
+                " config.toml), nor a plan account"
+            )
+        purchase = self.store.record_plan_purchase(
+            account_of(models[0]), amount, purchased_at=at, note=note
+        )
+        if reset:
+            self.quota.reset(models, at)
+        return purchase
+
     def resume_reason(self, ticket: Ticket) -> Literal["approved", "cap_clear"] | None:
         """For a ticket paused at the cap: why it may run again now, or None to keep
         waiting. Tickets not flagged ``spend_cap`` return None."""
@@ -1741,15 +1809,17 @@ class Spend:
 
     # ------------------------------------------------------------------ summaries
 
-    def _plan_uses(self, month: tuple[datetime, datetime]) -> tuple[PlanUse, ...]:
+    def plan_uses(self, month: tuple[datetime, datetime]) -> tuple[PlanUse, ...]:
         """One ``PlanUse`` per subscription (``plan_quota``'s accounts, in file order):
-        one fee, its models' calls and list price summed."""
+        one fee, its models' calls and list price summed, and the one-off purchases of
+        that month (#205). Read-only: ``summary`` and the metrics page's spend block."""
         if not self.quota.accounts:
             return ()
         use = self.store.plan_use(since=month[0], until=month[1])
         out = []
-        for models in self.quota.accounts.values():
+        for account, models in self.quota.accounts.items():
             got = [use.get(m.name, (0, 0.0)) for m in models]
+            bought = self.store.plan_purchases(account=account, since=month[0], until=month[1])
             out.append(
                 PlanUse(
                     tuple(m.name for m in models),
@@ -1757,6 +1827,8 @@ class Spend:
                     sum(calls for calls, _ in got),
                     sum(usd for _, usd in got),
                     _plan_differs(models),
+                    purchases_usd=sum(p.usd for p in bought),
+                    purchases=len(bought),
                 )
             )
         return tuple(out)
@@ -1770,7 +1842,7 @@ class Spend:
             exp_month = self._total("experiments", month)
             r_live = self._reserved("live", now)
             r_exp = self._reserved("experiments", now)
-        plans = self._plan_uses(month)
+        plans = self.plan_uses(month)
         credits = self.quota.usage(now) if self.quota.accounts else ()
         caps = self.caps
         rem_month = max(0.0, caps.monthly_usd - live_month - r_live)
