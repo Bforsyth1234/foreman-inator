@@ -469,7 +469,8 @@ through a recorded ticket), `/failures`, `/experiments`, `/resources` (what
 Ollama holds, memory and local slots), `/experiments/manage` (start,
 propose and promote experiments), `/activity` (live work, with a Retry button
 on flagged tickets), `/settings` (edit config; saved changes apply on the
-worker's next poll) and `/tiers` (models and providers per tier). See
+worker's next poll) and `/tiers` (models and providers per tier, with each
+model's reasoning effort). See
 [how-it-works.md](how-it-works.md#metrics-and-the-trace-viewer).
 
 ## 8. Stopping, restarting and uninstalling

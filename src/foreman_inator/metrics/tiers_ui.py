@@ -183,8 +183,10 @@ def endpoint_from_form(form: Mapping[str, str], base: ModelEndpoint | None = Non
     """The endpoint the form describes (``api_key_ref`` from ``key_name``). ``base``:
     the endpoint being edited, whose fields the form does not show (``plan_usd_month``,
     ``plan_tier``, ``attempt_budget_usd``) are kept; a new endpoint gets their defaults.
-    Raises ``ConfigError``/``_Fail`` on a malformed field; the rest is ``validated``'s
-    job."""
+    ``reasoning_effort`` (GH #207) comes from the form when it has the field: ``""`` is
+    "Provider default", so the key leaves config.toml; a form without the field keeps
+    ``base``'s. Raises ``ConfigError``/``_Fail`` on a malformed field; the rest is
+    ``validated``'s job."""
     tier_text = form.get("tier", "").strip()
     if not tier_text.isdigit():
         raise _Fail("tier must be 1, 2 or 3")
@@ -200,6 +202,8 @@ def endpoint_from_form(form: Mapping[str, str], base: ModelEndpoint | None = Non
         wire=form.get("wire", "openai").strip() or "openai",  # type: ignore[arg-type]
         vision=form.get("vision") == "1",
     )
+    if "reasoning_effort" in form:  # an unknown name is left for ``validated`` to refuse
+        shown["reasoning_effort"] = form["reasoning_effort"].strip() or None
     if base is None:
         return ModelEndpoint(**shown)  # type: ignore[arg-type]
     return replace(base, **shown)  # type: ignore[arg-type]
@@ -355,6 +359,8 @@ def _hidden(name: str, value: str) -> str:
 def _endpoint_row(guard: forms.FormGuard, m: ModelEndpoint, first: bool, last: bool) -> str:
     name = _hidden("name", m.name)
     flags = [m.kind, f"wire {m.wire}", f"family {m.family}"]
+    if m.reasoning_effort:
+        flags.append(f"reasoning effort {m.reasoning_effort}")
     if m.vision:
         flags.append("vision")
     up = "" if first else guard.form(f"{PATH}/endpoint/move", name + _hidden("dir", "up"),
@@ -391,9 +397,19 @@ def _input(name: str, label: str, value: str, typ: str = "text") -> str:
     return f'<label>{e(label)} <input type="{typ}" name="{e(name)}" value="{e(value)}"></label> '
 
 
-def _choice(name: str, label: str, options: Sequence[str], current: str) -> str:
+def _choice(
+    name: str,
+    label: str,
+    options: Sequence[str],
+    current: str,
+    labels: Mapping[str, str] | None = None,
+) -> str:
+    """A ``<select>`` with ``current`` selected. ``labels`` (GH #207): the text shown for
+    an option whose value is not what the user should read, as ``{"": "Provider
+    default"}``; an option without one shows its value."""
+    shown = labels or {}
     opts = "".join(
-        f'<option value="{e(o)}"{" selected" if o == current else ""}>{e(o)}</option>'
+        f'<option value="{e(o)}"{" selected" if o == current else ""}>{e(shown.get(o, o))}</option>'
         for o in options
     )
     return f'<label>{e(label)} <select name="{e(name)}">{opts}</select></label> '
@@ -411,6 +427,7 @@ def _endpoint_form(guard: forms.FormGuard, cfg: Config, request: Request) -> str
         "family": "",
         "wire": "openai",
         "key_name": "",
+        "reasoning_effort": "",  # "" = Provider default (GH #207)
     }
     vision = False
     key_ref: str | None = None
@@ -431,6 +448,7 @@ def _endpoint_form(guard: forms.FormGuard, cfg: Config, request: Request) -> str
                 family=m.family,
                 wire=m.wire,
                 key_name=key_name,
+                reasoning_effort=m.reasoning_effort or "",
             )
             vision, key_ref = m.vision, m.api_key_ref
         else:
@@ -453,6 +471,15 @@ def _endpoint_form(guard: forms.FormGuard, cfg: Config, request: Request) -> str
         + _input("base_url", "Base URL", v["base_url"])
         + _choice("wire", "Wire", list(config_mod.WIRES), v["wire"])
         + _input("family", "Family", v["family"])
+        + _choice(
+            "reasoning_effort",
+            "Reasoning effort",
+            ["", *config_mod.REASONING_EFFORTS],
+            v["reasoning_effort"],
+            labels={"": "Provider default"},
+        )
+        + "<small>Less reasoning uses fewer credits but can lower the first-try pass rate."
+        " Takes effect when the worker restarts.</small> "
         + '<label><input type="checkbox" name="vision" value="1"'
         + (" checked" if vision else "")
         + "> Takes images (vision)</label> "

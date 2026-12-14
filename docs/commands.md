@@ -116,7 +116,10 @@ Tickets by column with their current attempt, flags, waits and PR numbers,
 then the repo count, spend and sandbox lines, the Ollama line (`Ollama: N loaded
 (X GB)` or `Ollama: unreachable (...)`, when a model is local) and one line per
 installed plugin (or `Plugins: none`). Read-only; works with the worker stopped.
-What each line means: [setup.md](setup.md#6-reading-fman-status).
+An attempt on a model whose `reasoning_effort` is set names it after the tier,
+`attempt 2 (first, glm, tier 2, reasoning effort high): running`; a model without
+one shows the tier alone. What each line means:
+[setup.md](setup.md#6-reading-fman-status).
 
 The spend line ends with the chat figure: `chat $x today, $y of $z this month
 (tickets $a today, $b this month)`, with `[chat sub-cap reached]` once chat has
@@ -171,8 +174,9 @@ queue, and a **Retry** button on each flagged ticket that does what
 `allowed_users`, repos and per-repo settings; a save is validated like
 `config.load` and the running worker picks it up on its next poll, except the
 fields listed under [configuration.md](configuration.md)) and `/tiers` (models
-and providers per tier, reviewer order, a Test button per endpoint; API keys go
-to the Keychain and are never shown) and `/chat` (start, follow and finish chat
+and providers per tier, each model's reasoning effort, reviewer order, a Test
+button per endpoint; API keys go to the Keychain and are never shown) and
+`/chat` (start, follow and finish chat
 sessions; see [`fman chat`](#fman-chat)). The main page has a "Spend: tickets ·
 chat · experiments" block for the range, with chat's share of this month against
 `chat_monthly_usd`. A cost of a flat-fee plan call is shown as plan credits plus
