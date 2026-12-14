@@ -27,6 +27,7 @@ Layout (every key optional; missing keys take the defaults below)::
     file_locks = "strict"  # strict | optimistic: overlapping tickets wait, or run and settle (#196)
     embedding_model = "embeddinggemma"   # kNN router (#23); local, never a writer rung
     # classifier_model = "inkling-2-mini"  # local model that only sorts issues (never a rung)
+    # router_model = "glm"  # #179: the rules router asks it first (local model as fallback)
     knn_threshold = 50   # accepted tickets before the kNN start rule replaces the rules
     explore_rate = 0.10  # share of tickets started one tier lower (#23)
     failure_labels = true  # label every kickback's failure step (#27), local model
@@ -510,11 +511,19 @@ class Config:
     embedding_base_url: str = OLLAMA_URL
     allow_cloud_embedder: bool = False
     embedding_api_key_ref: str | None = None
-    #: The local model for the small jobs (router, clarity check, failure labels). A
-    #: ``[[models]]`` name, or an Ollama model that is then served by the proxy but is never
-    #: a writer rung. None: the first local model of the lowest tier that has one.
+    #: The local model for the small jobs (the router's fallback, clarity check, failure
+    #: labels). A ``[[models]]`` name, or an Ollama model that is then served by the proxy
+    #: but is never a writer rung. None: the first local model of the lowest tier that has
+    #: one.
     classifier_model: str | None = None
     classifier_base_url: str = OLLAMA_URL  # loopback only (7c)
+    #: #179: the ``[[models]]`` entry the rules router asks first to size an issue (small /
+    #: normal / large), before the local ``classifier_model``. None: the local classifier
+    #: alone, as before. A cloud entry is called only through the proxy, inside the spend
+    #: caps, and only for a repo that may use cloud models; any failure goes to the local
+    #: classifier, then tier 2. Routing only: the clarify check and failure labels keep
+    #: ``classifier_model``.
+    router_model: str | None = None
     knn_threshold: int = 50  # accepted tickets before kNN replaces the rules router
     knn_k: int = 10  # neighbours that vote
     knn_timeout_seconds: float = 5.0  # one route-time embedding call, wall clock
@@ -773,6 +782,7 @@ def _validate_learning(cfg: Config) -> None:
     if cfg.embedding_api_key_ref is not None:
         parse_key_ref(cfg.embedding_api_key_ref)
     _validate_classifier(cfg)
+    _validate_router_model(cfg)
     for name in ("knn_threshold", "knn_k"):
         if getattr(cfg, name) < 1:
             raise ConfigError(f"{name} must be >= 1")
@@ -810,6 +820,17 @@ def _validate_classifier(cfg: Config) -> None:
         raise ConfigError("classifier_model must not be empty or the embedding model")
     if clf.kind != "local":
         raise ConfigError(f"classifier_model {clf.name!r} is a cloud model; it must be local")
+
+
+def _validate_router_model(cfg: Config) -> None:
+    """#179: ``router_model`` is unset or names a ``[[models]]`` entry (local or cloud)."""
+    name = cfg.router_model
+    if name is None:
+        return
+    if not isinstance(name, str) or not name.strip():
+        raise ConfigError("router_model must be a model name or left unset")
+    if name not in {m.name for m in cfg.models}:
+        raise ConfigError(f"router_model names unknown model {name!r}")
 
 
 def _validate_wave17(cfg: Config) -> None:
@@ -1228,6 +1249,7 @@ _LEARNING_TYPES: dict[str, Any] = {
     "embedding_api_key_ref": str,
     "classifier_model": str,
     "classifier_base_url": str,
+    "router_model": str,  # #179
     "knn_threshold": int,
     "knn_k": int,
     "knn_timeout_seconds": float,

@@ -7,12 +7,13 @@ attempt only; escalation after that is #16's job. The order:
    ``route_reason`` says which label and who applied it (``Override.from_event`` reads the
    poller's ``TicketRequested.tier_override`` / ``TierOverride`` events).
 2. Otherwise a small local model classifies the issue as small / normal / large with
-   ``prompts/router-v1.md``, mapped to tier 1 / 2 / 3.
+   ``prompts/router-v1.md``, mapped to tier 1 / 2 / 3. With ``router_model`` set (issue
+   #179, below) that ``[[models]]`` entry is asked first instead.
 3. Anything that goes wrong (no local classifier, a cloud classifier not explicitly
    allowed, an HTTP error, a timeout, an answer that is not exactly one of the three
    labels) gives tier 2 with a reason starting ``router fallback:`` and saying what
-   happened. ``route`` never raises and never waits longer than ``timeout`` seconds (plus the
-   cold-load allowance below, when it applies).
+   happened. ``route`` never raises, and each call it makes waits at most ``timeout``
+   seconds (plus the cold-load allowance below, when it applies).
 
 Tiers with no model configured are skipped upward (tier 1 missing -> tier 2, ...). If no
 tier at or above the wanted one has a model, the highest configured tier below it is used.
@@ -27,6 +28,17 @@ span under the ``route`` span opened here, with the prompt version taken from th
 ``x-fman-prompt-version`` header (``router-v1@<hash[:8]>``) so #24 can tell router
 variants apart.
 
+``router_model`` (issue #179): the ``[[models]]`` entry ``config.router_model`` names is
+asked to size the issue first, with the same prompt; the classifier above is then its
+fallback. It is asked only through the proxy (never a loopback ``base_url``), so its call
+is inside the spend caps, and a cloud one only when ``cloud_allowed(ticket.repo)`` is
+True: without the check nothing is sent (#49: a local-only repo's issue never leaves the
+Mac). When it is skipped or fails (an HTTP error, a timeout, a spend-cap refusal, a
+paused plan, an answer that is not one of the labels), the classifier sizes the issue and
+the reason says what happened to the router model. Nothing here pauses or flags a ticket.
+Its call gets ``ROUTER_MODEL_MAX_TOKENS`` because a thinking model's reasoning counts
+toward ``max_tokens``; no ``reasoning_effort`` is sent for it.
+
 The issue text is untrusted: it is fenced between BEGIN/END markers with look-alike
 markers defused, and cut to a character budget. The answer is parsed strictly
 (``parse_label``).
@@ -38,7 +50,8 @@ gets ``timeout + cold_load_allowance`` seconds, and the log says "waiting for co
 of <model>". A timeout on a model that was not seen loaded before the call, which is
 loaded now, is retried once (with the allowance): the load finished during the call.
 Without ``watch``, or when Ollama cannot be asked, the call has ``timeout`` and no retry.
-So the longest wait is ``2 * (timeout + cold_load_allowance)``.
+So the longest wait is ``2 * (timeout + cold_load_allowance)``, plus ``timeout`` when a
+cloud ``router_model`` is asked first (a local one gets the same again).
 
 Later routers (#23 nearest neighbours) fall back to ``route`` below their threshold;
 ``resolve_tier`` and ``Override`` are shared so they skip tiers and honour overrides the
@@ -90,6 +103,11 @@ MAX_RESPONSE_BYTES = 64 * 1024
 # Mini on Ollama thinks even with reasoning_effort "none" and only hides it: measured
 # 64-162 completion tokens for a one-word label, and an empty answer at 16 (2026-11-23).
 MAX_TOKENS = 512
+#: #179: the output cap for a call to ``router_model``, which may be a thinking model.
+#: Effort is thinking, and thinking counts toward ``max_tokens``, so the answer (one
+#: word) needs room for it: the same room as a call that names no limit
+#: (``proxy.server.DEFAULT_MAX_OUT``). The verdict is still bounded by MAX_ANSWER_CHARS.
+ROUTER_MODEL_MAX_TOKENS = 4_096
 ERROR_DETAIL_BUDGET = 200
 
 PROMPT_VERSION_HEADER = "x-fman-prompt-version"
@@ -311,6 +329,27 @@ def default_classifier(models: Config | Iterable[ModelEndpoint]) -> ModelEndpoin
     return None
 
 
+def _router_model(config: Config | Iterable[ModelEndpoint]) -> ModelEndpoint | None:
+    """#179: the ``[[models]]`` entry ``router_model`` names, asked to size an issue before
+    the classifier. None when the setting is unset, when ``config`` is a bare model list,
+    or when no entry has that name (``from_dict`` refuses the last at load)."""
+    if not isinstance(config, Config) or config.router_model is None:
+        return None
+    return next((m for m in config.models if m.name == config.router_model), None)
+
+
+def _cloud_refusal(cloud_allowed: Callable[[str], bool] | None, repo: str) -> str | None:
+    """#49: why this repo's issue may not go to a cloud ``router_model``; None when it
+    may. No check, or one that raises, means it may not (fail closed)."""
+    if cloud_allowed is None:
+        return "no cloud check was given"
+    try:
+        allowed = bool(cloud_allowed(repo))
+    except Exception:
+        return "the cloud check failed"
+    return None if allowed else f"{repo} is local-only"
+
+
 # --------------------------------------------------------------------------- the call
 
 
@@ -461,17 +500,22 @@ def classify(
     timeout: float,
     watch: ModelWatch | None = None,
     cold_load_allowance: float = DEFAULT_COLD_LOAD_ALLOWANCE,
+    max_tokens: int = MAX_TOKENS,
+    no_reasoning_effort: bool = False,
 ) -> str:
     """One chat-completions call to ``url`` (a proxy ``.../v1`` base); returns the raw
-    answer text. Raises RouterError on anything but a 200 with a text answer."""
+    answer text. Raises RouterError on anything but a 200 with a text answer.
+
+    ``max_tokens``: the output cap. ``no_reasoning_effort`` (#179, a call to the
+    ``router_model``): no ``reasoning_effort`` is sent for a local model."""
     body: dict[str, Any] = {
         "model": classifier.name,
         "messages": messages,
         "temperature": 0,
-        "max_tokens": MAX_TOKENS,
+        "max_tokens": max_tokens,
         "stream": False,
     }
-    if classifier.kind == "local":
+    if classifier.kind == "local" and not no_reasoning_effort:
         body["reasoning_effort"] = "none"  # Ollama: turn thinking off where the model can
     headers = {"content-type": "application/json"}
     if prompt_version:
@@ -500,6 +544,8 @@ def route(
     override: Override | None = None,
     classifier: ModelEndpoint | None = None,
     allow_cloud_classifier: bool = False,
+    router: ModelEndpoint | None = None,
+    cloud_allowed: Callable[[str], bool] | None = None,
     timeout: float = DEFAULT_TIMEOUT,
     template: PromptRef | None = None,
     watch: ModelWatch | None = None,
@@ -511,9 +557,17 @@ def route(
     ``proxy``: a ``ModelProxy``; the call goes through ``proxy.context(label="route")``
     opened inside the ``route`` span, so its ``llm.call`` is a child of ``route``. Or
     ``base_url``: an OpenAI base URL on loopback (the proxy's own ``.../v1``); anything
-    else is refused. ``classifier`` defaults to ``default_classifier(config)``."""
+    else is refused. ``classifier`` defaults to ``default_classifier(config)``.
+
+    ``router`` (#179): the model asked to size the issue before ``classifier``. Defaults
+    to the ``router_model`` entry of ``config`` (None when unset or not a ``[[models]]``
+    entry). It is asked only through ``proxy``, and a cloud one only when
+    ``cloud_allowed(ticket.repo)`` is True (no ``cloud_allowed`` given: never).
+    ``cloud_allowed`` is ``repo -> bool``, False for a local-only repo (#49)."""
     if classifier is None and isinstance(config, Config):
         classifier = default_classifier(config)
+    if router is None:
+        router = _router_model(config)
     models = config.models if isinstance(config, Config) else tuple(config)
     tiers = configured_tiers(models)
     if override is not None:
@@ -535,6 +589,8 @@ def route(
             base_url=base_url,
             classifier=classifier,
             allow_cloud_classifier=allow_cloud_classifier,
+            router=router,
+            cloud_allowed=cloud_allowed,
             timeout=timeout,
             template=template,
             watch=watch,
@@ -591,6 +647,8 @@ def _classify_route(
     base_url: str | None,
     classifier: ModelEndpoint | None,
     allow_cloud_classifier: bool,
+    router: ModelEndpoint | None,
+    cloud_allowed: Callable[[str], bool] | None,
     timeout: float,
     template: PromptRef | None,
     watch: ModelWatch | None = None,
@@ -599,14 +657,18 @@ def _classify_route(
     name: str | None = None
     digest: str | None = None
     clf = classifier
-    raw: str | None = None
+    raw: str | None = None  # the classifier's answer as sent
+    notes: list[str] = []  # #179: what became of the router model, told in the reason
+
+    def tail() -> str:
+        return "".join(f"; {note}" for note in notes)
 
     def fallback(why: str) -> Route:
         log.warning("router fallback for ticket %s: %s", getattr(ticket, "id", "?"), why)
         return _routed(
             Route(
                 tier=FALLBACK_TIER,
-                reason=f"router fallback: {why}; using tier {FALLBACK_TIER}",
+                reason=f"router fallback: {why}{tail()}; using tier {FALLBACK_TIER}",
                 source="fallback",
                 raw_label=None if raw is None else raw[:MAX_ANSWER_CHARS],
                 prompt_name=name,
@@ -617,24 +679,80 @@ def _classify_route(
             tiers,
         )
 
+    def sized(by: ModelEndpoint, label: str, answer: str) -> Route:
+        """The pick of the model that sized the issue: the router model, or the classifier."""
+        tier = LABEL_TIERS[label]
+        return _routed(
+            Route(
+                tier=tier,
+                reason=f"rules: {name} classified the issue as {label} -> tier {tier} "
+                f"(classifier {by.name}){tail()}",
+                source="classifier",
+                label=label,
+                raw_label=answer[:MAX_ANSWER_CHARS],
+                prompt_name=name,
+                prompt_hash=digest,
+                classifier=by.name,
+                requested_tier=tier,
+            ),
+            tiers,
+        )
+
     try:
         ref = template or load_router_template()
         name, digest = ref.name, ref.sha256
         if clf is None:
             clf = default_classifier(models)
         if clf is None:
-            return fallback("no local model configured to classify with")
-        if clf.is_cloud and not allow_cloud_classifier:
-            return fallback(
-                f"classifier {clf.name} is a cloud model; classification stays local (7c)"
-            )
+            blocked: str | None = "no local model configured to classify with"
+        elif clf.is_cloud and not allow_cloud_classifier:
+            blocked = f"classifier {clf.name} is a cloud model; classification stays local (7c)"
+        else:
+            blocked = None
+        if blocked is not None and router is None:
+            return fallback(blocked)
+        repo = str(getattr(ticket, "repo", "") or "")
         messages = build_messages(
-            repo=str(getattr(ticket, "repo", "") or ""),
+            repo=repo,
             title=str(getattr(ticket, "title", "") or ""),
             body=str(getattr(ticket, "request", "") or ""),
             template=ref,
         )
         pv = _prompt_version(name, digest)
+        if router is not None:
+            # #179: the router model sizes the issue first; the classifier is its fallback.
+            if proxy is None:
+                notes.append(f"router model {router.name} not asked (no model proxy)")
+            elif router.is_cloud and (why := _cloud_refusal(cloud_allowed, repo)) is not None:
+                notes.append(f"router model {router.name} is a cloud model ({why}); not asked")
+            else:
+                try:
+                    with proxy.context(label="route", prompt_version=pv) as ctx:
+                        answer = classify(
+                            url=ctx.base_url,
+                            classifier=router,
+                            messages=messages,
+                            prompt_version=pv,
+                            timeout=timeout,
+                            watch=watch,
+                            cold_load_allowance=cold_load_allowance,
+                            max_tokens=ROUTER_MODEL_MAX_TOKENS,
+                            no_reasoning_effort=True,
+                        )
+                    label = parse_label(answer)
+                except Exception as exc:  # whatever went wrong, the classifier is asked next
+                    why = str(exc) if isinstance(exc, RouterError) else type(exc).__name__
+                    log.warning(
+                        "router model %s did not size ticket %s (%s); asking the classifier",
+                        router.name,
+                        getattr(ticket, "id", "?"),
+                        why,
+                    )
+                    notes.append(f"router model {router.name} failed ({why})")
+                else:
+                    return sized(router, label, answer)
+        if blocked is not None:
+            return fallback(blocked)
         if proxy is not None:
             with proxy.context(label="route", prompt_version=pv) as ctx:
                 raw = classify(
@@ -666,22 +784,7 @@ def _classify_route(
         return fallback(str(exc))
     except Exception as exc:  # routing must never take the worker down
         return fallback(f"router error ({type(exc).__name__})")
-    tier = LABEL_TIERS[label]
-    return _routed(
-        Route(
-            tier=tier,
-            reason=f"rules: {name} classified the issue as {label} -> tier {tier} "
-            f"(classifier {clf.name})",
-            source="classifier",
-            label=label,
-            raw_label=raw[:MAX_ANSWER_CHARS],
-            prompt_name=name,
-            prompt_hash=digest,
-            classifier=clf.name,
-            requested_tier=tier,
-        ),
-        tiers,
-    )
+    return sized(clf, label, raw)
 
 
 __all__ = [

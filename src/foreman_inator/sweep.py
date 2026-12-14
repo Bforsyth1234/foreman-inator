@@ -248,7 +248,9 @@ def label_router(issue: Issue) -> tuple[int, str]:
 def classifier_router(config: Config, repo: str) -> Router:
     """The rules router (``routing.rules.route``) per issue: a ``tier:N`` label wins, else
     its small local classifier, called on its loopback ``base_url`` (local only, 7c: a
-    cloud classifier is refused there, giving the fallback tier)."""
+    cloud classifier is refused there, giving the fallback tier). A configured
+    ``router_model`` (#179) is asked only through the proxy, so the preview does not ask
+    it and the reason says so; the worker's route may differ."""
     from foreman_inator.routing import rules
 
     clf = rules.default_classifier(config)

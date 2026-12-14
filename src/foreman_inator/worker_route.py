@@ -99,11 +99,14 @@ covers the issue). Side B's opponent is pinned later, on its first attempt
 
 Local-only repos (#49)
 ----------------------
-The router and the clarify check only ever call a local classifier (``routing.route`` and
-``clarify.assess`` are called without ``allow_cloud_classifier``), and for a repo with
-``cloud = false`` the kNN router is given ``allow_cloud_embedder=False`` whatever the
-config says, so its issue text never reaches a cloud embedder. ``limits`` caps its
-escalation ladder at the local rungs (``escalation.with_cloud``).
+The clarify check only ever calls a local classifier (``clarify.assess``), and so does
+the router's fallback (``routing.route`` is called without ``allow_cloud_classifier``).
+A cloud ``router_model`` (#179) gets the same check as a cloud splitter,
+``cloud_allowed(repo)`` (``store.repo_allows_cloud``): for a repo with ``cloud = false``
+it is skipped, not asked, so its issue text never leaves the Mac. For such a repo the
+kNN router is given ``allow_cloud_embedder=False`` whatever the config says, so its issue
+text never reaches a cloud embedder either. ``limits`` caps its escalation ladder at the
+local rungs (``escalation.with_cloud``).
 
 Crash safety (routing): killed after ``route_knn`` but before that transaction, nothing
 is stored (``routed_tier`` NULL), so the ticket is routed again; the new ticket's vector
@@ -170,7 +173,8 @@ class RouteSteps:
     api: Any
     proxy: Any
     #: #50/#49: ``repo -> bool``, False for a local-only repo (its issue is never sent to
-    #: a cloud splitter). None: every repo may (the wiring step passes the #49 check).
+    #: a cloud splitter, nor to a cloud ``router_model``, #179). None: every repo may (the
+    #: wiring step passes the #49 check).
     split_cloud_allowed: Callable[[str], bool] | None = None
 
     # ------------------------------------------------------------------ clarify (#44)
@@ -288,6 +292,7 @@ class RouteSteps:
                     t,
                     config=self.config,
                     proxy=self.proxy,
+                    cloud_allowed=self._cloud_allowed,  # #179: a cloud router_model
                     timeout=float(self.config.router_timeout_seconds),
                     watch=self.ollama_watch,  # type: ignore[attr-defined]
                     cold_load_allowance=float(self.config.cold_load_timeout_seconds),
