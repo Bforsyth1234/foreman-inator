@@ -801,6 +801,18 @@ def _dots(svg: str) -> list[tuple[str, str, str]]:
     )
 
 
+def _hits(svg: str) -> list[tuple[float, float, float, float, str]]:
+    """Every hit target of a chart, in order: (x, y, width, height, title)."""
+    return [
+        (float(a), float(b), float(c), float(d), t)
+        for a, b, c, d, t in re.findall(
+            r'<rect class="hit" fill="transparent" x="([\d.]+)" y="([\d.]+)" '
+            r'width="([\d.]+)" height="([\d.]+)"><title>([^<]*)</title></rect>',
+            svg,
+        )
+    ]
+
+
 def _lines(svg: str) -> list[tuple[str, str]]:
     """Every line of a chart: (class, points)."""
     return re.findall(r'<polyline class="([^"]*)" points="([^"]*)"/>', svg)
@@ -854,6 +866,33 @@ def test_line_chart_dots_say_their_value_and_the_tickets_behind_them() -> None:
     )
     assert [t for _, _, t in _dots(svg)] == ["a: $0.50 (3 accepted)", "c: $1.00 (1 accepted)"]
     assert [t for _, _, t in _dots(line_chart([("a", 0.5)], label="L", fmt=str))] == ["a: 0.5"]
+
+
+def test_line_chart_dots_have_a_wide_hit_target() -> None:
+    """#191: beside each dot sits a transparent column as high as the plot and as wide
+    as the room up to the points next to it, carrying the dot's text: the value shows
+    from anywhere in the column, not only on the 3.5 px dot. The columns share edges
+    and never overlap, so no point's target hides a neighbour's."""
+    svg = line_chart(
+        [("<a>", 0.5), ("b", None), ("c", 1.0)], label="L", fmt=format_cost, counts=[3, 0, 1]
+    )
+    assert _hits(svg) == [
+        (64.0, 16.0, 280.0, 164.0, "&lt;a&gt;: $0.50 (3 accepted)"),  # plot edge to x(b)
+        (344.0, 16.0, 280.0, 164.0, "c: $1.00 (1 accepted)"),  # x(b) to the plot edge
+    ]
+    assert _hits(line_chart([("2026-11-02", 0.5)], label="L", fmt=format_cost)) == [
+        (64.0, 16.0, 560.0, 164.0, "2026-11-02: $0.50")
+    ]
+    dense = line_chart([(str(i), float(i)) for i in range(30)], label="L", fmt=str)
+    hits = _hits(dense)
+    assert len(hits) == 30
+    for (x0, _, w0, _, _), (x1, _, _, _, _) in zip(hits, hits[1:], strict=False):
+        assert x0 + w0 == pytest.approx(x1, abs=0.2)  # 19.3 px apart: only an edge in common
+    # Each dot is over its own column (the end points sit on the plot's edge, where
+    # their column is cut).
+    for (x0, _, w0, _, _), (dx, _, _) in zip(hits, _dots(dense), strict=True):
+        assert x0 <= float(dx) <= x0 + w0
+    assert (hits[0][0], hits[-1][0] + hits[-1][2]) == (64.0, 624.0)  # within the plot
 
 
 @pytest.mark.parametrize(
