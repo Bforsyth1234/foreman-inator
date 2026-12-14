@@ -47,7 +47,7 @@ from foreman_inator.runner.opencode import (
 )
 from foreman_inator.runner.worktree import GitIdentity, WorktreeManager
 from foreman_inator.spend import Spend
-from foreman_inator.tracing.recorder import chat_recording_path
+from foreman_inator.tracing.recorder import chat_recording_path, load_recording
 
 OLLAMA = "http://127.0.0.1:11434/v1"
 SMALL = ModelEndpoint("qwen-small", 1, "local", "qwen3:8b", OLLAMA, "qwen")
@@ -967,6 +967,20 @@ def test_no_secrets_in_events_or_recordings(h: Harness):
     for secret in ("sk-ant-", "abcdefghijkl123", API_KEY, FAKE_TOKEN):
         assert secret not in recorded, secret
     assert "[redacted]" in shown and "my key is" in recorded
+
+
+@pytest.mark.parametrize("effort", ["high", None])
+def test_the_chat_recording_header_carries_the_rung_models_reasoning_effort(h: Harness, effort):
+    """#206: the effort the rung's model was configured with when the session started
+    (null for a model without one); what the model took is on the call spans."""
+    models = (dataclasses.replace(SMALL, reasoning_effort=effort), BIG, CLAUDE)
+    mgr = h.manager(config=dataclasses.replace(h.config, models=models))
+    mgr.start(REPO)
+    h.run(mgr, 1, "edit", ("edit", "app.py", "x = 6\n"))
+    mgr.shutdown()  # closes the recording (the .jsonl.gz of a session at rest)
+    rec = load_recording(chat_recording_path(h.home / "recordings", 1))
+    assert rec.header["model"] == SMALL.name  # tier 1, the rung the session started on
+    assert rec.header["reasoning_effort"] == effort
 
 
 # --------------------------------------------------------------------------- review fixes

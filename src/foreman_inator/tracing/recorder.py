@@ -17,7 +17,8 @@ header first, result last) and gzipped on `close()`. `load_recording()` reads ei
 back through fde-kit's `RunRecord.load`. Row shapes (fde-kit's fields first, then ours):
 
     header  kind, version, run_id ("t<ticket>-a<attempt>[-review]"), model, ticket_id,
-            attempt_id, role, trace_id, base_commit, variant_id, tier, started_at, ...extra
+            attempt_id, role, trace_id, base_commit, variant_id, tier, reasoning_effort,
+            started_at, ...extra
     user    kind, turn, text, actor="user", by, ts                     (the session prompt)
     llm     kind, turn, actor="model", text, stop_reason, tool_calls[{id,name,input}],
             raw_content, usage{input_tokens,output_tokens}, seq, ts, model, request,
@@ -31,6 +32,11 @@ A chat recording's header has `run_id` "chat-<id>", `chat_session_id`, `role` "c
 no ticket or attempt id; `Recorder(dir, None, session_id, role="chat")` (or
 `chat_recorder(dir, session_id)`) opens it and `get_recorder(session_id, "chat")` finds it.
 The registry key includes the role, so a chat id never meets an attempt's.
+
+`reasoning_effort` in a header is what the model's `[[models]]` entry had set when the
+attempt (or chat session) started, null when nothing was (#206). It is what was asked for,
+not what the model took: a call the proxy had to drop it for says so on its span
+(`llm.dropped_params`) and in the proxy's response header.
 
 `turn` is the number of `llm` rows so far (a tool row belongs to the model turn before it).
 
@@ -115,6 +121,7 @@ class Recorder:
         model: str = "",
         variant_id: str | None = None,
         tier: int | None = None,
+        reasoning_effort: str | None = None,
         **header_extra: Any,
     ):
         chat = role == CHAT_ROLE
@@ -162,6 +169,7 @@ class Recorder:
                 "base_commit": base_commit,
                 "variant_id": variant_id,
                 "tier": tier,
+                "reasoning_effort": reasoning_effort,  # #206: configured, null if unset
                 "started_at": utc_now(),
                 **header_extra,
             }

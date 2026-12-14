@@ -277,6 +277,8 @@ class ModelEndpoint:
     #: model's writer and chat calls (``proxy.server``); None: nothing is sent and the
     #: provider's default applies. Reasoning is billed as output: on glm-5.4 the default
     #: is ``max``, and reasoning was about 40% of an attempt's plan credits (#187).
+    #: Recorded as configured (#206): the attempt's recording header and span say this
+    #: value; the call spans say when the proxy had to drop it.
     reasoning_effort: str | None = None
     #: #175: when z.ai resets the plan's week, ``"<weekday> <HH:MM> <UTC offset>"`` as its
     #: dashboard shows it (``"Saturday 00:19 +08:00"``). The weekly credits are then

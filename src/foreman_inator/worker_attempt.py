@@ -613,6 +613,9 @@ class AttemptSteps:
         att = self.store.update_attempt(att.id, variant_id=variant)
         out_path = self.traces_dir / str(ticket.id) / f"attempt-{att.id}-verify.log"
         vr = None
+        # #206: the effort this attempt runs with, from the endpoint in hand when it starts
+        # (``models`` does not change on a config reload); the call spans say if it was dropped.
+        effort = getattr(endpoint, "reasoning_effort", None)
         with (
             self._trace(ticket),  # type: ignore[attr-defined]
             tracing.attempt_span(
@@ -623,6 +626,7 @@ class AttemptSteps:
                 trigger=att.trigger,
                 branch=wt.branch,
                 base_commit=wt.base_sha,
+                reasoning_effort=effort,
             ) as span,
             tracing.Recorder(
                 self.recordings_dir,
@@ -633,6 +637,7 @@ class AttemptSteps:
                 model=endpoint.name,
                 variant_id=variant,
                 tier=att.tier,
+                reasoning_effort=effort,
             ) as rec,
             memory.attempt_snapshots(  # #59: memory + Ollama state at start and end
                 span,

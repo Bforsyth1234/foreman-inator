@@ -431,9 +431,14 @@ def attempt_span(
     trigger: str,
     branch: str | None = None,
     base_commit: str | None = None,
+    reasoning_effort: str | None = None,
 ) -> Iterator[Span]:
     """The `attempt` span; call inside `ticket_span`. While open, `record_llm_call` and
-    `record_tool_call` for this attempt id (from any thread or task) attach to it."""
+    `record_tool_call` for this attempt id (from any thread or task) attach to it.
+
+    `reasoning_effort` is the model's configured effort when the attempt started (#206:
+    read from the endpoint the attempt runs with); None leaves `attempt.reasoning_effort`
+    off. Whether the model took it is on the call spans (`llm.dropped_params`)."""
     info = _ticket.get()
     parent = trace.get_current_span().get_span_context()
     trace_id = trace.format_trace_id(parent.trace_id) if parent.is_valid else None
@@ -446,6 +451,7 @@ def attempt_span(
             "attempt.trigger": trigger,
             "attempt.branch": branch,
             "attempt.base_commit": base_commit,
+            "attempt.reasoning_effort": reasoning_effort,
         }
     )
     sid = _derive(trace_id, "attempt", attempt_id) if trace_id else None
