@@ -13,7 +13,7 @@ from foreman_inator.tickets.prompt import trusted_parts
 def test_the_worker_passes_the_prompts_own_rules_to_the_driver(tmp_path: Path):
     env = Env(tmp_path)
     try:
-        n = env.gh.create_issue(REPO, "Add feature", "Add feature().", author=USER)
+        n = env.gh.human_issue(REPO, "Add feature", "Add feature().", author=USER)
         env.gh.apply_label(REPO, n, "agent", by=USER)
         env.once(passing())
         (prompt,) = env.driver.prompts[:1]

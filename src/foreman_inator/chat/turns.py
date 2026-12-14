@@ -11,13 +11,17 @@ from dataclasses import replace
 from typing import Any
 
 from foreman_inator.chat.data import (
+    NO_ISSUE_IN_REPLY,
     ChatError,
     ChatTurn,
     Command,
     Rung,
 )
 from foreman_inator.chat.helpers import (
+    issue_action,
+    issue_prompt,
     parse_command,
+    parse_issue_draft,
     text_delta,
 )
 from foreman_inator.chat.live import (
@@ -51,15 +55,24 @@ class _TurnsMixin:
     def send(self, session_id: int, text: str) -> ChatTurn | Command:
         """One user line: a command is handled here (its reply is an ``info`` event);
         text starts a turn on the current tier's model, on its own thread. Refused
-        (``ChatError``) while the session is busy: no queueing (7e)."""
+        (``ChatError``) while the session is busy: no queueing (7e). ``/issue <what>``
+        is a turn (GH #192): the model writes the draft; the app alone, on the user's
+        ``/issue create``, puts it on GitHub."""
         parsed = parse_command(text)
         if isinstance(parsed, Command):
-            self.command(session_id, parsed)
-            return parsed
+            if parsed.name != "issue" or issue_action(parsed.arg) is not None:
+                self.command(session_id, parsed)
+                return parsed
+            return self._begin_turn(self._live_or_raise(session_id), text, issue=True)
         return self._begin_turn(self._live_or_raise(session_id), parsed)
 
-    def _begin_turn(self, live: _Live, text: str) -> ChatTurn:
+    def _begin_turn(self, live: _Live, text: str, *, issue: bool = False) -> ChatTurn:
+        """Start a turn for ``text``: a message, or (``issue``) an ``/issue <what>``
+        line, which stays the turn's text (the record, ``/approve``) while the model is
+        sent the draft request built from it (``issue_prompt``)."""
         sid = live.id
+        cmd = parse_command(text) if issue else None
+        prompt = issue_prompt(cmd.arg) if isinstance(cmd, Command) else ""
         with live.lock:
             if live.state == "closing":
                 raise ChatError("closing: /pr or /discard is running")
@@ -71,6 +84,7 @@ class _TurnsMixin:
             if live.first_message is None:
                 live.first_message = text
             live.refused_text = None
+            live.refused_issue = False
             live.last_activity = self._clock()
             clean = self.scrub(text)
             if live.recorder is not None:
@@ -79,10 +93,13 @@ class _TurnsMixin:
             refusal = self._precheck(live, rung)
             if refusal is not None:
                 live.refused_text = text
+                live.refused_issue = issue
                 done = self.store.finish_chat_turn(row.id, "refused")
                 self._emit(sid, "refused", {**_refusal_data(refusal), "turn": row.seq})
                 return _turn_view(done)
-            turn = _Turn(row.id, row.seq, rung.tier, rung.endpoint.name, text)
+            turn = _Turn(
+                row.id, row.seq, rung.tier, rung.endpoint.name, text, issue=issue, prompt=prompt
+            )
             live.turn = turn
             live.state = "busy"
             self.store.set_chat_state(sid, "busy")
@@ -135,7 +152,7 @@ class _TurnsMixin:
                 otel.chat_turn_span(live.id, turn.seq, tier=turn.tier, model=turn.model) as span,
             ):
                 self._snapshot(live)
-                stream = live.server.send(turn.text, rung.endpoint.model)
+                stream = live.server.send(turn.prompt or turn.text, rung.endpoint.model)
                 for ev in stream:
                     self._on_event(live, turn, ev)
                     if not turn.refused and self.spend.refusal_for_chat(live.id) is not None:
@@ -238,10 +255,13 @@ class _TurnsMixin:
                 )
             if refusal is not None:
                 live.refused_text = turn.text
+                live.refused_issue = turn.issue
                 self._emit(sid, "refused", {**_refusal_data(refusal), "turn": turn.seq})
             elif status != "finished":
                 msg = getattr(result, "error", None) or (str(error) if error else status)
                 self._emit(sid, "error", {"message": _one_line(msg, 500), "turn": turn.seq})
+            elif turn.issue:
+                self._take_issue_draft(live, turn)
             models = sorted(turn.models)
             self._emit(
                 sid,
@@ -267,6 +287,22 @@ class _TurnsMixin:
                 with contextlib.suppress(StoreError):
                     self.store.set_chat_state(sid, "idle")
             turn.done.set()
+
+    def _take_issue_draft(self, live: _Live, turn: _Turn) -> None:
+        """The draft in a finished ``/issue`` turn's reply (GH #192), the text the user
+        saw: stored on the session (it replaces a draft not yet created) and shown as
+        an ``issue`` event. A reply without one changes nothing: the user is told and
+        an earlier draft stays. Called under ``live.lock``, before the turn goes idle."""
+        draft = parse_issue_draft("\n\n".join(turn.parts.values()))
+        if draft is None:
+            self._emit(live.id, "info", {"command": "issue", "text": NO_ISSUE_IN_REPLY})
+            return
+        live.issue_draft = draft
+        self._emit(
+            live.id,
+            "issue",
+            {"kind": "draft", "title": draft.title, "body": draft.body, "turn": turn.seq},
+        )
 
     def _touch_locks(self, live: _Live) -> None:
         """Decision 6: lock what the chat changed; warn about tickets holding the rest.

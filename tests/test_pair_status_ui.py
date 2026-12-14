@@ -47,7 +47,7 @@ def store(tmp_path: Path):
 def gh() -> FakeGitHub:
     g = FakeGitHub()
     g.create_repo(REPO)
-    g.create_issue(REPO, "Add a flag", "please", labels=["agent"])
+    g.human_issue(REPO, "Add a flag", "please", labels=["agent"])
     return g
 
 
@@ -290,6 +290,6 @@ def test_summary_adds_pair_total_for_a_side(store: Store, gh: FakeGitHub) -> Non
     _ready(store, b, "w-alt", 13)  # 0.25 + 0.05 review
     res = summary.post_summary(gh, store, a.id)
     assert "· cost $0.30 · pair total $0.60 (both sides) ·" in res.body
-    gh.create_issue(REPO, "Other", "x", labels=["agent"])
+    gh.human_issue(REPO, "Other", "x", labels=["agent"])
     solo = _ticket(store, 2)
     assert "pair total" not in summary.post_summary(gh, store, solo.id).body

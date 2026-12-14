@@ -178,7 +178,7 @@ def gh():
 @pytest.fixture
 def ticket(store, gh):
     """A ticket in ``testing`` with a draft PR opened by the bot, and one attempt."""
-    gh.create_issue(REPO, ISSUE.title, ISSUE.body)
+    gh.human_issue(REPO, ISSUE.title, ISSUE.body)
     gh.push_branch(REPO, "fman/issue-1/a1")
     pr = gh.create_draft_pr(REPO, head="fman/issue-1/a1", base="trunk", title="t", body="b")
     t = store.create_ticket(

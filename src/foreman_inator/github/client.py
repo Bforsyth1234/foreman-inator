@@ -81,6 +81,15 @@ Added for ab:pair (#16 / todo 34, rule 12, read 2026-11-26, same API version):
   default branch). Only ``fman/`` branches are ever deleted (invariant 7a); a ref that is
   already gone is not swallowed (the caller decides).
   https://docs.github.com/en/rest/git/refs#delete-a-reference
+
+Added for chat ``/issue`` (#192; rule 12, but the page could not be re-read on 2026-12-12
+because this sandbox has no network, so the shape below is the one read on 2026-11-23):
+- create an issue: "Create an issue", ``POST /repos/{o}/{r}/issues``
+  ``{"title": ..., "body": ...}`` (``title`` required, ``body`` optional) -> 201 with the
+  issue. ``labels`` is a valid field of that request and is deliberately never sent: the
+  method has no ``labels`` parameter. GitHub App permission: Issues (write). A title is at
+  most 256 characters and a body at most 65,536.
+  https://docs.github.com/en/rest/issues/issues#create-an-issue
 """
 
 from __future__ import annotations
@@ -277,6 +286,7 @@ class GitHubAPI(Protocol):
     def open_issue(
         self, repo: str, title: str, body: str, *, labels: Sequence[str] = ()
     ) -> Issue: ...
+    def create_issue(self, repo: str, *, title: str, body: str = "") -> Issue: ...
 
     def get_branch_sha(self, repo: str, branch: str) -> str: ...
     def create_branch(self, repo: str, branch: str, sha: str) -> Ref: ...
@@ -320,6 +330,7 @@ WRITE_METHODS = frozenset(
         "remove_label",
         "close_issue",
         "open_issue",
+        "create_issue",
         "create_branch",
         "update_branch",
         "delete_branch",
@@ -748,6 +759,11 @@ class GitHubClient:
         except GitHubError as exc:
             raise _as_missing("issues", exc) from None
         return issue_from_json(data)
+
+    def create_issue(self, repo: str, *, title: str, body: str = "") -> Issue:
+        """File an issue as the App (chat ``/issue create``, #192). Never labelled: there is
+        no ``labels`` parameter, so no caller can ask for one."""
+        return self.open_issue(repo, title, body)
 
     # -- branches
 

@@ -2,7 +2,7 @@
 
 ``FakeGitHub`` implements ``foreman_inator.github.GitHubAPI`` with the same method names and
 the same dataclasses as the real ``GitHubClient``. Client-facing methods act as the App's bot
-user; setup helpers (``create_repo``, ``create_issue``, ``apply_label``, ``submit_review``,
+user; setup helpers (``create_repo``, ``human_issue``, ``apply_label``, ``submit_review``,
 ``merge_pr``, ``close_pr_as``, ``close_issue_as``, ``comment_as``, ``push_branch``) act as a human
 and are never recorded as bot writes. CI (#41) is set up the same way: ``add_check_run``,
 ``set_check_run``, ``attach_job_log``, and ``deny_permission("checks" | "actions")`` for an
@@ -237,7 +237,7 @@ class FakeGitHub:
         self.repos[repo] = _Repo(repo, default_branch, {default_branch: sha or _sha(repo)})
         return repo
 
-    def create_issue(
+    def human_issue(
         self,
         repo: str,
         title: str,
@@ -246,6 +246,7 @@ class FakeGitHub:
         author: str = "brooks",
         labels: Sequence[str] = (),
     ) -> int:
+        """An issue someone filed, with any labels (the bot's ``create_issue`` sends none)."""
         item = self._new_item(repo, title, body, author)
         for label in labels:
             self._label(item, label, author)
@@ -497,6 +498,11 @@ class FakeGitHub:
         for label in labels:
             self._label(item, label, self._bot)
         return self._issue_dc(item)
+
+    def create_issue(self, repo: str, *, title: str, body: str = "") -> Issue:
+        """The bot files an issue: no labels, never a PR (the App's own login is the author)."""
+        self._write("create_issue", repo=repo, title=title, body=body)
+        return self._issue_dc(self._new_item(repo, title, body, self._bot))
 
     # ------------------------------------------------------------------ GitHubAPI: branches
 

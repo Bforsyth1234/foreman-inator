@@ -163,7 +163,7 @@ def test_ticket_without_dependencies_starts_beside_a_mentioned_issue(env: Env) -
 
 
 def test_dependency_with_no_ticket_waits_then_starts_when_closed_completed(env: Env) -> None:
-    d = env.gh.create_issue(REPO, "Do it by hand", "Manual work.", author=USER)
+    d = env.gh.human_issue(REPO, "Do it by hand", "Manual work.", author=USER)
     b = env.label("Later", f"Blocked by #{d}.")
     runs(env)
     assert not env.attempts(b)
@@ -212,7 +212,7 @@ def test_edited_body_is_parsed_again(env: Env) -> None:
 
 
 def test_dependency_closed_not_planned_flags_and_reopening_clears(env: Env) -> None:
-    d = env.gh.create_issue(REPO, "Maybe", "Perhaps.", author=USER)
+    d = env.gh.human_issue(REPO, "Maybe", "Perhaps.", author=USER)
     b = env.label("Later", f"Depends on #{d}.")
     runs(env, times=2)
     env.gh.close_issue_as(REPO, d, by=USER, reason="not_planned")

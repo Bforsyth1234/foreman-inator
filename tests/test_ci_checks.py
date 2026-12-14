@@ -60,7 +60,7 @@ class Env:
 
     def ticket_waiting_on_ci(self, issue_title: str = "Add a flag"):
         """A ticket in testing whose attempt passed local checks and pushed a draft PR."""
-        n = self.gh.create_issue(REPO, issue_title, "Please add --verbose.")
+        n = self.gh.human_issue(REPO, issue_title, "Please add --verbose.")
         t = self.store.create_ticket(
             repo=REPO,
             issue_number=n,

@@ -5,7 +5,9 @@ docs/chat-design.md sections 2-4 and its "Decisions (user, 2026-11-25)". Command
 * ``fman chat OWNER/NAME [--tier N] [--base B]``: start a session and talk to it. Each
   line is a message; a ``/`` line is a ``ChatManager`` command (``/tier up``, ``/model``,
   ``/approve``, ``/status``, ``/cost``, ``/verify``, ``/pr [title]``, ``/discard``,
-  ``/help``); ``/quit`` (or Ctrl-D) ends the session here, worktree kept.
+  ``/issue <what>`` to have the model draft an issue, ``/issue create`` to put the draft on
+  GitHub, ``/issue discard``, ``/help``); ``/quit`` (or Ctrl-D) ends the session here,
+  worktree kept.
 * ``fman chat list``, ``fman chat resume ID``, ``fman chat pr ID``, ``fman chat discard ID``.
 
 The REPL is synchronous: a sent message's events (text, tools, the "local slot busy, used
@@ -172,6 +174,10 @@ class ChatRepl:
         elif t == "fallback":
             model = safe(d.get("model", "a cloud model"))
             self.line(f"note: {safe(d.get('message') or f'local slot busy, used {model}')}")
+        elif t == "issue" and d.get("kind") in ("draft", "saved"):
+            # created and discarded: the command's reply (an ``info`` event) says it
+            self.line(f"issue draft: {safe(d.get('title', ''))}")
+            self.line("  /issue create puts it on GitHub (no labels) · /issue discard drops it")
         elif t == "end":
             self.ended = True
             self.pending = None

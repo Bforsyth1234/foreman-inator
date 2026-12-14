@@ -29,7 +29,7 @@ def env(tmp_path: Path):
 
 
 def label_pair(e: Env, *, by: str = USER) -> int:
-    n = e.gh.create_issue(REPO, "Add a feature", "Please add feature().", author=USER)
+    n = e.gh.human_issue(REPO, "Add a feature", "Please add feature().", author=USER)
     e.gh.apply_label(REPO, n, PAIR_LABEL, by=by)
     e.gh.apply_label(REPO, n, "agent", by=USER)
     return n

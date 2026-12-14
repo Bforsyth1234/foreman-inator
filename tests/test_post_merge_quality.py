@@ -73,7 +73,7 @@ def _merged(
 ) -> Ticket:
     """A ticket whose PR the user merged on the fake; done_at on the store clock."""
     title = title or f"Fix thing {n}"
-    issue_number = gh.create_issue(REPO, title=title, body="b", author="brooks")
+    issue_number = gh.human_issue(REPO, title=title, body="b", author="brooks")
     branch = f"fman/issue-{issue_number}/a1"
     gh.push_branch(REPO, branch)
     pr = gh.create_draft_pr(REPO, head=branch, base="main", title=title, body="Closes #1")

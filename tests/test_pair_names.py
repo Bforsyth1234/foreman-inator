@@ -203,7 +203,7 @@ def test_close_pr_refuses_a_non_fman_head_before_any_write():
 
     fake = FakeGitHub()
     fake.create_repo(REPO)
-    n = fake.create_issue(REPO, "Fix it", author="brooks")
+    n = fake.human_issue(REPO, "Fix it", author="brooks")
     fake.human_branch(REPO, "someone/feature")
     num = fake.human_pr(REPO, head="someone/feature", body=f"Closes #{n}")
     with pytest.raises(ForbiddenOperation):
@@ -273,7 +273,7 @@ def test_delete_and_update_branch_accept_a_normal_side_b_branch():
 def test_fake_records_close_and_delete_and_404s_unknown():
     fake = FakeGitHub()
     fake.create_repo(REPO)
-    n = fake.create_issue(REPO, "Fix it", author="brooks")
+    n = fake.human_issue(REPO, "Fix it", author="brooks")
     head = branch_name(n, 1, "b")
     fake.push_branch(REPO, head)
     pr = fake.create_draft_pr(REPO, head=head, base="main", title="t", body=f"Closes #{n}")

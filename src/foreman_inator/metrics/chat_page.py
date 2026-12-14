@@ -9,13 +9,16 @@ decisions of 2026-11-25. ``routes(store_path, manager_factory=...)`` adds:
 * ``GET /chat/<id>``: the session: tier and model, the cost line (session, chat sub-cap,
   month) and the per-message budget, files it holds and lock warnings (decision 6),
   the transcript so far (server-rendered from the session's event buffer, or the
-  recording for a session no longer open here), the message box and the buttons. A
-  session that is not open is read-only plus "Open as draft PR" / "Discard";
+  recording for a session no longer open here), the message box and the buttons, and
+  the form of the session's issue draft when it has one (GH #192). A session that is
+  not open is read-only plus "Open as draft PR" / "Discard";
 * ``GET /chat/<id>/events``: ``text/event-stream`` from ``ChatManager.events``, replaying
   after ``Last-Event-ID`` (or ``?after=``). Read-only, no side effects. A session with
   nothing more to say answers 204, which tells ``EventSource`` to stop reconnecting;
 * ``POST /chat/<id>/send`` (``text``), ``/tier`` (``direction=up|down`` or ``tier=N``),
-  ``/abort``, ``/approve``, ``/pr`` (``title``), ``/discard`` (needs ``confirm=yes``).
+  ``/abort``, ``/approve``, ``/pr`` (``title``), ``/discard`` (needs ``confirm=yes``),
+  ``/issue`` (GH #192: ``title``, ``body`` and ``action=save|create|discard``, the button
+  pressed; ``save``, which creates nothing, when no button is named).
 
 Every POST is a ``forms.FormGuard.post_route`` (CSRF token, own loopback Origin/Host,
 form-urlencoded, 403 and no change otherwise) and is a plain HTML form: with JavaScript
@@ -142,6 +145,12 @@ def _note(ev: chat.ChatEvent) -> tuple[str, str] | None:
         return "err", str(d.get("message", "error"))
     if ev.type == "info":
         return "info", str(d.get("text", ""))
+    if ev.type == "issue":
+        if d.get("kind") == "draft":  # created and discarded: the command's reply says it
+            return "info", f"issue draft: {d.get('title', '')} (the form below edits it)"
+        if d.get("kind") == "saved":
+            return "info", f"issue draft saved: {d.get('title', '')}"
+        return None
     if ev.type in ("warning", "fallback"):
         return "warn", str(d.get("message", ""))
     if ev.type == "status" and d.get("state") == "retry":
@@ -269,6 +278,17 @@ SCRIPT = r"""
   on("info", function (d) { note("info", d.text); });
   on("warning", function (d) { note("warn", d.message); setText("lockwarn", d.message || ""); });
   on("fallback", function (d) { note("warn", d.message); });
+  var issue = document.getElementById("issue");
+  on("issue", function (d) {  // GH #192: the draft's form follows the session's draft
+    if (!issue) return;
+    var shown = d.kind === "draft" || d.kind === "saved";  // created, discarded: gone
+    var title = document.getElementById("issue-title");
+    var body = document.getElementById("issue-body");
+    if (title) title.value = shown ? String(d.title || "") : "";
+    if (body) body.value = shown ? String(d.body || "") : "";
+    issue.hidden = !shown;
+    if (shown) issue.scrollIntoView({block: "end"});
+  });
   on("end", function (d) {
     note("info", "session ended: " + (d.reason || ""));
     es.close();
@@ -280,7 +300,10 @@ SCRIPT = r"""
     forms[i].addEventListener("submit", function (ev) {
       var f = ev.currentTarget;
       ev.preventDefault();
-      fetch(f.action, {method: "POST", body: new URLSearchParams(new FormData(f)),
+      var body = new URLSearchParams(new FormData(f));
+      var b = ev.submitter;  // the pressed button: the issue form's names its action (GH #192)
+      if (b && b.name) body.append(b.name, b.value);  // else the server saves, never creates
+      fetch(f.action, {method: "POST", body: body,
                        headers: {"Accept": "application/json"}, credentials: "same-origin"})
         .then(function (r) {
           return r.text().then(function (t) {
@@ -597,7 +620,36 @@ def routes(
             approve
             + send
             + f"<p><small>{e(SECRETS_NOTE)} A tier change applies to the next message only."
-            "</small></p>" + tier
+            "</small></p>" + tier + issue_card(mgr, sid)
+        )
+
+    def issue_card(mgr: Any, sid: int) -> str:
+        """The session's issue draft (GH #192) as one form: the button pressed names the
+        action (the server saves when none does, so nothing is created by default). Hidden
+        until there is a draft; the script fills and shows it from ``issue`` events. The
+        draft is the model's text: escaped like everything here."""
+        draft_of = getattr(mgr, "issue_draft", None)
+        draft = draft_of(sid) if callable(draft_of) else None
+        title = e(draft.title) if draft else ""
+        body = e(draft.body) if draft else ""
+        note = e(
+            "a new /issue <what> replaces it · created with no labels · kept until "
+            "this session ends"
+        )
+        buttons = "".join(
+            f'<button type="submit" name="action" value="{a}">{e(t)}</button>'
+            for a, t in (("save", "Save draft"), ("create", "Create issue"),
+                         ("discard", "Discard draft"))
+        )  # fmt: skip
+        return (
+            f'<form method="post" action="{CHAT_PATH}/{int(sid)}/issue" data-js="issue" '
+            f'id="issue"{"" if draft else " hidden"} data-live>{guard.hidden_field()}'
+            f"<p><strong>Issue draft</strong> <small>{note}</small></p>"
+            f'<label class="wide">Title<input id="issue-title" name="title" required '
+            f'maxlength="{chat.ISSUE_TITLE_LIMIT}" value="{title}"></label>'
+            f'<label class="wide">Body<textarea id="issue-body" name="body" '
+            f"required>{body}</textarea></label>"
+            f'<div class="actions">{buttons}</div></form>'
         )
 
     def end_forms(sid: int, busy: bool, live: bool) -> str:
@@ -775,6 +827,26 @@ def routes(
 
         return act(request, run)
 
+    def issue(request: Request, form_: dict[str, str]) -> Response:
+        """GH #192: the issue draft's form. ``action`` is the button pressed; ``save`` (what
+        a post that names no button means) only changes the draft, so nothing is created
+        by default. ``create`` saves what the page shows, then is the user's ``/issue
+        create``: the app's call, after this explicit action."""
+        action = form_.get("action", "").strip().lower() or "save"
+        title, body = form_.get("title", ""), form_.get("body", "")
+
+        def run(mgr: Any, sid: int) -> None:
+            if action == "discard":
+                mgr.command(sid, chat.Command("issue", "discard"))
+            elif action in ("save", "create"):
+                mgr.save_issue_draft(sid, title, body)  # what the page shows is what goes
+                if action == "create":
+                    mgr.command(sid, chat.Command("issue", "create"))
+            else:
+                raise _BadInput("issue takes action=save|create|discard")
+
+        return act(request, run)
+
     sid_path = CHAT_PATH + "/{sid:int}"
     return [
         Route(CHAT_PATH, index, methods=["GET"]),
@@ -787,6 +859,7 @@ def routes(
         guard.post_route(f"{sid_path}/approve", simple("approve")),
         guard.post_route(f"{sid_path}/pr", pr),
         guard.post_route(f"{sid_path}/discard", discard),
+        guard.post_route(f"{sid_path}/issue", issue),
     ]
 
 

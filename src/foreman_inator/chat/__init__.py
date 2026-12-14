@@ -64,6 +64,8 @@ from foreman_inator.chat.data import DEFAULT_TURN_BUDGET_USD as DEFAULT_TURN_BUD
 from foreman_inator.chat.data import EVENT_BUFFER as EVENT_BUFFER
 from foreman_inator.chat.data import EVENT_TYPES as EVENT_TYPES
 from foreman_inator.chat.data import FINAL_STATES as FINAL_STATES
+from foreman_inator.chat.data import ISSUE_BODY_LIMIT as ISSUE_BODY_LIMIT
+from foreman_inator.chat.data import ISSUE_TITLE_LIMIT as ISSUE_TITLE_LIMIT
 from foreman_inator.chat.data import LIVE_STATES as LIVE_STATES
 from foreman_inator.chat.data import RECORDER_ROLE as RECORDER_ROLE
 from foreman_inator.chat.data import ChatError as ChatError
@@ -73,12 +75,17 @@ from foreman_inator.chat.data import ChatState as ChatState
 from foreman_inator.chat.data import ChatTurn as ChatTurn
 from foreman_inator.chat.data import Command as Command
 from foreman_inator.chat.data import EventType as EventType
+from foreman_inator.chat.data import IssueDraft as IssueDraft
 from foreman_inator.chat.data import Rung as Rung
 from foreman_inator.chat.data import TurnStatus as TurnStatus
+from foreman_inator.chat.helpers import ISSUE_ACTIONS as ISSUE_ACTIONS
 from foreman_inator.chat.helpers import EventBuffer as EventBuffer
 from foreman_inator.chat.helpers import chat_branch as chat_branch
+from foreman_inator.chat.helpers import issue_action as issue_action
+from foreman_inator.chat.helpers import issue_prompt as issue_prompt
 from foreman_inator.chat.helpers import move_tier as move_tier
 from foreman_inator.chat.helpers import parse_command as parse_command
+from foreman_inator.chat.helpers import parse_issue_draft as parse_issue_draft
 from foreman_inator.chat.helpers import rung_for as rung_for
 from foreman_inator.chat.helpers import start_rung as start_rung
 from foreman_inator.chat.helpers import text_delta as text_delta
@@ -121,6 +128,9 @@ __all__ = [
     "DEFAULT_TURN_BUDGET_USD",
     "EVENT_TYPES",
     "HELP",
+    "ISSUE_ACTIONS",
+    "ISSUE_BODY_LIMIT",
+    "ISSUE_TITLE_LIMIT",
     "ChatError",
     "ChatEvent",
     "ChatManager",
@@ -130,11 +140,15 @@ __all__ = [
     "ChatTurn",
     "Command",
     "EventBuffer",
+    "IssueDraft",
     "Rung",
     "VerifyOutcome",
     "chat_branch",
+    "issue_action",
+    "issue_prompt",
     "move_tier",
     "parse_command",
+    "parse_issue_draft",
     "rung_for",
     "start_rung",
     "text_delta",

@@ -7,6 +7,7 @@ import json
 import pytest
 
 from foreman_inator import chat
+from foreman_inator.chat import helpers
 from foreman_inator.config import ModelEndpoint
 from foreman_inator.runner.worktree import check_branch
 
@@ -41,6 +42,9 @@ def test_plain_text_goes_to_the_model_unchanged():
         ("/pr  Add a flag ", "pr", "Add a flag"),
         ("/abort", "abort", ""),
         ("/approve", "approve", ""),
+        ("/issue", "issue", ""),
+        ("/issue create", "issue", "create"),
+        ("/issue  the login page hangs ", "issue", "the login page hangs"),
     ],
 )
 def test_commands(line, name, arg):
@@ -113,6 +117,109 @@ def test_start_rung():
     assert chat.start_rung(ladder, default_tier=2).tier == 2
     with pytest.raises(chat.ChatError, match="no model is available"):
         chat.start_rung(chat.tier_ladder((ep("x", 3, "cloud"),), local_only=True))
+
+
+# --------------------------------------------------------------------------- /issue (GH #192)
+
+TITLE = "Login page hangs on empty password"
+BODY = "## What happens\n\nThe page spins forever.\n\n```python\nwait()\n```\n\nDone."
+
+
+def fenced(info: str, content: str) -> str:
+    """A four-backtick block, so that its content may hold three-backtick fences."""
+    return f"````{info}\n{content}\n````"
+
+
+@pytest.mark.parametrize(
+    ("arg", "action"),
+    [
+        ("", "show"),
+        ("   ", "show"),
+        ("create", "create"),
+        (" CREATE ", "create"),
+        ("Discard", "discard"),
+        ("create a login page", None),  # a request to draft, never a create
+        ("created", None),
+        ("discard it", None),
+        ("a login page", None),
+    ],
+)
+def test_issue_action(arg, action):
+    assert chat.issue_action(arg) == action
+
+
+def test_issue_prompt_asks_for_the_one_parseable_form():
+    prompt = chat.issue_prompt("the login page hangs")
+    assert "the user's request: the login page hangs" in prompt
+    assert "````issue" in prompt and "title: <one line>" in prompt
+    assert "Do not use GitHub" in prompt and "without any" in prompt
+    assert chat.parse_issue_draft(prompt) == chat.IssueDraft(
+        "<one line>",
+        "<the body, in Markdown: what is wrong or wanted, where, and how to check it>",
+    )
+
+
+def test_issue_draft_is_parsed_from_the_tagged_block():
+    """The block tagged ``issue`` is the draft; an untagged one is not, even a valid one."""
+    reply = "Here it is.\n\n" + fenced("", "title: Wrong\nnot the draft") + "\n\n"
+    reply += fenced("issue", f"title: {TITLE}\n\n{BODY}")
+    assert chat.parse_issue_draft(reply) == chat.IssueDraft(TITLE, BODY)  # inner ``` kept
+    tagged_only = fenced("", "title: Wrong\nnot the draft") + "\n\n" + fenced("issue", "no title")
+    assert chat.parse_issue_draft(tagged_only) is None
+    assert chat.parse_issue_draft(fenced("ISSUE md", f"title: {TITLE}\n\n{BODY}")) == (
+        chat.IssueDraft(TITLE, BODY)
+    )
+
+
+def test_issue_draft_without_a_tag_takes_the_last_valid_block():
+    reply = (
+        fenced("", "title: One\nbody one")
+        + "\n\n"
+        + fenced("", "no title here")
+        + "\n\n"
+        + fenced("md", f"title: {TITLE}\n\n{BODY}")
+    )
+    assert chat.parse_issue_draft(reply) == chat.IssueDraft(TITLE, BODY)
+    assert chat.parse_issue_draft(fenced("", "no title here")) is None
+    assert chat.parse_issue_draft("I cannot draft that.") is None
+
+
+def test_issue_draft_fence_variants():
+    assert chat.parse_issue_draft("~~~issue\ntitle: Tilde\nBody.\n~~~") == chat.IssueDraft(
+        "Tilde", "Body."
+    )
+    unclosed = f"````issue\ntitle: {TITLE}\n\n{BODY}"  # a reply cut short keeps its draft
+    assert chat.parse_issue_draft(unclosed) == chat.IssueDraft(TITLE, BODY)
+    crlf = "````issue\r\ntitle: Lines end in CR LF\r\n\r\nBody.\r\n````"
+    assert chat.parse_issue_draft(crlf) == chat.IssueDraft("Lines end in CR LF", "Body.")
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "",
+        "no title here",
+        "title:",
+        "title:   \nbody",
+        f"title: {TITLE}",  # no body
+        "title: Only a title\n\n   ",
+        f"Intro\ntitle: {TITLE}\n\n{BODY}",  # the title line comes first
+    ],
+)
+def test_issue_draft_needs_a_title_line_and_a_body(content):
+    assert chat.parse_issue_draft(fenced("issue", content)) is None
+
+
+def test_issue_draft_title_is_one_clean_line_within_githubs_limits():
+    draft = chat.parse_issue_draft(fenced("issue", f"title:  A\x00b\tc \n\n{BODY}"))
+    assert (draft.title, draft.body) == ("A b c", BODY)
+    x = chat.parse_issue_draft(fenced("issue", f"title: {'x' * 300}\n\n{BODY}"))
+    assert len(x.title) == chat.ISSUE_TITLE_LIMIT == 256
+    emoji = chat.parse_issue_draft(fenced("issue", f"title: {'😀' * 200}\n\n{BODY}"))
+    assert emoji.title == "😀" * 128 and helpers._units(emoji.title) == 256
+    long_body = chat.parse_issue_draft(fenced("issue", f"title: {TITLE}\n\n{'😀' * 40_000}"))
+    assert len(long_body.body) == 32_768 and helpers._units(long_body.body) == 65_536
+    assert chat.ISSUE_BODY_LIMIT == 65_536
 
 
 # --------------------------------------------------------------------------- events

@@ -351,7 +351,7 @@ def test_worker_attempt_gets_the_allowed_users_image_description(tmp_path: Path)
         srv = Server({GH_URL: ok()})
         env.worker.image_transport = srv.transport
         seen = _vision_reply(env, "Login form; the Submit button is cut off on the right.")
-        n = env.gh.create_issue(REPO, "Fix the button", f"Like this:\n![s]({GH_URL})", author=USER)
+        n = env.gh.human_issue(REPO, "Fix the button", f"Like this:\n![s]({GH_URL})", author=USER)
         env.gh.comment_as(REPO, n, f"mine too {UP_URL}", by="mallory")
         env.gh.apply_label(REPO, n, "agent", by=USER)
         env.once(passing())
@@ -374,7 +374,7 @@ def test_worker_local_only_repo_sends_no_image_to_a_cloud_model(tmp_path: Path):
         srv = Server({GH_URL: ok()})
         env.worker.image_transport = srv.transport
         seen = _vision_reply(env, "should never be asked")
-        n = env.gh.create_issue(REPO, "Fix the button", f"![s]({GH_URL})", author=USER)
+        n = env.gh.human_issue(REPO, "Fix the button", f"![s]({GH_URL})", author=USER)
         env.gh.apply_label(REPO, n, "agent", by=USER)
         env.once(passing())
         assert seen == []

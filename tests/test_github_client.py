@@ -20,7 +20,7 @@ import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 
-from fakes.github import BOT_LOGIN, FakeGitHub
+from fakes.github import BOT_LOGIN, Call, FakeGitHub
 from foreman_inator.github import (
     WRITE_METHODS,
     Comment,
@@ -320,6 +320,36 @@ def test_pagination_follows_link_header(rsa_pem: str) -> None:
     assert str(route.seen[1].url) == page2  # type: ignore[attr-defined]
 
 
+def test_create_issue_sends_only_title_and_body(rsa_pem: str) -> None:
+    """#192: one POST whose body is exactly ``title`` and ``body``. The request has no
+    ``labels`` field, and the method takes none, so a caller cannot ask for one."""
+    route = _seq(
+        httpx.Response(
+            201,
+            json={
+                "number": 7,
+                "title": "Add a --verbose flag",
+                "body": "Please add --verbose.",
+                "state": "open",
+                "labels": [],
+                "user": {"login": "fman-bot"},
+                "created_at": "2026-12-12T10:00:00Z",
+                "updated_at": "2026-12-12T10:00:00Z",
+            },
+        )
+    )
+    client, _, sleeps = make_client(rsa_pem, route)
+    issue = client.create_issue(REPO, title="Add a --verbose flag", body="Please add --verbose.")
+    (req,) = route.seen  # type: ignore[attr-defined]
+    assert (req.method, req.url.path) == ("POST", "/repos/octo/widgets/issues")
+    assert json.loads(req.content) == {
+        "title": "Add a --verbose flag",
+        "body": "Please add --verbose.",
+    }
+    assert (issue.number, issue.author, issue.labels) == (7, "fman-bot", ())
+    assert sleeps == []  # a POST is never retried (a duplicate issue could be filed)
+
+
 # --------------------------------------------------------------------------- invariant 7a
 
 
@@ -413,7 +443,7 @@ def _setup_fake() -> tuple[FakeGitHub, dict[str, Callable[..., Any]]]:
     """FakeGitHub in the same state the recorded fixtures describe."""
     fake = FakeGitHub()
     fake.create_repo(REPO, sha="a" * 40)
-    n = fake.create_issue(REPO, "Add a --verbose flag", "Print each step.", author="brooks")
+    n = fake.human_issue(REPO, "Add a --verbose flag", "Print each step.", author="brooks")
     fake.apply_label(REPO, n, "agent", by="mallory")
     fake.remove_label_as(REPO, n, "agent", by="brooks")
     fake.apply_label(REPO, n, "agent", by="brooks")
@@ -593,6 +623,7 @@ def test_dataclass_types_are_shared() -> None:
     pr = fake.create_draft_pr(REPO, head=BRANCH, base="main", title="t", body="b")
     assert type(pr) is PullRequest
     assert type(fake.post_review(REPO, pr.number, "r")) is Review
+    assert type(fake.create_issue(REPO, title="t")) is Issue
 
 
 # --------------------------------------------------------------------------- the fake itself
@@ -617,9 +648,15 @@ def test_fake_records_every_write_and_can_forbid_them() -> None:
     fake.update_comment(REPO, posted.id, "hi again")
     fake.close_issue(REPO, 1)
     fake.open_issue(REPO, "Part 1", "Part 1 of 2 of #1")
+    filed = fake.create_issue(REPO, title="Add a flag", body="Please add --verbose.")
     fake.close_pr(REPO, pr.number)
     fake.delete_branch(REPO, BRANCH)
     assert {c.method for c in fake.writes} == WRITE_METHODS
+    # The bot's issue is unlabelled and is the bot's own, however it is asked.
+    assert (filed.author, filed.labels, filed.is_pull_request) == (BOT_LOGIN, (), False)
+    assert fake.writes_named("create_issue") == [
+        Call("create_issue", {"repo": REPO, "title": "Add a flag", "body": "Please add --verbose."})
+    ]
     with pytest.raises(AssertionError):
         fake.assert_no_writes()
 
@@ -632,7 +669,7 @@ def test_fake_records_every_write_and_can_forbid_them() -> None:
 def test_fake_human_flow_and_label_actor() -> None:
     fake = FakeGitHub()
     fake.create_repo(REPO)
-    n = fake.create_issue(REPO, "Fix it", author="stranger")
+    n = fake.human_issue(REPO, "Fix it", author="stranger")
     fake.apply_label(REPO, n, "agent", by="stranger")
     assert label_applied_by(fake.list_issue_events(REPO, n), "agent") == "stranger"
     fake.apply_label(REPO, n, "agent", by="brooks")  # already applied: no new event (as GitHub)
@@ -653,7 +690,7 @@ def test_fake_human_flow_and_label_actor() -> None:
     assert fake.get_issue(REPO, n).state == "closed"
     assert fake.get_pr(REPO, pr.number).merged
 
-    m = fake.create_issue(REPO, "Never mind", labels=["agent"])
+    m = fake.human_issue(REPO, "Never mind", labels=["agent"])
     fake.close_issue_as(REPO, m, by="brooks")
     assert fake.get_issue(REPO, m).state_reason == "not_planned"
 

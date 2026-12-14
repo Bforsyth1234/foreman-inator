@@ -383,7 +383,7 @@ class Env:
     def label(
         self, title: str = "Add a feature", body: str = "Please add feature().", *labels: str
     ) -> int:
-        n = self.gh.create_issue(REPO, title, body, author=USER)
+        n = self.gh.human_issue(REPO, title, body, author=USER)
         for extra in labels:
             self.gh.apply_label(REPO, n, extra, by=USER)
         self.gh.apply_label(REPO, n, "agent", by=USER)

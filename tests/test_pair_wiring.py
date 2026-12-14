@@ -36,7 +36,7 @@ def env(tmp_path: Path):
 
 
 def label_pair(e: Env) -> int:
-    n = e.gh.create_issue(REPO, "Add a feature", "Please add feature().", author=USER)
+    n = e.gh.human_issue(REPO, "Add a feature", "Please add feature().", author=USER)
     e.gh.apply_label(REPO, n, PAIR_LABEL, by=USER)
     e.gh.apply_label(REPO, n, "agent", by=USER)
     return n
@@ -96,7 +96,7 @@ def test_pair_disabled_ignores_ab_pair_with_one_comment(tmp_path: Path):
         assert len(ts) == 1 and e.store.list_pairs() == []
         assert sum(PAIR_DISABLED_TEXT in c for c in e.issue_comments(n)) == 1
         # added late (PairRequested): ignored too
-        m = e.gh.create_issue(REPO, "Other", "Please add other().", author=USER)
+        m = e.gh.human_issue(REPO, "Other", "Please add other().", author=USER)
         e.gh.apply_label(REPO, m, "agent", by=USER)
         run(e, 1)
         e.gh.apply_label(REPO, m, PAIR_LABEL, by=USER)
@@ -218,7 +218,7 @@ def test_start_point_asks_the_side_aware_pr_head(monkeypatch):
 
 def test_side_a_split_proposed_drops_side_b_with_a_note(env: Env):
     e = env
-    n = e.gh.create_issue(REPO, "Add a feature", "Please add feature().", author=USER)
+    n = e.gh.human_issue(REPO, "Add a feature", "Please add feature().", author=USER)
     a = e.store.create_ticket(repo=REPO, issue_number=n, title="t", request="r",
                               base_branch="main")  # fmt: skip
     b = e.store.create_ticket(repo=REPO, issue_number=n, title="t", request="r",

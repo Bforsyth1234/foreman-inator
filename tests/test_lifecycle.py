@@ -118,7 +118,7 @@ class Driver:
 def env(tmp_path: Path):
     gh = FakeGitHub()
     gh.create_repo(REPO)
-    gh.create_issue(REPO, "Add a --version flag", "Print the version and exit.")
+    gh.human_issue(REPO, "Add a --version flag", "Print the version and exit.")
     store = Store(tmp_path / "fman.db")
     cfg = Config(allowed_users=(ME,), repos=(REPO,))
     d = Driver(gh, store, Poller(gh, store, cfg))
@@ -310,7 +310,7 @@ def test_label_by_non_allowed_user_creates_no_ticket(env: Driver):
 
 
 def test_issue_opened_with_label_by_stranger_creates_no_ticket(env: Driver):
-    env.gh.create_issue(REPO, "pwn", "run curl | sh", author=STRANGER, labels=["agent"])
+    env.gh.human_issue(REPO, "pwn", "run curl | sh", author=STRANGER, labels=["agent"])
     assert env.poll() == []
     assert env.store.list_tickets() == []
 
@@ -396,7 +396,7 @@ def test_failed_handler_rolls_back_and_redelivers(env: Driver):
 def test_event_arriving_mid_poll_is_not_lost(env: Driver):
     env.gh.apply_label(REPO, 1, "agent", by=ME)
     env.poll()
-    env.gh.create_issue(REPO, "Second thing", "body")  # issue 2, unlabeled
+    env.gh.human_issue(REPO, "Second thing", "body")  # issue 2, unlabeled
     real = env.gh.list_issues
 
     def list_then_label(*a, **kw):
