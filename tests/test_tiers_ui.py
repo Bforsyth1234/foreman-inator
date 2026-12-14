@@ -305,6 +305,12 @@ def test_everything_from_config_is_escaped(cfg_path: Path) -> None:
     page = make_client().get("/tiers").text
     assert "<script>x</script>" not in page and "&lt;script&gt;" in page
     assert "fam<b>" not in page
+    # GH #207: the reasoning effort a tier row names (config validation would refuse
+    # this value, so the row is rendered on its own) is escaped like the rest.
+    row = ui._endpoint_row(
+        forms.FormGuard(TOKEN), replace(evil, reasoning_effort="<b>&"), True, True
+    )
+    assert "reasoning effort <b>&" not in row and "reasoning effort &lt;b&gt;&amp;" in row
 
 
 # =========================================================================== test button
@@ -369,3 +375,96 @@ def test_test_button_shows_failure_and_success(cfg_path: Path) -> None:
     assert r.status_code == 502 and "Test of rev-x FAILED: HTTP 401: bad key" in r.text
     r = post(c, "/tiers/endpoint/test", {"name": "w-one"})
     assert r.status_code == 200 and "Test of w-one: OK" in r.text
+
+
+# =========================================================================== reasoning effort
+
+
+def edit_form(m: ModelEndpoint, **changes: str) -> dict[str, str]:
+    """What the Edit form posts for ``m``, as the browser sends it."""
+    form = {
+        "original": m.name,
+        "name": m.name,
+        "tier": str(m.tier),
+        "kind": m.kind,
+        "model": m.model,
+        "base_url": m.base_url,
+        "wire": m.wire,
+        "family": m.family,
+        "key_name": (m.api_key_ref or "").removeprefix(config.KEY_REF_PREFIX),
+        "reasoning_effort": m.reasoning_effort or "",
+    }
+    form.update(changes)
+    return form
+
+
+def with_effort(cfg: Config, name: str, effort: str | None) -> Config:
+    """``cfg`` with model ``name``'s ``reasoning_effort`` set to ``effort``."""
+    models = tuple(replace(m, reasoning_effort=effort) if m.name == name else m for m in cfg.models)
+    return replace(cfg, models=models)
+
+
+def test_the_form_offers_every_effort_with_the_current_one_selected(cfg_path: Path) -> None:
+    config.save(with_effort(make_config(), "rev-x", "high"))
+    page = make_client().get("/tiers?edit=rev-x").text
+    assert '<select name="reasoning_effort">' in page
+    assert '<option value="" selected>' not in page  # "Provider default" is not it
+    assert '<option value="high" selected>high</option>' in page
+    for effort in config.REASONING_EFFORTS:  # every name config.toml takes, as its value
+        assert f'<option value="{effort}"' in page
+    assert '<option value="">Provider default</option>' in page
+    # A model without one shows the provider's default as selected...
+    page = make_client().get("/tiers?edit=w-one").text
+    assert '<option value="" selected>Provider default</option>' in page
+    # ...and the hint says what less reasoning costs and when a change applies.
+    assert "fewer credits" in page and "first-try pass rate" in page
+    assert "worker restarts" in page
+    # The tier table names the value of the model that has one, and only that model.
+    table = make_client().get("/tiers").text
+    assert "family fam-x, reasoning effort high" in table
+    assert "family fam-w</td>" in table and "family fam-w2</td>" in table
+
+
+def test_saving_a_choice_writes_it_to_config_toml(cfg_path: Path) -> None:
+    c = make_client()
+    r = post(c, "/tiers/endpoint", edit_form(config.load().model("rev-x"), reasoning_effort="low"))
+    assert r.status_code == 200, r.text
+    assert config.load().model("rev-x").reasoning_effort == "low"
+    assert 'reasoning_effort = "low"' in cfg_path.read_text()
+    # A new endpoint's choice is saved with it.
+    r = post(c, "/tiers/endpoint", {**NEW, "reasoning_effort": "xhigh"})
+    assert r.status_code == 200, r.text
+    assert config.load().model("glm-b").reasoning_effort == "xhigh"
+
+
+def test_provider_default_removes_the_key_and_other_saves_keep_the_value(cfg_path: Path) -> None:
+    config.save(with_effort(make_config(), "rev-x", "high"))
+    c = make_client()
+    # Saving another field with the choice as it was keeps the value...
+    form = edit_form(config.load().model("rev-x"), model="rev-x-up2")
+    assert post(c, "/tiers/endpoint", form).status_code == 200
+    got = config.load().model("rev-x")
+    assert (got.model, got.reasoning_effort) == ("rev-x-up2", "high")
+    # ...as does a form that does not post the field at all.
+    del form["reasoning_effort"]
+    assert post(c, "/tiers/endpoint", form).status_code == 200
+    assert config.load().model("rev-x").reasoning_effort == "high"
+    # "Provider default" removes the key from config.toml.
+    r = post(c, "/tiers/endpoint", edit_form(config.load().model("rev-x"), reasoning_effort=""))
+    assert r.status_code == 200, r.text
+    assert config.load().model("rev-x").reasoning_effort is None
+    assert "reasoning_effort" not in cfg_path.read_text()
+
+
+def test_an_unknown_effort_is_refused_and_nothing_is_written(cfg_path: Path) -> None:
+    before = cfg_path.read_bytes()
+    form = edit_form(config.load().model("rev-x"), reasoning_effort="ultra")
+    r = post(make_client(), "/tiers/endpoint", form)
+    assert r.status_code == 400
+    assert "Not saved:" in r.text
+    assert (
+        "model &#x27;rev-x&#x27;: reasoning_effort must be one of"
+        " minimal, low, medium, high, xhigh, max" in r.text
+    )
+    assert "ultra" not in r.text  # the refused value is not echoed
+    assert cfg_path.read_bytes() == before

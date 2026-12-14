@@ -322,6 +322,27 @@ def test_status_shows_each_attempt_against_its_models_budget(store):
     assert "$2.10 of $3.00" in html
 
 
+def _effort_config(effort: str | None) -> Config:
+    """The shared-id pair with ``opus-b`` reasoning at ``effort``."""
+    second = ModelEndpoint("opus-b", 3, "cloud", "claude-opus-5-5",
+                           "https://api.anthropic.com/v1", "claude",
+                           "keychain:foreman-inator/anthropic",
+                           attempt_budget_usd=3.0, reasoning_effort=effort)  # fmt: skip
+    return Config(models=(*Config().models, _shared_id_config().model("opus-a"), second))
+
+
+def test_status_names_a_models_reasoning_effort_when_it_has_one(store):
+    """GH #207: ``tier N, reasoning effort <it>`` on a model with one; nothing without."""
+    from foreman_inator.worker_status import render_status
+
+    attempt(store, "opus-a")
+    attempt(store, "opus-b")
+    text = render_status(store, config=_effort_config("high"))
+    assert "(first, opus-a, tier 3): running" in text
+    assert "(first, opus-b, tier 3, reasoning effort high): running" in text
+    assert "reasoning effort" not in render_status(store, config=_effort_config(None))
+
+
 def test_the_pr_summary_names_the_limit_of_the_attempt_with_the_max(store):
     from foreman_inator.pr.summary import summary_line
 

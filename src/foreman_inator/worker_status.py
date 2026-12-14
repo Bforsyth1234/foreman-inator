@@ -33,11 +33,13 @@ mode, or in strict once any overlap was recorded.
 #171: with the config, an attempt on a flat-fee plan also shows what its calls cost in
 real dollars (#169's pricing: their share of the plan's monthly fee, "amortised") beside
 its credits, marked as the estimate they are, and the list price (``_plan_text``).
+GH #207: an attempt on a model whose ``reasoning_effort`` is set (``config.models``) says
+``tier N, reasoning effort <it>`` in its line.
 """
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import timedelta
 
 import httpx
@@ -85,6 +87,7 @@ def _attempt_text(
     budget_usd: AttemptBudget = None,
     plan_models: frozenset[str] = frozenset(),
     plan: PlanSpend | None = None,
+    efforts: Mapping[str, str] | None = None,
     *,
     cost: Cost | None = None,
 ) -> str:
@@ -92,7 +95,9 @@ def _attempt_text(
     with them its cost reads ``165 credits (plan) · $0.85 at list price`` (or ``$0.05 paid
     · ...`` when it also made metered calls) instead of dollars (``format_spend``).
     ``cost`` (#171, ``fman status`` with the config): what those calls cost in real
-    dollars, #169's pricing (``_plan_cost``); with it the plan part is ``_plan_text``."""
+    dollars, #169's pricing (``_plan_cost``); with it the plan part is ``_plan_text``.
+    ``efforts`` (GH #207): each model's ``reasoning_effort`` by name; when the attempt's
+    model has one, its tier reads ``tier N, reasoning effort <it>``."""
     if not attempts:
         return "not started"
     a = attempts[-1]
@@ -112,7 +117,9 @@ def _attempt_text(
         limit = attempt_budget_of(budget_usd, a.model)  # the model's own, when it has one
         if limit is not None and a.model not in plan_models:
             cost_text += f" of {_usd(limit)}"
-    return f"attempt {len(attempts)} ({a.trigger}, {a.model}, tier {a.tier}{cost_text}): {state}"
+    effort = (efforts or {}).get(a.model)
+    tier = f"tier {a.tier}, reasoning effort {effort}" if effort else f"tier {a.tier}"
+    return f"attempt {len(attempts)} ({a.trigger}, {a.model}, {tier}{cost_text}): {state}"
 
 
 def _plan_text(total_usd: float, plan: PlanSpend, cost: Cost | None) -> str:
@@ -174,6 +181,7 @@ def _line(
     pairs: dict[int, Pair] | None = None,
     plan_models: frozenset[str] = frozenset(),
     overlaps: dict[int, str] | None = None,
+    efforts: Mapping[str, str] | None = None,
 ) -> str:
     title = " ".join(t.title.split())
     if len(title) > TITLE_WIDTH:
@@ -185,7 +193,7 @@ def _line(
     plan = latest_plan(store, attempts)
     # #171: with the config, what the plan calls cost in real dollars (#169's pricing)
     cost = None if plan is None or spend is None else _plan_cost(store, attempts[-1], spend)
-    parts.append(_attempt_text(attempts, budget_usd, plan_models, plan, cost=cost))
+    parts.append(_attempt_text(attempts, budget_usd, plan_models, plan, efforts, cost=cost))
     if t.pr_number is not None:
         parts.append(f"PR #{t.pr_number}")
     line = "  ".join(parts)
@@ -430,6 +438,7 @@ def render_status(
     budget = config.attempt_budget_for if config is not None else None
     models = config.models if config is not None else ()
     plans = frozenset(m.name for m in models if m.plan_usd_month is not None)
+    efforts = {m.name: m.reasoning_effort for m in models if m.reasoning_effort}  # GH #207
     cap = int(config.max_open_prs_per_repo) if config is not None else None
     spend = Spend(store, config) if config is not None else None
     pairs = pair_map(store)
@@ -459,6 +468,7 @@ def render_status(
                 pairs,
                 plans,
                 overlaps,
+                efforts,
             )
             for t in shown
         )
