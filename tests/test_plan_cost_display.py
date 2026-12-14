@@ -3,6 +3,10 @@ money paid: ``pr.publisher.format_spend`` and every place that shows an attempt'
 ticket's cost (``fman status``, the Activity page, the PR body, the summary comment, the
 metrics page's latest closed tickets, the trace view).
 
+``fman status`` (#171) says more for an attempt's own plan calls: beside the credits
+(marked as the estimate they are) and the list price it shows what the calls cost in
+real dollars, their share of the plan's monthly fee (#169's pricing, "amortised").
+
 Each display is checked with a plan-only attempt (GLM on the Coding Plan), a metered
 attempt (pay per token), a ticket that mixes both (GLM writer, Claude reviewer) and a
 legacy plan row with no credits recorded (before migration 014).
@@ -44,6 +48,13 @@ BASE = "http://127.0.0.1:8642"
 PLAN_ONLY = "165 credits (plan) · $0.85 at list price"
 MIXED_TICKET = "$0.05 paid · 165 credits (plan, $0.85 at list price)"
 LEGACY = "credits not recorded (plan) · $0.85 at list price"
+#: `fman status` (#171) with a plan in the config: the attempt's plan calls also show
+#: what they cost in real dollars, their share of the plan's monthly fee (#169).
+STATUS_PLAN = "165 credits (plan, estimated) · $0.99 amortised so far · $0.85 at list price"
+STATUS_MIXED = f"$0.05 paid · {STATUS_PLAN}"
+#: GLM on the Coding Plan Lite, as in ``test_plan_quota``; the other models as configured.
+PLAN = replace(Config().model("glm"), plan_usd_month=18.0, plan_tier="lite")
+PLAN_CONFIG = Config(models=tuple(PLAN if m.name == "glm" else m for m in default_models()))
 
 
 class Clock:
@@ -152,19 +163,68 @@ def test_store_splits_writer_review_and_ticket_plan_calls(store, clock):
 # =========================================================================== fman status
 
 
-def test_fman_status_shows_credits_for_plan_attempts(store, clock):
+def test_fman_status_shows_credits_amortised_cost_and_list_price(store, clock):
     plan_attempt(store, ticket(store, 1), clock, end=False)
     metered_attempt(store, ticket(store, 2), clock, end=False)
-    legacy = plan_attempt(store, ticket(store, 3), clock, credits=None, end=False)
+    plan_attempt(store, ticket(store, 3), clock, credits=None, end=False)
     mixed = store.add_attempt(ticket(store, 4).id, model="glm", tier=2, trigger="first")
     writer_call(store, mixed, 0.85, plan=True, credits=165.0)
     writer_call(store, mixed, 0.05, plan=False)  # e.g. a metered small model
-    text = render_status(store, config=Config())
-    assert f"(first, glm, tier 2, {PLAN_ONLY}): running" in text
+    # a finished attempt that used most of the month's credits: 165 + 165 + 2,670 = 3,000,
+    # so 165 of them cost 18 x 165 / 3,000 = $0.99 of the plan's monthly fee
+    earlier = ticket(store, 5)
+    accept(store, earlier, plan_attempt(store, earlier, clock, credits=2_670))
+    text = render_status(store, config=PLAN_CONFIG)
+    assert f"(first, glm, tier 2, {STATUS_PLAN}): running" in text
     assert "(first, opus, tier 3, $0.63 of $1.50): running" in text  # unchanged
-    assert f"(first, glm, tier 2, {LEGACY}): running" in text
-    assert f"(first, glm, tier 2, {MIXED_TICKET}): running" in text
-    assert legacy.cost_usd == pytest.approx(0.85)
+    assert f"(first, glm, tier 2, {LEGACY}): running" in text  # no credits: nothing to price
+    assert f"(first, glm, tier 2, {STATUS_MIXED}): running" in text
+    assert (  # an accepted attempt's state is its outcome
+        "(first, glm, tier 2, 2,670 credits (plan, estimated) · $16.02 amortised so far"
+        " · $0.85 at list price): accepted"
+    ) in text
+    # the plan summary line (fee, calls, credits against the plan's limits) is unchanged
+    assert (
+        "glm plan $18.00/month, not capped: 7 calls this month, $3.40 at list price; "
+        "GLM credits (glm, lite, estimates): 3,000 of 2,000 in the 5h window (resets "
+    ) in text
+    assert (
+        "3,000 of 10,000 in the last 7 days (rolling; set the reset time for the plan's own week)"
+    ) in text
+
+
+def test_fman_status_amortised_cost_is_final_once_the_plan_month_is_over(store, clock):
+    plan_attempt(store, ticket(store, 1), clock)
+    clock.at = datetime(2027, 1, 9, tzinfo=UTC)  # the attempt's December is over
+    text = render_status(store, config=PLAN_CONFIG)
+    # alone in its month, the attempt's 165 credits carry the whole $18.00 fee
+    assert (
+        "(first, glm, tier 2, 165 credits (plan, estimated) · $18.00 amortised"
+        " · $0.85 at list price): checks passed"
+    ) in text
+
+
+def test_fman_status_shows_no_amortised_figure_when_a_plan_call_has_no_credits(store, clock):
+    """A plan call from before credits were estimated cannot be priced (#169: it is
+    ``CallPrice.unpriced``): the credits are a lower bound, so no share of the fee is
+    claimed rather than one that leaves that call out."""
+    a = store.add_attempt(ticket(store, 1).id, model="glm", tier=2, trigger="first")
+    writer_call(store, a, 0.60, plan=True, credits=125.0)
+    writer_call(store, a, 0.25, plan=True, credits=None)
+    text = render_status(store, config=PLAN_CONFIG)
+    assert (
+        "(first, glm, tier 2, 125+ credits (plan, estimated) · $0.85 at list price): running"
+    ) in text
+
+
+def test_fman_status_prices_nothing_without_a_plan_in_the_config(store, clock):
+    plan_attempt(store, ticket(store, 1), clock, end=False)
+    # glm is a pay-per-token model in this config: its plan rows keep their list price only
+    text = render_status(store, config=Config())
+    assert "(first, glm, tier 2, 165 credits (plan, estimated) · $0.85 at list price)" in text
+    assert "amortised" not in text
+    # and without the config at all, the wording of the other cost displays
+    assert f"(first, glm, tier 2, {PLAN_ONLY}): running" in render_status(store)
 
 
 # =========================================================================== activity page

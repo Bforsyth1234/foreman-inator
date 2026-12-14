@@ -30,11 +30,15 @@ is not WAITING; it and the other ticket each show ``OVERLAPS: ticket #k (PR #p),
 conflicts). A ``File locks: ...`` line counts the tickets that overlapped and the rebase
 attempts an allowed overlap led to (``locks.overlap_counts``); it is shown in optimistic
 mode, or in strict once any overlap was recorded.
+#171: with the config, an attempt on a flat-fee plan also shows what its calls cost in
+real dollars (#169's pricing: their share of the plan's monthly fee, "amortised") beside
+its credits, marked as the estimate they are, and the list price (``_plan_text``).
 """
 
 from __future__ import annotations
 
 from collections.abc import Sequence
+from datetime import timedelta
 
 import httpx
 
@@ -42,9 +46,16 @@ from foreman_inator.config import AttemptBudget, Config, attempt_budget_of
 from foreman_inator.db.store import COLUMNS, Attempt, Pair, PlanSpend, Store, Ticket
 from foreman_inator.experiments import variants
 from foreman_inator.locks import Locks, overlap_counts, overlapped_with
+from foreman_inator.plan_quota import Cost
 from foreman_inator.plugins import PluginSet
 from foreman_inator.plugins import status_lines as plugin_status_lines
-from foreman_inator.pr.publisher import format_spend
+from foreman_inator.pr.publisher import (
+    _PAID_EPSILON,
+    format_cost,
+    format_credits,
+    format_spend,
+    plan_paid_usd,
+)
 from foreman_inator.resources.ollama import STATUS_TIMEOUT_SECONDS, Unreachable, loaded_models
 from foreman_inator.routing import profile as prof
 from foreman_inator.runner import sandbox
@@ -74,10 +85,14 @@ def _attempt_text(
     budget_usd: AttemptBudget = None,
     plan_models: frozenset[str] = frozenset(),
     plan: PlanSpend | None = None,
+    *,
+    cost: Cost | None = None,
 ) -> str:
     """``plan``: the latest attempt's flat-fee plan calls (``Store.attempt_plan_spend``);
     with them its cost reads ``165 credits (plan) · $0.85 at list price`` (or ``$0.05 paid
-    · ...`` when it also made metered calls) instead of dollars (``format_spend``)."""
+    · ...`` when it also made metered calls) instead of dollars (``format_spend``).
+    ``cost`` (#171, ``fman status`` with the config): what those calls cost in real
+    dollars, #169's pricing (``_plan_cost``); with it the plan part is ``_plan_text``."""
     if not attempts:
         return "not started"
     a = attempts[-1]
@@ -87,17 +102,41 @@ def _attempt_text(
         state = "checks passed" if a.tests_passed else "finished"
     else:
         state = a.outcome.replace("_", " ")
-    cost = ""
+    cost_text = ""
     if plan is not None and plan.calls:
-        cost = f", {format_spend(a.cost_usd, plan, money=_usd)}"
+        cost_text = f", {_plan_text(a.cost_usd, plan, cost)}"
     elif a.cost_usd:
-        cost = f", {_usd(a.cost_usd)}"
+        cost_text = f", {_usd(a.cost_usd)}"
         # #58: the attempt's spend against its budget. A flat-fee plan model's calls skip
         # the USD budget (their cost is list price only), so no "of $budget" for them.
         limit = attempt_budget_of(budget_usd, a.model)  # the model's own, when it has one
         if limit is not None and a.model not in plan_models:
-            cost += f" of {_usd(limit)}"
-    return f"attempt {len(attempts)} ({a.trigger}, {a.model}, tier {a.tier}{cost}): {state}"
+            cost_text += f" of {_usd(limit)}"
+    return f"attempt {len(attempts)} ({a.trigger}, {a.model}, tier {a.tier}{cost_text}): {state}"
+
+
+def _plan_text(total_usd: float, plan: PlanSpend, cost: Cost | None) -> str:
+    """The plan part of an attempt's cost (``plan``: its flat-fee plan calls). Without
+    ``cost`` it is ``format_spend``, as on the other cost displays. With it (#171): ``165
+    credits (plan, estimated) · $0.99 amortised so far · $0.85 at list price``, or
+    ``$0.05 paid · ...`` when the attempt also made metered calls. The credits are the
+    proxy's estimate, hence "estimated". The amortised figure is the calls' share of the
+    plan's monthly fee (#169, ``_plan_cost``), "so far" while their month runs: it falls
+    as the plan uses more credits. A call that could not be priced (``Cost.unpriced``)
+    leaves the figure out rather than understate it."""
+    if cost is None:
+        return format_spend(total_usd, plan, money=_usd)
+    parts: list[str] = []
+    paid = plan_paid_usd(total_usd, plan)
+    if paid > _PAID_EPSILON:
+        parts.append(f"{_usd(paid)} paid")
+    unknown = "" if plan.calls_without_credits >= plan.calls else ", estimated"
+    parts.append(f"{format_credits(plan)} (plan{unknown})")
+    if not cost.unpriced:
+        so_far = " so far" if cost.partial else ""
+        parts.append(f"{format_cost(cost.usd)} amortised{so_far}")
+    parts.append(f"{_usd(plan.list_usd)} at list price")
+    return " · ".join(parts)
 
 
 def latest_plan(store: Store | None, attempts: Sequence[Attempt]) -> PlanSpend | None:
@@ -106,6 +145,21 @@ def latest_plan(store: Store | None, attempts: Sequence[Attempt]) -> PlanSpend |
     if store is None or not attempts:
         return None
     return store.attempt_plan_spend([attempts[-1].id]).get(attempts[-1].id)
+
+
+def _plan_cost(store: Store, a: Attempt, spend: Spend) -> Cost:
+    """#171: what attempt ``a``'s flat-fee plan calls cost in real dollars: #169's pricing
+    (``PlanQuota.prices``, with ``spend``'s plan models and clock), so ``Cost.usd`` is
+    the calls' share of the plan's monthly fee. The calls are the ones ``latest_plan``
+    counts for ``a``: its ``plan = 1`` ledger rows, from its start up to its end."""
+    until = None if a.ended_at is None else a.ended_at + timedelta(microseconds=1)
+    rows = [
+        e
+        for e in store.spend_entries(since=a.started_at, until=until)
+        if e.plan and e.attempt_id == a.id
+    ]
+    prices = spend.quota.prices(rows, now=spend.now())
+    return sum((prices.calls[e.id].cost for e in rows), Cost())
 
 
 def _line(
@@ -128,7 +182,10 @@ def _line(
     pair = (pairs or {}).get(t.id)
     if pair is not None:
         parts.append(pair_tag(pair, t, attempts))
-    parts.append(_attempt_text(attempts, budget_usd, plan_models, latest_plan(store, attempts)))
+    plan = latest_plan(store, attempts)
+    # #171: with the config, what the plan calls cost in real dollars (#169's pricing)
+    cost = None if plan is None or spend is None else _plan_cost(store, attempts[-1], spend)
+    parts.append(_attempt_text(attempts, budget_usd, plan_models, plan, cost=cost))
     if t.pr_number is not None:
         parts.append(f"PR #{t.pr_number}")
     line = "  ".join(parts)
