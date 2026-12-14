@@ -171,7 +171,7 @@ def test_worst_case_with_line_comments_stays_bounded():
 def env(tmp_path: Path):
     gh = FakeGitHub()
     gh.create_repo(REPO)
-    n = gh.create_issue(REPO, "Fix summarize", "It crashes on [].")
+    n = gh.human_issue(REPO, "Fix summarize", "It crashes on [].")
     store = Store(tmp_path / "fman.db")
     t = store.create_ticket(
         repo=REPO,

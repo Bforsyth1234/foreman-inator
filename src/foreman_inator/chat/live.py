@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
 
-from foreman_inator.chat.data import ChatSession, ChatTurn, Rung
+from foreman_inator.chat.data import ChatSession, ChatTurn, IssueDraft, Rung
 from foreman_inator.spend import Refusal
 
 # --------------------------------------------------------------------------- the engine
@@ -23,8 +23,9 @@ HELP = (
     "/tier up|down|N (/up, /down): the next message's tier · /model [name]: show or pick "
     "the model · /abort: stop the running turn · /cost: spend · /status: the session · "
     "/verify: run the repo's checks · /approve: allow the refused message once · "
-    "/pr [title]: open as a draft PR · /discard yes: drop the work · //text: send text "
-    "starting with /"
+    "/pr [title]: open as a draft PR · /issue <what>: have the model draft an issue, "
+    "then /issue create puts it on GitHub (no labels) or /issue discard drops it · "
+    "/discard yes: drop the work · //text: send text starting with /"
 )
 # <home>/opencode-v2/chats/<id>: the ChatServer state dir (OpenCode 2.5's own state root,
 # ``runner.opencode.STATE_DIR``; 1.18's chats under <home>/opencode are left as they were)
@@ -89,6 +90,8 @@ class _Turn:
     held: list[Any] = field(default_factory=list)
     tool_calls: int = 0
     refused: bool = False
+    issue: bool = False  # GH #192: an ``/issue <what>``; its reply should hold a draft
+    prompt: str = ""  # what the server is sent when it is not ``text`` (an issue turn)
     done: threading.Event = field(default_factory=threading.Event)
 
 
@@ -117,6 +120,8 @@ class _Live:
     last_activity: float = 0.0
     first_message: str | None = None
     refused_text: str | None = None
+    refused_issue: bool = False  # the refused message was an ``/issue <what>``
+    issue_draft: IssueDraft | None = None  # GH #192: kept in memory with the server
     warned: frozenset[tuple[int, tuple[str, ...]]] = frozenset()
     roles: dict[str, str] = field(default_factory=dict)
 

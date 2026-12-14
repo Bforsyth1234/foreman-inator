@@ -44,7 +44,7 @@ class W(StatusCommentSteps):
 def gh() -> FakeGitHub:
     g = FakeGitHub()
     g.create_repo(REPO)
-    g.create_issue(REPO, "Add a flag", "please", labels=["agent"])
+    g.human_issue(REPO, "Add a flag", "please", labels=["agent"])
     return g
 
 

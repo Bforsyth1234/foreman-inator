@@ -279,7 +279,7 @@ def gh() -> FakeGitHub:
 
 
 def gh_ticket(gh: FakeGitHub, s: Store):
-    n = gh.create_issue(REPO, "Add a flag", "please", labels=["agent"])
+    n = gh.human_issue(REPO, "Add a flag", "please", labels=["agent"])
     t = ticket(s, n, issue=n)
     gh.push_branch(REPO, pr_head_branch(t))
     return t

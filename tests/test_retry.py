@@ -269,7 +269,7 @@ def test_other_refusals(store):
 
 def dropped(store: Store, gh: FakeGitHub, *, label: bool = True) -> Ticket:
     gh.create_repo("me/toy")
-    n = gh.create_issue("me/toy", "t", "r", labels=["agent"] if label else [])
+    n = gh.human_issue("me/toy", "t", "r", labels=["agent"] if label else [])
     t = flagged(store, "checks_failed: x", [(1, "inkling-2-mini")], n=n)
     store.clear_flag(t.id)
     return store.set_column(t.id, "dropped")

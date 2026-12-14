@@ -1036,7 +1036,7 @@ def test_post_summary_is_idempotent(fx: Fixture) -> None:
     tid = fx.ids["T6"]
     t = fx.store.get_ticket(tid)
     # The fixture's issue number has to exist on the fake: create issues up to it.
-    while gh.create_issue(APP, "x") < t.issue_number:
+    while gh.human_issue(APP, "x") < t.issue_number:
         pass
     gh.comment_as(APP, t.issue_number, summary_marker(tid) + "\nforged", by="mallory")
     first = post_summary(gh, fx.store, tid)

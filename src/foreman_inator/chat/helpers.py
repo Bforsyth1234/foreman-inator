@@ -1,9 +1,11 @@
 """Pure chat helpers: the command parser, the chat branch name, the per-session tier
-ladder and tier moves, the text-part delta and the ``EventBuffer`` (``Last-Event-ID``
-replay). Imports only ``chat.data``."""
+ladder and tier moves, the text-part delta, the ``EventBuffer`` (``Last-Event-ID`` replay)
+and the ``/issue`` draft (the request to the model, the parser of its reply). Imports only
+``chat.data``."""
 
 from __future__ import annotations
 
+import re
 import threading
 from collections.abc import Iterable
 from typing import Any, Literal
@@ -14,9 +16,12 @@ from foreman_inator.chat.data import (
     COMMANDS,
     DEFAULT_START_TIER,
     EVENT_BUFFER,
+    ISSUE_BODY_LIMIT,
+    ISSUE_TITLE_LIMIT,
     ChatError,
     ChatEvent,
     Command,
+    IssueDraft,
     Rung,
 )
 from foreman_inator.config import TIERS, ModelEndpoint
@@ -43,6 +48,130 @@ def parse_command(text: str) -> Command | str:
     if name not in COMMANDS:
         raise ChatError(f"unknown command /{head}; /help lists them")
     return Command(name, rest.strip())  # type: ignore[arg-type]
+
+
+#: The ``/issue`` sub-commands (GH #192). Only the whole argument is one: ``/issue create a
+#: login page`` is a request to draft, not to create.
+ISSUE_ACTIONS: tuple[str, ...] = ("create", "discard")
+
+_FENCE_OPEN = re.compile(r" {0,3}(`{3,}|~{3,})(.*)")
+_FENCE_CLOSE = re.compile(r" {0,3}(`{3,}|~{3,})[ \t]*")
+_TITLE_LINE = re.compile(r"title[ \t]*:[ \t]*(.*)", re.IGNORECASE)
+
+
+def issue_action(arg: str) -> str | None:
+    """What a ``/issue`` line asks for: ``"create"`` or ``"discard"`` when the argument is
+    exactly that word, ``"show"`` when there is none, else None: the argument describes
+    the issue, and the model drafts it."""
+    stripped = arg.strip()
+    if not stripped:
+        return "show"
+    head, _, rest = stripped.partition(" ")
+    if head.lower() in ISSUE_ACTIONS and not rest.strip():
+        return head.lower()
+    return None
+
+
+def issue_prompt(what: str) -> str:
+    """What the model is sent on ``/issue <what>``: the user's words and the one form the
+    reply must have for ``parse_issue_draft``. The model only writes the draft: the app
+    puts the issue on GitHub, without labels, after the user says so."""
+    return (
+        f"Draft a GitHub issue for this repository from the user's request: {what}\n\n"
+        "Reply with the draft and nothing else, in exactly this form (the fence is four "
+        "backticks so that the body may hold fenced code):\n\n"
+        "````issue\n"
+        "title: <one line>\n"
+        "\n"
+        "<the body, in Markdown: what is wrong or wanted, where, and how to check it>\n"
+        "````\n\n"
+        "Keep the title on one line. Do not use GitHub or any tool that reaches it: "
+        "nothing is created until the user approves the draft. Do not put labels in the "
+        "draft; the issue is created without any."
+    )
+
+
+def _units(text: str) -> int:
+    """Length in UTF-16 code units (a character above U+FFFF counts as two)."""
+    return len(text.encode("utf-16-le")) // 2
+
+
+def _clip(text: str, limit: int) -> str:
+    """``text`` cut to at most ``limit`` UTF-16 code units, never inside a character."""
+    if _units(text) <= limit:
+        return text
+    out: list[str] = []
+    used = 0
+    for ch in text:
+        used += 2 if ord(ch) > 0xFFFF else 1
+        if used > limit:
+            break
+        out.append(ch)
+    return "".join(out).rstrip()
+
+
+def _fenced_blocks(text: str) -> list[tuple[str, str]]:
+    """Every fenced code block of ``text`` as ``(info string, content)``, in order. The
+    fences CommonMark knows: three or more backticks or tildes after at most three spaces,
+    closed by a line of at least as many of the same character and nothing else. A fence
+    that is never closed runs to the end (a reply cut short still holds its draft)."""
+    blocks: list[tuple[str, str]] = []
+    fence: tuple[str, int] | None = None  # the open fence's character and length
+    info = ""
+    lines: list[str] = []
+    for line in text.split("\n"):
+        if fence is None:
+            opened = _FENCE_OPEN.fullmatch(line)
+            if opened is not None and not (opened.group(1)[0] == "`" and "`" in opened.group(2)):
+                fence = (opened.group(1)[0], len(opened.group(1)))
+                info = opened.group(2).strip()
+                lines = []
+            continue
+        closing = _FENCE_CLOSE.fullmatch(line)
+        if (
+            closing is not None
+            and closing.group(1)[0] == fence[0]
+            and len(closing.group(1)) >= fence[1]
+        ):
+            blocks.append((info, "\n".join(lines)))
+            fence = None
+            continue
+        lines.append(line)
+    if fence is not None:
+        blocks.append((info, "\n".join(lines)))
+    return blocks
+
+
+def _draft_in(block: str) -> IssueDraft | None:
+    """The draft one block holds: a ``title: <one line>`` first line, then the body. None
+    when the block is not of that form, or its title or body is empty."""
+    content = block.strip()
+    if not content:
+        return None
+    head, _, rest = content.partition("\n")
+    m = _TITLE_LINE.fullmatch(head.strip())
+    if m is None:
+        return None
+    clean = "".join(" " if c.isspace() or not c.isprintable() else c for c in m.group(1))
+    title, body = " ".join(clean.split()), rest.strip()
+    if not title or not body:
+        return None
+    return IssueDraft(_clip(title, ISSUE_TITLE_LIMIT), _clip(body, ISSUE_BODY_LIMIT))
+
+
+def parse_issue_draft(text: str) -> IssueDraft | None:
+    """The issue draft in a model reply to ``/issue <what>``, or None when the reply has
+    none. A draft is one fenced block whose first line is ``title: <one line>`` and whose
+    other lines are the body: a block tagged ``issue`` when there is one, else any block.
+    When several qualify the last wins. The text is the model's, untrusted: it is kept as
+    written, with the title on one line and both cut to GitHub's limits."""
+    blocks = _fenced_blocks(text.replace("\r\n", "\n"))
+    tagged = [body for info, body in blocks if info.lower().split()[:1] == ["issue"]]
+    for block in reversed(tagged or [body for _, body in blocks]):
+        draft = _draft_in(block)
+        if draft is not None:
+            return draft
+    return None
 
 
 def chat_branch(session_id: int) -> str:

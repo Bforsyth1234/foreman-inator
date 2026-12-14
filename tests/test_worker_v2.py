@@ -333,7 +333,7 @@ def test_review_skip_label_hands_over_without_a_review(env: Env) -> None:
 
 
 def test_review_skip_by_a_stranger_is_ignored(env: Env) -> None:
-    n = env.gh.create_issue(REPO, "Typo", "Fix it.", author="stranger")
+    n = env.gh.human_issue(REPO, "Typo", "Fix it.", author="stranger")
     env.gh.apply_label(REPO, n, "review:skip", by="stranger")
     env.gh.apply_label(REPO, n, "agent", by=USER)
     env.once(passing(model_call=False))

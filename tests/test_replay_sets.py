@@ -170,7 +170,7 @@ class World:
         model: str = "inkling-2-mini",
     ) -> int:
         self.issue += 1
-        n = self.gh.create_issue(REPO, f"Add feature {key}", "...", author="brooks")
+        n = self.gh.human_issue(REPO, f"Add feature {key}", "...", author="brooks")
         assert n == self.issue
         pr = 100 + n
         base = self.head()

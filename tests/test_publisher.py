@@ -48,7 +48,7 @@ def pub(gh: FakeGitHub, store: Store) -> Publisher:
 
 
 def _ticket(gh: FakeGitHub, store: Store, title: str = "Add a --version flag"):
-    issue = gh.create_issue(REPO, title, "please", labels=["agent"])
+    issue = gh.human_issue(REPO, title, "please", labels=["agent"])
     return store.create_ticket(
         repo=REPO, issue_number=issue, title=title, request="please", base_branch="main"
     )

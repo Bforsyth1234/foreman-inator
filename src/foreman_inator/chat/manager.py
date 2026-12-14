@@ -55,7 +55,8 @@ class ChatManager(_HooksMixin, _LifecycleMixin, _TurnsMixin, _CommandsMixin, _Cl
       ``shutdown``.
     * ``spend``: a ``Spend`` over ``store`` (option C sub-cap, turn budget, approvals).
     * ``worktrees``: a ``WorktreeManager``; ``clone_url(repo)`` gives the remote.
-    * ``github``: ``token()``, ``get_default_branch``, ``create_draft_pr`` only (7a).
+    * ``github``: ``token()``, ``get_default_branch``, ``create_draft_pr`` (7a) and, only
+      on the user's ``/issue create`` (GH #192), ``create_issue``.
     * ``server_factory(session_id=, worktree_path=, config=, state_dir=, sandbox=,
       network=, extra_time=)``: a ``ChatServer``.
     * ``sandbox_ready() -> str | None``, ``writer_policy(id, path)``,

@@ -196,7 +196,7 @@ SOURCES = {
 
 def _merged_code_ticket(w: World, key: str) -> int:
     w.issue += 1
-    n = w.gh.create_issue(REPO, f"Add {key}", "...", author="brooks")
+    n = w.gh.human_issue(REPO, f"Add {key}", "...", author="brooks")
     pr, base, s = 100 + n, w.head(), w.store
     t = s.create_ticket(repo=REPO, issue_number=n, title=f"Add {key}",
                         request=f"Add {key}().", base_branch="main")  # fmt: skip

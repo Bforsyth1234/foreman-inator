@@ -42,7 +42,7 @@ def side_b(e: Env, a_id: int, opponent: str) -> int:
 
 
 def unrouted_a(e: Env) -> int:
-    n = e.gh.create_issue(REPO, "Add a feature", "Please add feature().", author="brooks")
+    n = e.gh.human_issue(REPO, "Add a feature", "Please add feature().", author="brooks")
     t = e.store.create_ticket(
         repo=REPO, issue_number=n, title="Add a feature", request="Please add feature().",
         base_branch="main",

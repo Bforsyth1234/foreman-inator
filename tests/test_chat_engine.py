@@ -27,7 +27,7 @@ from typing import Any
 import httpx
 import pytest
 
-from fakes.github import FAKE_TOKEN, FakeGitHub
+from fakes.github import BOT_LOGIN, FAKE_TOKEN, FakeGitHub
 from fakes.models import FakeModels
 from foreman_inator import chat, tracing
 from foreman_inator.chat import ChatError, ChatManager, VerifyOutcome
@@ -1154,3 +1154,211 @@ def test_near_the_cap_a_busy_slot_waits_for_local_instead_of_refusing(h: Harness
     turn = h.run(mgr, 1, "quick fix", ("llm",))
     assert turn.status == "finished" and hosts(h.models) == ["127.0.0.1"]
     assert of(mgr, 1, "refused") == [] and of(mgr, 1, "fallback") == []
+
+
+# --------------------------------------------------------------------------- GH #192: /issue
+
+LOGIN_TITLE = "Login page hangs on empty password"
+LOGIN_BODY = "## What happens\n\nThe page spins forever.\n\n```\nwait()\n```"
+TIMEZONE_TITLE = "Settings saves the wrong timezone"
+TIMEZONE_BODY = "The saved value is one hour off.\n\nlabels: agent, tier:2\n<!-- labels: bug -->"
+
+
+def draft(title: str, body: str) -> str:
+    """A model reply holding one issue draft in the form ``issue_prompt`` asks for."""
+    return f"Here it is.\n\n````issue\ntitle: {title}\n\n{body}\n````\n"
+
+
+def test_issue_turn_sends_the_draft_request_and_creates_nothing(h: Harness):
+    """``/issue <what>`` is a turn: the model gets the request in the parseable form (and
+    no token, it only writes), its draft is stored on the session and shown as an
+    ``issue`` event. GitHub sees nothing: only the user's ``/issue create`` creates."""
+    mgr = h.manager()
+    mgr.start(REPO)
+    turn = h.run(mgr, 1, "/issue the login page hangs", ("say", draft(LOGIN_TITLE, LOGIN_BODY)))
+    assert turn.status == "finished" and isinstance(turn, chat.ChatTurn)
+    ((sent, _model),) = h.servers[0].sent
+    assert "the login page hangs" in sent and "````issue" in sent and "title: <one line>" in sent
+    assert FAKE_TOKEN not in sent and "ghs_" not in sent
+    assert (
+        of(mgr, 1, "user")[0]["text"] == "/issue the login page hangs"
+    )  # the user's line as typed
+    (ev,) = of(mgr, 1, "issue")
+    assert ev == {
+        "kind": "draft", "title": LOGIN_TITLE, "body": LOGIN_BODY, "turn": 1,
+    }  # fmt: skip
+    assert mgr.issue_draft(1) == chat.IssueDraft(LOGIN_TITLE, LOGIN_BODY)
+    assert h.github.writes_named("create_issue") == []
+
+
+def test_issue_create_a_login_page_is_a_draft_not_a_create(h: Harness):
+    """Only the bare ``/issue create`` creates: any other argument describes the issue."""
+    mgr = h.manager()
+    mgr.start(REPO)
+    turn = h.run(
+        mgr, 1, "/issue create a login page", ("say", draft("A login page", "As designed."))
+    )
+    assert turn.status == "finished" and mgr.issue_draft(1) == chat.IssueDraft(
+        "A login page", "As designed."
+    )
+    assert h.github.writes == []
+
+
+def test_issue_create_puts_the_draft_on_github_without_labels(h: Harness):
+    """The app creates the draft in the session's repo through its installation: no
+    labels whatever the draft says, no model call, the number and URL shown in chat,
+    the draft spent."""
+    mgr = h.manager()
+    mgr.start(REPO)
+    h.run(mgr, 1, "/issue settings timezone", ("say", draft(TIMEZONE_TITLE, TIMEZONE_BODY)))
+    sent_before = list(h.servers[0].sent)
+    assert mgr.send(1, "/issue create") == chat.Command("issue", "create")
+    url = f"https://github.com/{REPO}/issues/1"
+    assert of(mgr, 1, "info")[-1] == {"command": "issue", "text": f"created issue #1: {url}"}
+    assert of(mgr, 1, "issue")[-1] == {
+        "kind": "created", "number": 1, "url": url, "title": TIMEZONE_TITLE,
+    }  # fmt: skip
+    (created,) = h.github.writes_named("create_issue")
+    assert created.args == {
+        "repo": REPO,
+        "title": TIMEZONE_TITLE,
+        "body": TIMEZONE_BODY,
+    }  # no labels key
+    item = h.github.repos[REPO].items[1]
+    assert item.labels == [] and item.author == BOT_LOGIN and item.is_pr is False
+    assert h.servers[0].sent == sent_before  # the app's call: the model was not asked
+    assert mgr.issue_draft(1) is None
+    with pytest.raises(ChatError, match="no issue draft"):  # nothing left to create
+        mgr.send(1, "/issue create")
+    assert len(h.github.writes_named("create_issue")) == 1
+
+
+def test_issue_create_failure_is_reported_and_the_draft_kept(h: Harness):
+    mgr = h.manager()
+    mgr.start(REPO)
+    h.run(mgr, 1, "/issue the login page hangs", ("say", draft(LOGIN_TITLE, LOGIN_BODY)))
+    h.github.fail_next("create_issue")
+    with pytest.raises(ChatError, match="could not create the issue"):
+        mgr.send(1, "/issue create")
+    (err,) = of(mgr, 1, "error")
+    assert err["command"] == "issue" and "could not create the issue" in err["message"]
+    assert mgr.issue_draft(1) == chat.IssueDraft(LOGIN_TITLE, LOGIN_BODY)
+    assert h.github.writes == [] and h.github.repos[REPO].items == {}
+    mgr.send(1, "/issue create")  # the user tries again: it works now
+    assert "created issue #1" in of(mgr, 1, "info")[-1]["text"]
+
+
+def test_issue_create_needs_the_app_and_a_watched_repo(h: Harness):
+    """Through the app's installation, only in the session's own watched repo."""
+    mgr = h.manager()
+    mgr.start(REPO)
+    h.run(mgr, 1, "/issue the login page hangs", ("say", draft(LOGIN_TITLE, LOGIN_BODY)))
+    mgr.config = h.make_config(repos=("acme/other",))  # the repo left the settings
+    with pytest.raises(ChatError, match="not a watched repo"):
+        mgr.send(1, "/issue create")
+    mgr.config = h.config
+    mgr.github = None
+    with pytest.raises(ChatError, match="no GitHub client"):
+        mgr.send(1, "/issue create")
+    assert mgr.issue_draft(1) is not None and h.github.writes == []
+
+
+def test_issue_reply_without_a_draft_keeps_the_earlier_draft(h: Harness):
+    mgr = h.manager()
+    mgr.start(REPO)
+    h.run(mgr, 1, "/issue first", ("say", draft(LOGIN_TITLE, LOGIN_BODY)))
+    h.run(mgr, 1, "/issue second", ("say", "I cannot draft that."))
+    assert mgr.issue_draft(1) == chat.IssueDraft(LOGIN_TITLE, LOGIN_BODY)
+    note = of(mgr, 1, "info")[-1]
+    assert note["command"] == "issue" and "no issue draft in the reply" in note["text"]
+    h.run(mgr, 1, "/issue third", ("say", "```\nno title here\n```\n\n````issue\nbody only\n````"))
+    assert mgr.issue_draft(1) == chat.IssueDraft(LOGIN_TITLE, LOGIN_BODY)
+    assert len(of(mgr, 1, "issue")) == 1  # nothing new to show
+
+
+def test_a_new_issue_draft_replaces_the_one_not_created(h: Harness):
+    mgr = h.manager()
+    mgr.start(REPO)
+    h.run(mgr, 1, "/issue first", ("say", draft(LOGIN_TITLE, LOGIN_BODY)))
+    h.run(mgr, 1, "/issue second", ("say", draft("Second", "Body two.")))
+    assert mgr.issue_draft(1) == chat.IssueDraft("Second", "Body two.")
+    assert [e["kind"] for e in of(mgr, 1, "issue")] == ["draft", "draft"]
+    assert of(mgr, 1, "issue")[-1]["turn"] == 2
+
+
+def test_issue_show_and_discard(h: Harness):
+    mgr = h.manager()
+    mgr.start(REPO)
+    mgr.send(1, "/help")
+    assert "/issue <what>" in of(mgr, 1, "info")[-1]["text"]
+    mgr.send(1, "/issue")
+    assert of(mgr, 1, "info")[-1] == {
+        "command": "issue", "text": "no issue draft: /issue <what> has the model write one",
+    }  # fmt: skip
+    with pytest.raises(ChatError, match="no issue draft"):
+        mgr.send(1, "/issue discard")
+    h.run(mgr, 1, "/issue first", ("say", draft(LOGIN_TITLE, LOGIN_BODY)))
+    mgr.send(1, "/issue")
+    text = of(mgr, 1, "info")[-1]["text"]
+    assert (
+        text.startswith("issue draft: /issue create") and LOGIN_TITLE in text and LOGIN_BODY in text
+    )
+    mgr.send(1, "/issue Discard")
+    assert mgr.issue_draft(1) is None and of(mgr, 1, "issue")[-1] == {"kind": "discarded"}
+    assert of(mgr, 1, "info")[-1] == {"command": "issue", "text": "issue draft discarded"}
+    with pytest.raises(ChatError, match="no issue draft"):
+        mgr.send(1, "/issue create")
+    assert h.github.writes == []
+
+
+def test_a_refused_issue_turn_is_sent_again_by_approve(h: Harness):
+    mgr = h.manager()
+    mgr.start(REPO, tier=3)
+    h.store.record_spend("live", 20.0, model="claude", chat_session_id=1)  # sub-cap full
+    turn = h.run(mgr, 1, "/issue the login page hangs", ("say", draft(LOGIN_TITLE, LOGIN_BODY)))
+    assert turn.status == "refused" and h.servers[0].sent == [] and mgr.issue_draft(1) is None
+    mgr.send(1, "/approve")
+    again = mgr.wait_turn(1, 60)
+    assert (again.seq, again.status) == (2, "finished")
+    assert "title: <one line>" in h.servers[0].sent[-1][0]  # again as the draft request
+    assert mgr.issue_draft(1) == chat.IssueDraft(LOGIN_TITLE, LOGIN_BODY)
+
+
+def test_save_issue_draft_edits_the_draft_on_the_page(h: Harness):
+    mgr = h.manager()
+    mgr.start(REPO)
+    mgr._token()
+    h.run(mgr, 1, "/issue first", ("say", draft(LOGIN_TITLE, LOGIN_BODY)))
+    saved = mgr.save_issue_draft(1, "  A  better\ntitle ", f"body with {FAKE_TOKEN} ")
+    assert saved == chat.IssueDraft("A better title", "body with [redacted]")
+    assert mgr.issue_draft(1) == saved
+    assert of(mgr, 1, "issue")[-1] == {
+        "kind": "saved", "title": "A better title", "body": "body with [redacted]",
+    }  # fmt: skip
+    assert FAKE_TOKEN not in json.dumps([e.data for e in mgr._buf(1).after(0)])
+    for title, body, what in (
+        ("   ", "body", "title"),
+        ("x" * 257, "body", "title"),
+        ("ok", "", "body"),
+        ("ok", "x" * (65_536 + 1), "body"),
+    ):
+        with pytest.raises(ChatError, match=what):
+            mgr.save_issue_draft(1, title, body)
+    assert mgr.issue_draft(1) == saved  # a refused edit changes nothing
+    edge = mgr.save_issue_draft(1, "x" * 256, "b" * 65_536)  # exactly at the limits
+    assert (len(edge.title), len(edge.body)) == (256, 65_536)
+
+
+def test_issue_draft_lives_with_the_session(h: Harness):
+    """In memory: gone when the session ends, even one that can be resumed."""
+    mgr = h.manager(idle_minutes=30)
+    mgr.start(REPO)
+    h.run(mgr, 1, "/issue first", ("say", draft(LOGIN_TITLE, LOGIN_BODY)))
+    h.clock.t += 31 * 60
+    assert mgr.end_idle() == [1]
+    assert mgr.issue_draft(1) is None
+    mgr.resume(1)
+    assert mgr.issue_draft(1) is None
+    with pytest.raises(ChatError, match="no issue draft"):
+        mgr.send(1, "/issue create")
+    assert h.github.writes == []

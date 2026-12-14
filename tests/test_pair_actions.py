@@ -83,7 +83,7 @@ def no_split(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def side_a(store: Store, gh: FakeGitHub, *, tier: int | None = 2) -> Ticket:
-    n = gh.create_issue(REPO, "Add a flag", "please", labels=["agent", "ab:pair"])
+    n = gh.human_issue(REPO, "Add a flag", "please", labels=["agent", "ab:pair"])
     t = store.create_ticket(
         repo=REPO, issue_number=n, title="Add a flag", request="please", base_branch="main",
         owned_files=("src/app.py",), routed_tier=tier,

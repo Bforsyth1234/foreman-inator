@@ -109,7 +109,7 @@ class Driver:
 def env(tmp_path: Path):
     gh = FakeGitHub()
     gh.create_repo(REPO)
-    gh.create_issue(REPO, "Add a --version flag", "Print the version and exit.")
+    gh.human_issue(REPO, "Add a --version flag", "Print the version and exit.")
     store = Store(tmp_path / "fman.db")
     cfg = Config(allowed_users=(ME,), repos=(REPO,))
     yield Driver(gh, store, Poller(gh, store, cfg))

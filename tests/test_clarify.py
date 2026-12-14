@@ -546,7 +546,7 @@ class MiniWorker:
 def test_a_ticket_asked_once_is_never_asked_again(fake, proxy):
     gh = FakeGitHub(bot_login=BOT)
     gh.create_repo("me/toy")
-    n = gh.create_issue("me/toy", "Fix it", "It's broken.", labels=["agent"])
+    n = gh.human_issue("me/toy", "Fix it", "It's broken.", labels=["agent"])
     t = FakeTicket()
     fake.queue_reply('{"questions": ["What fails, and where?"]}')
 
@@ -579,7 +579,7 @@ def test_a_ticket_asked_once_is_never_asked_again(fake, proxy):
 def test_every_question_is_posted_and_reaches_the_writer(fake, proxy):
     gh = FakeGitHub(bot_login=BOT)
     gh.create_repo("me/toy")
-    n = gh.create_issue("me/toy", "Do the thing", "Make it work.", labels=["agent"])
+    n = gh.human_issue("me/toy", "Do the thing", "Make it work.", labels=["agent"])
     t = FakeTicket()
     qs = [f"Question number {i}?" for i in range(1, 8)]  # seven: past the old cap
     fake.queue_reply(json.dumps({"questions": qs}))
@@ -600,7 +600,7 @@ def test_every_question_is_posted_and_reaches_the_writer(fake, proxy):
 def test_release_by_label_removal_goes_ahead_without_an_answer(fake, proxy):
     gh = FakeGitHub(bot_login=BOT)
     gh.create_repo("me/toy")
-    n = gh.create_issue("me/toy", "Fix it", "It's broken.", labels=["agent"])
+    n = gh.human_issue("me/toy", "Fix it", "It's broken.", labels=["agent"])
     fake.queue_reply('{"questions": ["What fails?"]}')
     w = MiniWorker(gh, proxy)
     assert w.before_route(FakeTicket(), n) is False
@@ -617,7 +617,7 @@ def test_release_by_label_removal_goes_ahead_without_an_answer(fake, proxy):
 def test_clear_issue_posts_nothing(fake, proxy):
     gh = FakeGitHub(bot_login=BOT)
     gh.create_repo("me/toy")
-    n = gh.create_issue("me/toy", "Fix typo in README", "It says 'teh'.", labels=["agent"])
+    n = gh.human_issue("me/toy", "Fix typo in README", "It says 'teh'.", labels=["agent"])
     fake.queue_reply("clear")
     assert MiniWorker(gh, proxy).before_route(FakeTicket(), n) is True
     gh.assert_no_writes()
@@ -626,7 +626,7 @@ def test_clear_issue_posts_nothing(fake, proxy):
 def test_disabled_makes_no_call_and_no_write(fake, proxy):
     gh = FakeGitHub(bot_login=BOT)
     gh.create_repo("me/toy")
-    n = gh.create_issue("me/toy", "Fix it", "It's broken.", labels=["agent"])
+    n = gh.human_issue("me/toy", "Fix it", "It's broken.", labels=["agent"])
     assert MiniWorker(gh, proxy, enabled=False).before_route(FakeTicket(), n) is True
     assert fake.requests == [] and gh.writes == []
 

@@ -35,14 +35,14 @@ TurnStatus = Literal["finished", "aborted", "timed_out", "errored", "refused"]
 
 #: ``user`` echoes a sent message (scrubbed); ``info`` is a command's reply; ``warning``
 #: a ticket holding a file the chat edited (decision 6); ``fallback`` "local slot busy,
-#: used <model>" (decision 2).
+#: used <model>" (decision 2); ``issue`` is the session's issue draft changing (GH #192).
 EventType = Literal[
     "text", "tool", "status", "tier", "cost", "refused", "error", "end",
-    "user", "info", "warning", "fallback",
+    "user", "info", "warning", "fallback", "issue",
 ]  # fmt: skip
 EVENT_TYPES: frozenset[str] = frozenset(
     {"text", "tool", "status", "tier", "cost", "refused", "error", "end"}
-    | {"user", "info", "warning", "fallback"}
+    | {"user", "info", "warning", "fallback", "issue"}
 )
 
 
@@ -127,12 +127,38 @@ class Command:
     """An in-chat command (``/tier up`` ...); ``arg`` is the rest of the line, stripped."""
 
     name: Literal[
-        "tier", "model", "abort", "cost", "status", "verify", "pr", "discard", "approve", "help"
+        "tier", "model", "abort", "cost", "status", "verify", "pr",
+        "discard", "approve", "help", "issue",
     ]  # fmt: skip
     arg: str = ""
 
 
 COMMANDS: frozenset[str] = frozenset(
     {"tier", "model", "abort", "cost", "status", "verify", "pr", "discard", "approve", "help"}
+    | {"issue"}
 )
 _ALIASES = {"up": ("tier", "up"), "down": ("tier", "down")}
+
+
+# --------------------------------------------------------------------------- issue draft (GH #192)
+
+
+@dataclass(frozen=True)
+class IssueDraft:
+    """An issue the model drafted on ``/issue <what>``. The app, never the model, puts it
+    on GitHub, and only when the user says so (``/issue create``, the page's button). It
+    lives in memory with the session's server: nothing is stored, and it is gone when the
+    session ends."""
+
+    title: str
+    body: str
+
+
+#: GitHub's limits for an issue (docs read 2026-11-23), counted in UTF-16 code units.
+ISSUE_TITLE_LIMIT = 256
+ISSUE_BODY_LIMIT = 65_536
+NO_ISSUE_DRAFT = "no issue draft: /issue <what> has the model write one"
+NO_ISSUE_IN_REPLY = (
+    "no issue draft in the reply: nothing changed (an earlier draft is kept); "
+    "/issue <what> asks the model again"
+)

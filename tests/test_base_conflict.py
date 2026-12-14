@@ -53,7 +53,7 @@ class Env:
     def __init__(self, tmp_path: Path, *, conflicts: bool = True) -> None:
         self.gh = FakeGitHub()
         self.gh.create_repo(REPO)
-        n = self.gh.create_issue(REPO, "Add a flag", "Please add --verbose.")
+        n = self.gh.human_issue(REPO, "Add a flag", "Please add --verbose.")
         self.store = Store(tmp_path / "fman.db")
         t = self.store.create_ticket(
             repo=REPO,
