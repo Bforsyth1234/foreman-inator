@@ -126,6 +126,18 @@ class FakeManager:
         self._maybe_fail()
         return "ok"
 
+    draft: chat.IssueDraft | None = None
+
+    def issue_draft(self, sid: int) -> chat.IssueDraft | None:
+        return self.draft
+
+    def save_issue_draft(self, sid: int, title: str, body: str) -> chat.IssueDraft:
+        self.calls.append(("save_issue_draft", sid, title, body))
+        if not title.strip():
+            raise ChatError("the issue title must be one line")
+        self.draft = chat.IssueDraft(title, body)
+        return self.draft
+
 
 @pytest.fixture
 def store() -> Store:
@@ -228,6 +240,7 @@ POSTS = [
     ("/chat/1/approve", {}),
     ("/chat/1/pr", {"title": "t"}),
     ("/chat/1/discard", {"confirm": "yes"}),
+    ("/chat/1/issue", {"action": "discard"}),
 ]
 
 
@@ -389,6 +402,58 @@ def test_pr_is_a_draft_and_discard_needs_confirming(client: TestClient, mgr: Fak
     assert r.status_code == 400 and "confirm" in r.text
     assert post(client, f"/chat/{sid}/discard", {"confirm": "yes"}).status_code == 303
     assert mgr.calls[1:] == [("command", sid, "pr", "Fix <it>"), ("command", sid, "discard", "yes")]
+
+
+def test_issue_form_is_hidden_until_a_draft_and_escapes_it(client: TestClient, mgr: FakeManager):
+    """GH #192: the draft is the model's text: the page escapes title and body."""
+    sid = started(client, mgr)
+    page = client.get(f"/chat/{sid}").text
+    assert f'action="/chat/{sid}/issue" data-js="issue" id="issue" hidden' in page
+    mgr.draft = chat.IssueDraft(f'Title "{EVIL}', f"Body {EVIL}")
+    page = client.get(f"/chat/{sid}").text
+    assert f'action="/chat/{sid}/issue" data-js="issue" id="issue" data-live' in page
+    assert EVIL not in page
+    assert f'value="Title &quot;{html.escape(EVIL)}"' in page
+    assert f">Body {html.escape(EVIL)}</textarea>" in page
+    assert 'maxlength="256"' in page and ">Create issue</button>" in page
+
+
+def test_issue_post_saves_creates_only_on_the_button_and_discards(
+    client: TestClient, mgr: FakeManager
+):
+    """GH #192: saving (the default) never creates; ``create`` saves what the page shows,
+    then sends ``/issue create``; ``discard`` drops the draft; anything else is 400."""
+    sid = started(client, mgr)
+    r = post(client, f"/chat/{sid}/issue", {"title": "T", "body": "B"})
+    assert r.status_code == 303 and r.headers["location"] == f"/chat/{sid}"
+    assert mgr.calls[1:] == [("save_issue_draft", sid, "T", "B")]
+    create = {"title": "T2", "body": "B2", "action": "create"}
+    assert post(client, f"/chat/{sid}/issue", create).status_code == 303
+    assert mgr.calls[2:] == [
+        ("save_issue_draft", sid, "T2", "B2"),
+        ("command", sid, "issue", "create"),
+    ]
+    assert post(client, f"/chat/{sid}/issue", {"action": "discard"}).status_code == 303
+    assert mgr.calls[-1] == ("command", sid, "issue", "discard")
+    n = len(mgr.calls)
+    r = post(client, f"/chat/{sid}/issue", {"title": "T", "body": "B", "action": "label"})
+    assert r.status_code == 400 and "action=save|create|discard" in r.text
+    assert len(mgr.calls) == n
+
+
+def test_issue_post_refusals_are_shown_and_nothing_is_created(client: TestClient, mgr: FakeManager):
+    """GH #192: a bad edit stops before the create; a failed create is a 409 shown on the
+    page (the manager keeps the draft), scrubbed and as JSON for the script."""
+    sid = started(client, mgr)
+    r = post(client, f"/chat/{sid}/issue", {"title": " ", "body": "B", "action": "create"})
+    assert r.status_code == 409 and "the issue title must be one line" in r.text
+    assert ("command", sid, "issue", "create") not in mgr.calls
+    mgr.fail = f"could not create the issue: token {FAKE_TOKEN} lacks Issues write"
+    r = post(client, f"/chat/{sid}/issue", {"title": "T", "body": "B", "action": "create"},
+             headers={"Accept": "application/json"})  # fmt: skip
+    assert r.status_code == 409 and r.json()["ok"] is False
+    assert FAKE_TOKEN not in r.text and "[redacted]" in r.json()["error"]
+    assert mgr.draft == chat.IssueDraft("T", "B")
 
 
 def test_approve_button_only_after_an_approvable_refusal(client: TestClient, mgr: FakeManager):
