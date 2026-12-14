@@ -546,6 +546,7 @@ def test_page_with_no_plan_call_behind_its_figures_is_as_before(
         "Experiments",
         "Live total (what the daily and monthly caps count)",
         "Chat sub-cap this month",
+        "glm plan, this month (not capped)",  # #205: the configured plan's month
     ]
     assert plan_notes(body) == []
 
@@ -719,6 +720,7 @@ def test_api_returns_the_new_figures_beside_the_old_ones(
         "chat_subcap",
         "plan",
         "plan_months",
+        "plans",
         "live_usd",
         "total_usd",
     }

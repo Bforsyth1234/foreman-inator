@@ -21,6 +21,12 @@ works from what the worker itself sees:
   (``PlanQuota.prices``): the fee over every credit the subscription used in the call's
   calendar month, to compare with the allowance rate (the fee over the month's credit
   allowance, ``PlanMonth``).
+* **Purchases** (#205). One-off money paid for a plan on top of its fee (a limit reset)
+  is kept in the store's ``plan_purchases`` table, by ``fman plan-purchase``. It adds
+  to the plan's cost of the month it was paid in (``PlanMonth.cost_usd``, which the
+  prices above amortise), never to the spend caps. With ``--reset`` it also lifts the
+  pause and starts both windows afresh (``PlanQuota.reset``): the credits counted from
+  then on are those of the calls made after it, as z.ai counts them.
 
 One account is one API key (``api_key_ref``, else the base URL; ``config.plan_account``):
 every model on it shares the plan's quota, so credits are summed and a pause covers them all.
@@ -116,6 +122,10 @@ class PlanMonth:
     #: The monthly credit allowance: the tier's weekly limit over the month's days
     #: (``pricing.plan_allowance``); None when the models have no ``plan_tier``.
     allowance_credits: float | None
+    #: #205: one-off money paid for the plan in this month (``plan_purchases`` rows
+    #: with ``purchased_at`` in it), and how many purchases that is.
+    purchases_usd: float = 0.0
+    purchases: int = 0
 
     @property
     def unused(self) -> bool:
@@ -123,17 +133,22 @@ class PlanMonth:
         return self.credits <= 0
 
     @property
+    def cost_usd(self) -> float:
+        """What the plan cost that month: the fee plus that month's purchases (#205)."""
+        return self.fee_usd + self.purchases_usd
+
+    @property
     def amortised_rate(self) -> float | None:
-        """USD per credit: the fee over the credits used (None: the fee is unused)."""
-        return None if self.unused else self.fee_usd / self.credits
+        """USD per credit: the cost over the credits used (None: the fee is unused)."""
+        return None if self.unused else self.cost_usd / self.credits
 
     @property
     def allowance_rate(self) -> float | None:
-        """USD per credit had the whole allowance been used: the fee over the allowance
+        """USD per credit had the whole allowance been used: the cost over the allowance
         (None: no tier). A month used past its allowance amortises below it."""
         if self.allowance_credits is None:
             return None
-        return self.fee_usd / self.allowance_credits
+        return self.cost_usd / self.allowance_credits
 
 
 @dataclass(frozen=True)
@@ -255,6 +270,25 @@ class PlanQuota:
     def clear(self, account: str) -> None:
         self.store.set_cursor(_CURSOR_REPO, "", _key(account))
 
+    def reset(self, models: Sequence[ModelEndpoint], at: datetime) -> None:
+        """#205: a limit reset was bought for the ``models``' account at ``at``
+        (`fman plan-purchase --reset`). Lifts its pause and starts both its windows
+        afresh there, so the credits counted against each are those of the calls made
+        from ``at`` on, as z.ai now counts them: the 5-hour window open at ``at`` (a
+        known one too) ends at ``at`` and a new one opens; the week starts at ``at``
+        (``_week_span``) and ends at the plan's next weekly reset, or 7 days later
+        without one. Nothing is sent to the provider."""
+        account = account_of(models[0])
+        at = _utc(at)
+        state = self._learned(account)
+        # Known windows before ``at`` stay (one open at ``at`` ends there); the rest go.
+        kept = [(a, at if a < at < b else b) for a, b in self._fixed_windows(account) if a < at]
+        windows = [*kept, (at, at + FIVE_HOURS)]
+        state["five_hour"] = [[a.isoformat(), b.isoformat()] for a, b in windows]
+        state["reset"] = at.isoformat()
+        self.store.set_cursor(_CURSOR_REPO, json.dumps(state), _windows_key(account))
+        self.clear(account)
+
     # ------------------------------------------------------------------ windows (#175)
 
     def _learned(self, account: str) -> dict[str, Any]:
@@ -331,13 +365,15 @@ class PlanQuota:
         calls = self.store.plan_call_credits([m.name for m in models], since=now - WEEK)
         return [(at, c) for at, c in calls if _utc(at) <= now]
 
-    def _week_start(
+    def _week_span(
         self, account: str, models: Sequence[ModelEndpoint], now: datetime
-    ) -> datetime | None:
-        """When the plan's week holding ``now`` began (UTC); None when no weekly reset
-        is known, so the last 7 days are counted instead. z.ai's reset (``_fix_window``)
-        stands while it replaces the setting it met; a ``plan_week_reset`` changed
-        since then is the newer word."""
+    ) -> tuple[datetime, datetime] | None:
+        """The plan's week holding ``now`` as UTC ``[start, end)``; None when no weekly
+        reset is known, so the last 7 days are counted instead. z.ai's reset
+        (``_fix_window``) stands while it replaces the setting it met; a
+        ``plan_week_reset`` changed since then is the newer word. A bought reset
+        (``reset``, #205) inside the week starts it there (its end stays the next weekly
+        reset); with no weekly reset, the week is the 7 days from it."""
         configured = _configured_anchor(models)
         state = self._learned(account)
         learned = _instant(state.get("week"))
@@ -347,16 +383,22 @@ class PlanQuota:
             configured is None or _apart(configured, learned) > ANCHOR_SLACK
         ):
             configured = learned
-        return None if configured is None else week_window(configured, now)[0]
+        reset = _instant(state.get("reset"))
+        if configured is not None:
+            start, end = week_window(configured, now)
+            return (reset if reset is not None and start < reset <= now else start), end
+        if reset is not None and reset <= now < reset + WEEK:
+            return reset, reset + WEEK
+        return None
 
     # ------------------------------------------------------------------ credits
 
     def usage(self, now: datetime) -> tuple[PlanCredits, ...]:
         """Each account that has a ``plan_tier``: its estimated credits in the plan's
         two windows (#175), each with when it ends. The 5-hour window is the one open
-        at ``now`` (``resets_5h`` None: none is, so no credits); the week is the one
-        from the plan's last weekly reset (``_week_start``), else the last 7 days
-        (``resets_week`` None)."""
+        at ``now`` (``resets_5h`` None: none is, so no credits); the week is the plan's
+        (``_week_span``), from its last weekly reset or a bought one (#205), else the
+        last 7 days (``resets_week`` None)."""
         now = _utc(now)
         out = []
         for account, models in self.accounts.items():
@@ -367,18 +409,18 @@ class PlanQuota:
             calls = self._calls(models, now)
             known = self._fixed_windows(account)
             window = _open_window(_five_hour_windows(calls, known), known, now)
-            week_start = self._week_start(account, models, now)
+            week = self._week_span(account, models, now)
             out.append(
                 PlanCredits(
                     tuple(m.name for m in models),
                     tier,
                     sum(c for at, c in calls if window is not None and at >= window[0]),
                     limit_5h,
-                    sum(c for at, c in calls if week_start is None or at >= week_start),
+                    sum(c for at, c in calls if week is None or at >= week[0]),
                     limit_week,
                     self.paused(account, now),
                     resets_5h=window[1] if window is not None else None,
-                    resets_week=week_start + WEEK if week_start is not None else None,
+                    resets_week=week[1] if week is not None else None,
                 )
             )
         return tuple(out)
@@ -394,7 +436,8 @@ class PlanQuota:
         is shown in; one fee per subscription, so the models on one account share it and
         their credits are summed. A plan call that cannot be priced keeps its list price,
         flagged (``CallPrice.unpriced``). ``now`` tells whether a month is still running
-        (``PlanMonth.partial``)."""
+        (``PlanMonth.partial``). The month's cost is its fee plus that month's
+        purchases (#205, ``PlanMonth.cost_usd``): the calls add up to both."""
         now = now if now.tzinfo else now.replace(tzinfo=UTC)
         plans = {m.name: models for models in self.accounts.values() for m in models}
         months: dict[tuple[str, datetime], PlanMonth] = {}
@@ -412,7 +455,7 @@ class PlanQuota:
             usd = (
                 e.cost_usd
                 if e.credits is None
-                else amortised_usd(month.fee_usd, e.credits, month.credits)
+                else amortised_usd(month.cost_usd, e.credits, month.credits)
             )
             calls[e.id] = CallPrice(e, usd, month, unpriced=e.credits is None)
         order = {account: i for i, account in enumerate(self.accounts)}
@@ -427,9 +470,11 @@ class PlanQuota:
         self, models: list[ModelEndpoint], start: datetime, end: datetime, days: int, now: datetime
     ) -> PlanMonth:
         """``PlanMonth`` of one account's ``models`` for the month ``[start, end)`` of
-        ``days`` days: its credits are the whole month's, from the ledger."""
+        ``days`` days: its credits are the whole month's, from the ledger; its
+        purchases too (#205), from ``plan_purchases``."""
         names = [m.name for m in models]
         tier = next((m.plan_tier for m in models if m.plan_tier), None)  # as ``usage``
+        bought = self.store.plan_purchases(account=account_of(models[0]), since=start, until=end)
         return PlanMonth(
             account_of(models[0]),
             tuple(names),
@@ -439,6 +484,8 @@ class PlanQuota:
             self.store.plan_credits_of(names, since=start, until=end),
             end > now,
             None if tier is None else plan_allowance(PLAN_LIMITS[tier][1], days),
+            purchases_usd=sum(p.usd for p in bought),
+            purchases=len(bought),
         )
 
 

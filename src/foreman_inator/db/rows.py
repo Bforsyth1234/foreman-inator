@@ -281,6 +281,20 @@ class SpendApproval:
 
 
 @dataclass(frozen=True, slots=True)
+class PlanPurchase:
+    """One-off money paid for a flat-fee plan on top of its monthly fee (migration
+    021, #205: a limit reset). ``account`` is the plan account (``config.plan_account``)
+    the models it was paid for share. Not a ledger row: never in the spend caps, only
+    in the plan's cost for the month of ``purchased_at``."""
+
+    id: int
+    account: str
+    usd: float
+    purchased_at: datetime
+    note: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class FileLock:
     """One locked path. Exactly one of ``ticket_id`` / ``chat_session_id`` is set
     (migration 012, #60: a chat session can hold locks too)."""

@@ -799,14 +799,16 @@ def _recent(rep: q.Report) -> str:
 def _spend_block(rep: q.Report) -> str:
     """#60/#71: ledger spend in the range split tickets · chat · experiments, chat's
     activity, and this month's chat sub-cap (option C: chat counts toward
-    ``monthly_usd``, at most ``chat_monthly_usd`` of it)."""
+    ``monthly_usd``, at most ``chat_monthly_usd`` of it). Then each flat-fee plan of
+    the caps' month (#205): its cost, the fee plus this month's one-off purchases,
+    which are listed separately; none of it is in the figures above."""
     sp = rep.spend
     if sp is None:
         return ""
     sub = sp.chat_subcap
     share = f" ({sub.share * 100:.0f}%)" if sub.share is not None else ""
     statuses = ", ".join(f"{n} {k}" for k, n in sorted(sp.chat_turns_by_status.items()))
-    rows = (
+    rows = [
         ("Tickets (live)", format_cost(sp.tickets_usd), ""),
         (
             "Chat (live)",
@@ -822,8 +824,27 @@ def _spend_block(rep: q.Report) -> str:
             f"{format_cost(sub.used_usd)} of {format_cost(sub.cap_usd)}{share}",
             f"{format_cost(sub.remaining_usd)} left",
         ),
-    )
-    rows += tuple(_plan_rows(sp))
+    ]
+    for p in sp.plans:
+        top_ups = f" + {format_cost(p.purchases_usd)} of top-ups" if p.purchases else ""
+        rows.append(
+            (
+                f"{p.model} plan, this month (not capped)",
+                format_cost(p.cost_usd),
+                f"{format_cost(p.fee_usd_month)}/month{top_ups}; {p.calls} calls this month,"
+                f" {format_cost(p.list_usd)} at list price",
+            )
+        )
+        if p.purchases:
+            rows.append(
+                (
+                    "Plan top-ups this month",
+                    f"{format_cost(p.purchases_usd)} ({p.purchases})",
+                    "one-off purchases (e.g. a limit reset), included in the plan's cost"
+                    " above; never in the caps",
+                )
+            )
+    rows += _plan_rows(sp)
     body = "".join(
         f'<tr><td>{e(a)}</td><td>{e(b)}</td><td class="muted">{e(c)}</td></tr>' for a, b, c in rows
     )
@@ -1077,9 +1098,10 @@ def metrics_routes(
 ) -> list[BaseRoute]:
     """``GET /`` and ``GET /api/metrics``. With ``resources_path`` the page shows the
     short resource block (#60) read from that snapshot file. ``config`` (default
-    ``Config()``) gives the spend block its chat sub-cap and the caps' local month, and
-    decides whether the page shows the local share at all (#167: only with a local
-    writer model; ``/api/metrics`` returns it whatever the config)."""
+    ``Config()``) gives the spend block its chat sub-cap, the caps' local month and its
+    flat-fee plans with this month's purchases (#205), and decides whether the page
+    shows the local share at all (#167: only with a local writer model;
+    ``/api/metrics`` returns it whatever the config)."""
     from foreman_inator.config import Config
     from foreman_inator.spend import Spend
 
@@ -1090,15 +1112,17 @@ def metrics_routes(
         filt, bucket = parse_filter(request.query_params)
         store = open_store(store_path)
         try:
-            sp = Spend(store, cfg)
+            spend = Spend(store, cfg)
+            month = spend.month_window()  # the month the caps count
             rep = q.report(
                 store,
                 filt,
                 bucket=bucket,  # type: ignore[arg-type]
                 chat_monthly_usd=cfg.spend_caps.chat_monthly_usd,
-                month=sp.month_window(),  # the month the caps count
+                month=month,
                 models=cfg.models,  # #170: prices the flat-fee plan calls
-                tz=sp.tz,
+                tz=spend.tz,
+                plans=spend.plan_uses(month),
             )
             return rep, q.filter_options(store)
         finally:

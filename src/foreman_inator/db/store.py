@@ -14,7 +14,7 @@ the part they need:
   (``TicketsMixin``).
 - ``experiments.py``: experiments, prompt drafts, variants, champions.
 - ``repo_settings.py``: per-repo settings and poll cursors.
-- ``spend_ledger.py``: spend ledger, plan spend, spend approvals.
+- ``spend_ledger.py``: spend ledger, plan spend, spend approvals, plan purchases.
 - ``file_locks.py``: file locks (ticket and chat holders).
 - ``chat_sessions.py``: chat sessions and turns.
 
@@ -104,6 +104,7 @@ from foreman_inator.db.rows import (
     Kickback,
     NotFoundError,
     Pair,
+    PlanPurchase,
     PlanSpend,
     PostMergeSignal,
     PromptDraft,
@@ -187,6 +188,7 @@ __all__ = [
     "Pair",
     "PairSide",
     "PairStatus",
+    "PlanPurchase",
     "PlanSpend",
     "PostMergeSignal",
     "PromptDraft",

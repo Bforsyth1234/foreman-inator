@@ -220,7 +220,7 @@ def test_migration_020_adds_split_proposals_to_an_existing_database(tmp_path: Pa
         t = _ticket(old)
         old.flag_ticket(t.id, reason)
     with Store(db, clock=lambda: NOW) as new:
-        assert new.schema_version() == 20
+        assert new.schema_version() == 21
         assert new.get_ticket(t.id).flag_reason == reason
         assert new.split_proposal(t.id) is None
         assert new.uncreated_split_issues(t.id) == []

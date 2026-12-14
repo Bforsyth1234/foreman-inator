@@ -1,4 +1,5 @@
-"""``Store`` methods for the spend ledger, plan spend and spend approvals."""
+"""``Store`` methods for the spend ledger, plan spend, spend approvals and plan
+purchases (#205)."""
 
 from __future__ import annotations
 
@@ -16,6 +17,7 @@ from foreman_inator.db.enums import (
 from foreman_inator.db.rows import (
     Attempt,
     NotFoundError,
+    PlanPurchase,
     PlanSpend,
     SpendApproval,
     SpendEntry,
@@ -226,6 +228,61 @@ class SpendLedgerMixin(StoreBase):
             " GROUP BY l.ticket_id"
         )
         return self._plan_rows(sql, list(ticket_ids))
+
+    # -- plan purchases (#205) --
+
+    def record_plan_purchase(
+        self,
+        account: str,
+        usd: float,
+        *,
+        purchased_at: datetime | None = None,
+        note: str | None = None,
+    ) -> PlanPurchase:
+        """One-off money paid for the ``account``'s plan on top of its monthly fee
+        (migration 021, #205: a limit reset). Not a ledger row: it is never in the
+        spend caps, only in the plan's cost for the month of ``purchased_at``."""
+        purchase_id = self._insert(
+            "plan_purchases",
+            {
+                "account": account,
+                "usd": float(usd),
+                "purchased_at": purchased_at or self.now(),
+                "note": note or None,
+            },
+        )
+        row = self._one("SELECT * FROM plan_purchases WHERE id = ?", (purchase_id,))
+        assert row is not None
+        return _row_to(PlanPurchase, row)
+
+    def plan_purchases(
+        self,
+        *,
+        account: str | None = None,
+        since: datetime | None = None,
+        until: datetime | None = None,
+    ) -> list[PlanPurchase]:
+        """The purchases of ``account`` (every account without one) with
+        ``since <= purchased_at < until`` (either may be open), oldest first."""
+        clauses: list[str] = []
+        params: list[Any] = []
+        if account is not None:
+            clauses.append("account = ?")
+            params.append(account)
+        for op, bound in ((">=", since), ("<", until)):
+            if bound is not None:
+                clauses.append(f"purchased_at {op} ?")
+                params.append(_ts(bound))
+        where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+        rows = self.query(f"SELECT * FROM plan_purchases{where} ORDER BY id", params)
+        return [_row_to(PlanPurchase, r) for r in rows]
+
+    def delete_plan_purchase(self, purchase_id: int) -> None:
+        """Remove a mistaken entry (#205). Raises ``NotFoundError`` without one."""
+        with self.transaction() as conn:
+            cur = conn.execute("DELETE FROM plan_purchases WHERE id = ?", (purchase_id,))
+            if cur.rowcount != 1:
+                raise NotFoundError(f"no plan purchase {purchase_id}")
 
     def approve_spend(self, ticket_id: int) -> SpendApproval:
         approval_id = self._insert(

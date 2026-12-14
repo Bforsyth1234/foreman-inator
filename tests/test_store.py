@@ -161,6 +161,8 @@ EXTRA_COLUMNS: dict[str, list[str]] = {
         "settled_at",
         "reopened",
     ],
+    # migration 021 (#205): one-off money paid for a flat-fee plan, never in the caps
+    "plan_purchases": ["id", "account", "usd", "purchased_at", "note"],
     "file_locks": ["repo", "path", "ticket_id", "acquired_at", "chat_session_id"],  # 012
     "schema_migrations": ["version", "name", "applied_at"],
     # migration 004 (#23)
@@ -748,7 +750,7 @@ def test_migration_018_fills_kind_for_every_attempt(tmp_path: Path) -> None:
         for name in models:
             old.add_attempt(t.id, model=name, tier=1, trigger="first")
     with Store(db) as new:
-        assert new.schema_version() == 20
+        assert new.schema_version() == 21
         attempts = new.list_attempts(t.id)
         assert new.query("SELECT COUNT(*) FROM attempts WHERE kind IS NULL")[0][0] == 0
     assert {a.model: a.kind for a in attempts} == {
@@ -791,7 +793,7 @@ def test_migration_019_starts_old_attempts_with_no_cached_tokens(tmp_path: Path)
         # The proxy's call on a store not yet at 019: the cached count is dropped.
         assert old.add_attempt_usage(a.id, tokens_in=700, tokens_cached=600).tokens_in == 700
     with Store(db) as new:
-        assert new.schema_version() == 20
+        assert new.schema_version() == 21
         got = new.get_attempt(a.id)
         assert (got.tokens_in, got.tokens_cached) == (700, 0)
 
