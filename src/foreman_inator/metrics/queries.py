@@ -51,6 +51,9 @@ Readings shared by every metric (SPEC leaves these open; also listed in the item
   the Writers table, the trend) and the spend block count each plan call at its share
   of the plan's monthly fee (``plan_prices``) and keep the list price beside it; the
   pipeline table and the head-to-head count plan calls at list price.
+* **Cost per merged ticket** (#197): ``ticket_costs`` lists those tickets one by one,
+  oldest merge first, each with the same list-price cost the mean adds up (a pair
+  loser's spend included), with the plan part split out.
 * **After merge** (#24 / todo 47): ``post_merge_quality`` counts closed tickets by the
   model of their *accepted* attempt (the model that wrote the merged change, as
   ``metrics.quality.quality_by_model`` does), not the start model, and how many of them
@@ -281,6 +284,26 @@ class RecentTicket:
     done_at: str | None
     # The flat-fee plan part of spend_usd (at list price) and its credits, from the
     # ledger (``Store.ticket_plan_spend``); None when the ticket made no plan call.
+    plan: PlanSpend | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class TicketCost:
+    """One merged ticket behind cost per accepted ticket (#197): what it cost, and when
+    it merged. ``spend_usd`` is the ticket's share of the mean's total (``spend_usd +
+    pair_loser_spend_usd``: a ``ab:pair`` winner carries its loser's spend); ``attempts``
+    counts the ticket's own attempts only."""
+
+    id: int
+    repo: str
+    issue_number: int
+    title: str  # untrusted GitHub text: escape before display
+    accepted_model: str | None  # the model that wrote the merged change
+    done_at: str
+    attempts: int
+    spend_usd: float
+    # The flat-fee plan part of spend_usd (at list price), the pair loser's calls
+    # included; None when none of it was on a plan.
     plan: PlanSpend | None = None
 
 
@@ -900,6 +923,51 @@ def recent_tickets(
     ]
 
 
+def ticket_costs(store: Store, filt: MetricsFilter | None = None) -> list[TicketCost]:
+    """The tickets behind cost per accepted ticket (#197), oldest merge first: one
+    ``TicketCost`` per closed ticket in the filter, with the cost the mean adds up
+    (``spend_usd + pair_loser_spend_usd``: a ``ab:pair`` winner carries its loser's
+    spend, the loser's plan calls included). Like the trend, it needs a ``done_at`` to
+    place the ticket in time."""
+    sql = (
+        _STARTED
+        + """
+SELECT id, repo, issue_number, title, accepted_model, done_at, n_attempts,
+    spend_usd + pair_loser_spend_usd AS total,
+    (SELECT lt.id FROM pairs p
+     JOIN tickets lt ON lt.id = p.ticket_a + p.ticket_b - started.id
+       AND lt."column" = 'dropped'
+     WHERE p.status = 'decided' AND p.winner_ticket_id = started.id LIMIT 1) AS loser_id
+FROM started WHERE closed AND done_at IS NOT NULL
+ORDER BY done_at, id
+"""
+    )
+    rows = store.query(sql, _p(filt))
+    # Each ticket with the dropped side of the pair it won, if any: its plan calls too.
+    sides = [(int(r["id"]), r["loser_id"]) for r in rows]
+    plans = store.ticket_plan_spend(
+        i for own, loser in sides for i in (own, loser) if i is not None
+    )
+    out: list[TicketCost] = []
+    for r, (tid, loser) in zip(rows, sides, strict=True):
+        own = plans.get(tid)
+        lost = None if loser is None else plans.get(int(loser))
+        out.append(
+            TicketCost(
+                id=tid,
+                repo=r["repo"],
+                issue_number=int(r["issue_number"]),
+                title=r["title"],
+                accepted_model=r["accepted_model"],
+                done_at=r["done_at"],
+                attempts=int(r["n_attempts"]),
+                spend_usd=float(r["total"]),
+                plan=own if lost is None else lost if own is None else own + lost,
+            )
+        )
+    return out
+
+
 def post_merge_quality(store: Store, filt: MetricsFilter | None = None) -> PostMerge:
     """Accepted, then reverted / followed up (#24 / todo 47).
 
@@ -1257,6 +1325,8 @@ class Report:
     spend_trend: list[SpendPoint] = field(default_factory=list)
     # #34: ab:pair W-L per model pair (shown only; never gates promotion)
     pairs: list[PairRecord] = field(default_factory=list)
+    # #197: the tickets behind cost per accepted ticket, one per dot of the scatter
+    ticket_costs: list[TicketCost] = field(default_factory=list)
 
 
 def writer_row(store: Store, filt: MetricsFilter, *, prices: PlanPrices | None = None) -> WriterRow:
@@ -1287,7 +1357,8 @@ def report(
 ) -> Report:
     """Every metric for the filter: an overall row plus one row per writer model, one
     row per reviewer model, the pipeline comparison and the trend lines, plus the spend
-    split (#60; ``chat_monthly_usd`` and ``month`` are for its chat sub-cap).
+    split (#60; ``chat_monthly_usd`` and ``month`` are for its chat sub-cap) and the
+    tickets behind the cost scatter (#197).
 
     #170: with ``models`` (the configured ones), every flat-fee plan call is priced
     once (``plan_prices``, on the calendar of ``tz``) for the figures that count a
@@ -1316,6 +1387,7 @@ def report(
         ),
         spend_trend=spend_trend(store, filt, bucket=bucket),
         pairs=pair_record(store, filt),
+        ticket_costs=ticket_costs(store, filt),
     )
 
 
@@ -1448,6 +1520,7 @@ __all__ = [
     "ReviewerRow",
     "SpendPoint",
     "SpendSplit",
+    "TicketCost",
     "TrendPoint",
     "WriterRow",
     "ai_kickbacks_per_ticket",
@@ -1470,6 +1543,7 @@ __all__ = [
     "router_hit_rate",
     "spend_split",
     "spend_trend",
+    "ticket_costs",
     "time_to_accept",
     "trend",
     "utc_month",

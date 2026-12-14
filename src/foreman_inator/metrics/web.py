@@ -37,9 +37,10 @@ import socket
 import sqlite3
 import threading
 import time
-from collections.abc import AsyncIterator, Callable, Sequence
+from bisect import bisect_left, insort
+from collections.abc import AsyncIterator, Callable, Iterable, Iterator, Sequence
 from dataclasses import asdict, dataclass, is_dataclass, replace
-from datetime import date, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode
@@ -54,7 +55,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 from foreman_inator.db.store import Store
 from foreman_inator.metrics import queries as q
-from foreman_inator.pr.publisher import PLAN_COST_NOTE, format_cost, format_spend
+from foreman_inator.pr.publisher import PLAN_COST_NOTE, format_cost, format_spend, plan_paid_usd
 from foreman_inator.pr.summary import format_duration
 from foreman_inator.resources import snapshot as res
 
@@ -614,6 +615,11 @@ svg .line { fill: none; stroke: var(--accent); stroke-width: 2.25; stroke-linejo
 svg .line.gap { stroke-dasharray: 5 4; stroke-width: 1.75; }
 svg .dot { fill: var(--accent); }
 svg .dot.partial { fill: var(--card); stroke: var(--accent); stroke-width: 2; }
+svg .ticket { stroke: var(--card); stroke-width: 1; }
+.legend { display: flex; flex-wrap: wrap; gap: 0.25rem 1.1rem; margin: 0.3rem 0 0;
+  font-size: 0.85rem; color: var(--muted); }
+.legend .swatch { display: inline-block; width: 0.62rem; height: 0.62rem; border-radius: 50%;
+  margin-right: 0.3rem; vertical-align: -0.02rem; }
 .error { color: var(--danger); }
 details > summary { cursor: pointer; color: var(--accent); font-size: 0.88rem; }
 hr { border: 0; border-top: 1px solid var(--line); margin: 1.5rem 0; }
@@ -958,6 +964,197 @@ def bucket_hover(span: BucketSpan, today: date) -> str:
     return f"{text}, so far" if span.partial else text
 
 
+# --- cost per merged ticket (#197) ------------------------------------------------------
+
+
+#: Dot colours for ``ticket_cost_chart``, one per model that wrote an accepted change.
+_TICKET_COLOURS = (
+    "#4f46e5",
+    "#0891b2",
+    "#d97706",
+    "#16a34a",
+    "#9333ea",
+    "#db2777",
+    "#0284c7",
+    "#ea580c",
+    "#14b8a6",
+    "#dc2626",
+    "#7c3aed",
+    "#4d7c0f",
+)
+_TICKET_R = 3.5  # a dot's radius: the trend charts' dot size
+#: Two dots nearer than this on both axes hide each other from the pointer.
+_TICKET_SEP = 2 * _TICKET_R + 1
+
+
+def _utc(stored: str) -> datetime:
+    """A stored timestamp (``2026-11-03T12:00:00.000000+00:00``) as an aware datetime."""
+    at = datetime.fromisoformat(stored)
+    return at if at.tzinfo is not None else at.replace(tzinfo=UTC)
+
+
+def _midnight(d: date | datetime) -> datetime:
+    """Midnight UTC on the date of ``d`` (a datetime is read in its own zone)."""
+    if isinstance(d, datetime):
+        d = (d.astimezone(UTC) if d.tzinfo is not None else d).date()
+    return datetime(d.year, d.month, d.day, tzinfo=UTC)
+
+
+def _ticket_colours(models: Iterable[str | None]) -> dict[str | None, str]:
+    """Model → the colour of its dots, in sorted name order (no model last), cycling
+    past the palette; the dict's order is the legend's."""
+    ordered = sorted(set(models), key=lambda m: (m is None, m or ""))
+    return {m: _TICKET_COLOURS[i % len(_TICKET_COLOURS)] for i, m in enumerate(ordered)}
+
+
+def _place_dot(
+    px: float,
+    py: float,
+    rows: dict[int, list[tuple[float, float]]],
+    *,
+    low: float,
+    high: float,
+) -> float:
+    """Put a dot meant for (``px``, ``py``) with the dots placed so far and return the
+    x it went to. ``rows`` holds those dots by band of ``_TICKET_SEP`` px of cost, each
+    band sorted by x. ``px`` itself when it is a dot's width from every one of them on
+    both axes; else the nearest free spot as far right or left of it (right first),
+    inside ``low..high``; ``px`` again when nothing is free (a crowded chart beats a
+    lost ticket). Only x ever moves, so a moved dot's cost stays exact."""
+    band = math.floor(py / _TICKET_SEP)
+    # A dot of the band two away is a dot's width off in cost, so it never overlaps.
+    near = [rows.get(b, []) for b in (band - 1, band, band + 1)]
+
+    def free(sx: float) -> bool:
+        if not low <= sx <= high:
+            return False
+        return all(
+            abs(sx - x) >= _TICKET_SEP or abs(py - y) >= _TICKET_SEP
+            for row in near
+            for x, y in row[
+                bisect_left(row, (sx - _TICKET_SEP,)) : bisect_left(row, (sx + _TICKET_SEP,))
+            ]
+        )
+
+    def candidates() -> Iterator[float]:
+        yield px
+        step = _TICKET_SEP
+        while px + step <= high or px - step >= low:
+            yield from (px + step, px - step)
+            step += _TICKET_SEP
+
+    spot = next((sx for sx in candidates() if free(sx)), px)
+    insort(rows.setdefault(band, []), (spot, py))
+    return spot
+
+
+def _ticket_hover(t: q.TicketCost, at: datetime) -> str:
+    """A dot's ``<title>`` (unescaped): the ticket, its merge time, its cost (the plan
+    part apart from the money paid), its attempts and the model that wrote the change."""
+    cost = f"cost {format_cost(t.spend_usd)}"
+    if t.plan is not None and t.plan.calls:
+        paid = plan_paid_usd(t.spend_usd, t.plan)
+        cost += (
+            f" ({format_cost(paid)} paid"
+            f" + {format_cost(t.plan.list_usd)} on the plan at list price)"
+        )
+    n = t.attempts
+    return (
+        f"{t.repo}#{t.issue_number} {t.title} · merged {at:%Y-%m-%d %H:%M} UTC · {cost}"
+        f" · {n} attempt{'' if n == 1 else 's'} · accepted on {t.accepted_model or 'no model'}"
+    )
+
+
+def ticket_cost_chart(
+    tickets: Sequence[q.TicketCost], *, since: date | None, until: date | None
+) -> str:
+    """The cost-per-merged-ticket scatter (#197) with its legend and caption: one dot per
+    ticket, its merge time (``done_at``, which the cost trend buckets by) against
+    everything it cost, in the colour of the model that wrote the accepted change.
+
+    The x axis covers whole UTC days: from the earlier of ``since`` and the first merge
+    to the day after the later of ``until`` and the last merge (a ticket created before
+    ``until`` may merge after it), so it always spans the selected range. Over two days
+    or less the labels go to the minute. A dot that would sit on another is slid
+    sideways to the nearest free spot (``_place_dot``), so each stays hoverable and its
+    cost exact; a note says how many moved. ``since`` and ``until`` are the page's
+    dates (None for an open end). Escapes every label."""
+    label = "Cost per merged ticket"
+    if not tickets:
+        return f'<p class="empty">{e(label)}: no accepted tickets in this range.</p>'
+    w, h, left, right, top, bottom = 1180, 240, 64, 16, 16, 40
+    pw, ph = w - left - right, h - top - bottom
+    merged = [_utc(t.done_at) for t in tickets]
+    lo, hi = _midnight(min(merged)), _midnight(max(merged)) + timedelta(days=1)
+    if since is not None:
+        lo = min(lo, _midnight(since))
+    if until is not None:
+        hi = max(hi, _midnight(until) + timedelta(days=1))
+    span = hi - lo
+    top_v = nice_max(max(t.spend_usd for t in tickets))
+
+    def x(at: datetime) -> float:
+        return left + (at - lo) / span * pw
+
+    def y(v: float) -> float:
+        return top + ph - (v / top_v) * ph
+
+    parts = [
+        f'<svg class="chart" viewBox="0 0 {w} {h}" role="img" aria-label="{e(label)}"'
+        ' xmlns="http://www.w3.org/2000/svg">',
+        f"<title>{e(label)}</title>",
+    ]
+    for frac in (0.0, 0.5, 1.0):
+        gy = y(top_v * frac)
+        parts.append(
+            f'<line class="grid" x1="{left}" x2="{w - right}" y1="{gy:.1f}" y2="{gy:.1f}"/>'
+        )
+        parts.append(
+            f'<text class="axis" x="{left - 6}" y="{gy + 4:.1f}" text-anchor="end">'
+            f"{e(format_cost(top_v * frac))}</text>"
+        )
+    colours = _ticket_colours(t.accepted_model for t in tickets)
+    rows: dict[int, list[tuple[float, float]]] = {}
+    moved = 0
+    for t, at in zip(tickets, merged, strict=True):
+        px, py = x(at), y(t.spend_usd)
+        spot = _place_dot(px, py, rows, low=left, high=w - right)
+        moved += spot != px
+        parts.append(
+            f'<circle class="ticket" cx="{spot:.1f}" cy="{py:.1f}" r="{_TICKET_R}"'
+            f' fill="{colours[t.accepted_model]}"><title>{e(_ticket_hover(t, at))}</title></circle>'
+        )
+    by_minute = (hi - lo).days <= 2
+    end = hi if by_minute else hi - timedelta(microseconds=1)
+    marks = ((lo, "start", left), (lo + span / 2, "middle", left + pw / 2), (end, "end", w - right))
+    for at, anchor, lx in marks:
+        text = f"{at:%Y-%m-%d %H:%M}" if by_minute else f"{at:%Y-%m-%d}"
+        parts.append(
+            f'<text class="axis" x="{lx:.1f}" y="{h - bottom + 18}" text-anchor="{anchor}">'
+            f"{e(text)}</text>"
+        )
+    parts.append("</svg>")
+    legend = "".join(
+        f'<span><i class="swatch" style="background:{colour}"></i>{e(name or "no model")}</span>'
+        for name, colour in colours.items()
+    )
+    note = (
+        f'<p class="caption"><small>{moved} of {len(tickets)} dots were moved sideways where'
+        " they overlapped another, so that each can be hovered; hover shows the real merge"
+        " time.</small></p>"
+        if moved
+        else ""
+    )
+    caption = (
+        '<p class="caption"><small>Each dot is one ticket merged in the range: when it was'
+        " accepted (UTC) against everything it cost, failed attempts and AI reviews included,"
+        " counted like cost per accepted ticket (calls on a flat-fee plan at their list"
+        " price). Its colour is the model that wrote the accepted change. Hover a dot for"
+        " the ticket.</small></p>"
+    )
+    return "".join(parts) + f'<p class="legend">{legend}</p>' + note + caption
+
+
 def render_report(
     rep: q.Report,
     opts: q.FilterOptions,
@@ -1051,6 +1248,8 @@ def render_report(
         + _pairs(rep)
         + f"<h2>Trends (by {e(rep.bucket)} the ticket was accepted)</h2>"
         + charts
+        + "<h3>Cost per merged ticket</h3>"
+        + ticket_cost_chart(rep.ticket_costs, since=rep.filter.since, until=rep.filter.until)
         + "<h2>Latest closed tickets</h2>"
         + _recent(rep)
     )

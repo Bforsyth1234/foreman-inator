@@ -633,7 +633,7 @@ def test_page_shows_every_metric_and_escapes_db_text(client: TestClient) -> None
         assert heading in body
     assert "the ticket was created" not in body
     assert "57% <small>(4/7)</small>" in body  # first-try, all models
-    assert body.count("<svg") == 2
+    assert body.count("<svg") == 3  # the two trend charts and the cost-per-ticket scatter
     assert '<script>alert("x")</script>' not in body
     assert "&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt; &amp; co" in body
     assert "<script" not in body  # no JavaScript at all
@@ -667,8 +667,8 @@ def test_page_hides_the_local_share_with_a_cloud_only_config(fx: Fixture, ro: St
     assert "Share of tickets solved locally" not in body
     assert "Solved locally" not in body
     assert '<div class="charts"><div><h3>Cost per accepted ticket</h3><svg' in body
-    assert "</svg></div></div><h2>Latest closed tickets</h2>" in body
-    assert body.count("<svg") == 1
+    assert "</svg></div></div><h3>Cost per merged ticket</h3>" in body
+    assert body.count("<svg") == 2  # the cost trend and the scatter; no share chart
     m = q.report(ro, F()).overall.cost_per_accepted_ticket
     assert _headline(body) == (
         f"Cost per accepted ticket: {format_cost(m.value)} <small>({m.count} accepted)</small>"
@@ -681,7 +681,7 @@ def test_page_shows_the_local_share_with_one_local_model(fx: Fixture, ro: Store)
     inkling, *_ = cfgmod.default_models()
     body = _page(Config(models=(inkling, *_cloud_only().models[1:])), fx)
     assert "<h3>Share of tickets solved locally</h3><svg" in body
-    assert body.count("<svg") == 2
+    assert body.count("<svg") == 3  # cost trend, share and the cost-per-ticket scatter
     ls = q.report(ro, F()).local_share
     assert (ls.numerator, ls.denominator) == (5, 7)  # T5 and T6 were accepted on cloud
     assert _headline(body).startswith(
@@ -949,11 +949,11 @@ def test_page_trend_charts_are_readable(client: TestClient) -> None:
         "<title>Nov 9, 2026 - Nov 15, 2026: 33% (3 accepted)</title>",
     ):
         assert title in body
-    cost, share = re.findall(r"<svg.*?</svg>", body)
+    cost, share, _scatter = re.findall(r"<svg.*?</svg>", body)  # the scatter is third
     assert _y_labels(cost) == ["$0.00", "$1.00", "$2.00"]
     assert _y_labels(share) == ["0%", "50%", "100%"]
     assert "svg .line.gap { stroke-dasharray" in body
-    cost, _ = re.findall(r"<svg.*?</svg>", client.get("/", params={"bucket": "day"}).text)
+    cost, _, _scatter = re.findall(r"<svg.*?</svg>", client.get("/", params={"bucket": "day"}).text)
     assert [cls for cls, _ in _lines(cost)] == ["line gap"] * 3 + ["line"] * 2
 
 
