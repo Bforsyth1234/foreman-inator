@@ -426,3 +426,91 @@ def test_a_failed_split_call_stores_no_proposal(env: Env) -> None:
     n = env.label()
     env.once(passing(model_call=False))
     assert split_comments(env, n) == [] and env.store.split_proposal(env.ticket(n).id) is None
+
+
+# --------------------------------------------------------------------------- accepting (#177)
+
+
+def test_part_line_names_the_original_without_a_dependency() -> None:
+    from foreman_inator.tickets.depends import ticket_dependencies
+
+    line = decompose.part_line(2, 4, 177)
+    assert line == "Part 2 of 4 of #177"
+    assert ticket_dependencies(REPO, 300, line) == []
+
+
+def test_sub_issue_body_has_part_line_depends_lines_then_body() -> None:
+    from foreman_inator.tickets.depends import ticket_dependencies
+
+    s = SubIssue(title="Parser", body="Write the parser.\n\n\n\nWith tests.")
+    body = decompose.sub_issue_body(s, 3, 4, 177, depends_on=(301, 302))
+    assert body == (
+        "Part 3 of 4 of #177\nDepends on #301\nDepends on #302\n\nWrite the parser.\n\nWith tests."
+    )
+    assert ticket_dependencies(REPO, 303, body) == [301, 302]
+
+
+def test_sub_issue_body_without_body_or_dependencies() -> None:
+    body = decompose.sub_issue_body(SubIssue(title="T", body="   "), 1, 2, 9)
+    assert body == "Part 1 of 2 of #9"
+
+
+@pytest.mark.parametrize(
+    ("texts", "expected"),
+    [
+        (["Depends on part 1."], (1,)),
+        (["Needs sub-issues 1, 2 and 4 first."], (1, 2, 4)),
+        (["Run after parts 1 to 3"], (1, 2, 3)),
+        (["Blocked by part 2-3; then go."], (2, 3)),
+        (["Builds on the parser from part 2."], (2,)),
+        (["Waits for part #1 or part 2"], (1, 2)),
+        (["Does not need part 1."], ()),
+        (["This never requires part 2."], ()),
+        (["Needs no part 1 at all"], ()),
+        (["Independent of the others."], ()),
+        (["Needs part 9."], ()),
+        (["Requires part 3 to 1"], (3,)),
+        (["Needs part 2.", "Also after part 1"], (1, 2)),
+    ],
+)
+def test_needed_parts(texts: list[str], expected: tuple[int, ...]) -> None:
+    assert decompose.needed_parts(texts) == expected
+
+
+def test_part_numbers_stops_at_end_of_list() -> None:
+    assert decompose._part_numbers(" 1, 2 and then 5") == [1, 2]
+    assert decompose._part_numbers(" none") == []
+
+
+def test_listed_and_parts() -> None:
+    assert decompose._listed([]) == ""
+    assert decompose._listed(["a"]) == "a"
+    assert decompose._listed(["a", "b"]) == "a and b"
+    assert decompose._listed(["a", "b", "c"]) == "a, b and c"
+    assert decompose._parts([3]) == "part 3"
+    assert decompose._parts([3, 4]) == "parts 3 and 4"
+
+
+def test_accepted_comment_and_reason_list_the_created_issues() -> None:
+    comment = decompose.accepted_comment([301, 302, 303])
+    assert comment.splitlines()[-3:] == ["- #301 (part 1)", "- #302 (part 2)", "- #303 (part 3)"]
+    assert "accepted" in comment
+    reason = decompose.accepted_reason([301, 302, 303])
+    assert reason.startswith(f"{decompose.FLAG_SPLIT_ACCEPTED}: ")
+    assert "#301, #302 and #303" in reason
+
+
+def test_failed_comment_and_reason() -> None:
+    some = decompose.failed_comment([301, 302], [3, 4], "GitHub returned an error")
+    assert "because GitHub returned an error." in some
+    assert "Created: #301 and #302. Not created: parts 3 and 4." in some
+    assert "remove the `agent` label" not in some
+
+    none = decompose.failed_comment([], [1, 2], "the App cannot create issues")
+    assert "Created: none. Not created: parts 1 and 2." in none
+    assert "remove the `agent` label and add it again" in none
+
+    reason = decompose.failed_reason([3], [301, 302])
+    assert reason.startswith(f"{decompose.FLAG_SPLIT_FAILED}: part 3 could not be created")
+    assert "(created: #301 and #302)" in reason
+    assert "(created: none)" in decompose.failed_reason([1, 2], [])

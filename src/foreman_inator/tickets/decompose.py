@@ -2,11 +2,18 @@
 
 An issue the router classifies ``large`` would go straight to tier 3 as one attempt.
 Instead, one tier 3 model call proposes 2 to 6 sub-issues (title, body, rough files),
-the worker posts them as ONE comment on the issue and flags the ticket
-``split_proposed``; the ticket is not worked. Nothing here, or in the worker, creates a
-sub-issue or applies a label: the user creates the sub-issues they want and labels them
-``agent`` themselves, and each runs as a normal ticket (a label applied by the bot never
-counts, invariant 7b).
+the worker posts them as ONE comment on the issue, stores them (#176) and flags the
+ticket ``split_proposed``; the ticket is not worked. Two ways on:
+
+* **accept the split** (#177): an allowed user adds the ``split:accept`` label
+  (``ACCEPT_LABEL``). The worker then creates one GitHub issue per *stored* sub-issue
+  (``sub_issue_body``), with the ``agent`` label, recording each number in the store
+  before creating the next, comments the list on the issue and drops the ticket. No
+  model is asked again and no sub-issue is read back from a comment. A label the bot
+  applies still never starts work (invariant 7b): a created issue starts a ticket only
+  because its number is in the store's acceptance record.
+* **by hand**: the user creates the sub-issues they want and labels them ``agent``
+  themselves, and each runs as a normal ticket.
 
 Running it as one ticket instead (decision, documented in SPEC/docs by the wiring step):
 **re-label** the issue (remove ``agent`` and add it again). The new ticket finds the
@@ -54,7 +61,7 @@ import json
 import logging
 import re
 import unicodedata
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from importlib import resources
@@ -84,6 +91,12 @@ SPAN_NAME = "split"
 PROXY_LABEL = "split"
 #: ``flag_reason`` prefix of a ticket whose split was proposed (``locks.flag_kind``).
 FLAG_SPLIT_PROPOSED = "split_proposed"
+#: #177: of a ticket that was split: its sub-issues were created and it was dropped.
+FLAG_SPLIT_ACCEPTED = "split_accepted"
+#: #177: of a ticket whose sub-issues could not be created (the user finishes by hand).
+FLAG_SPLIT_FAILED = "split_create_failed"
+#: #177: the label an allowed user adds to the issue to accept its stored split proposal.
+ACCEPT_LABEL = "split:accept"
 #: Module default for the (future) ``split_large`` config key.
 DEFAULT_ENABLED = True
 #: The tier whose model proposes the split, and the tier a large ticket would start on.
@@ -601,11 +614,13 @@ def proposal_comment(ticket_id: int, proposal: Proposal) -> str:
             text,
             fence,
             "",
-            "Nothing has been created. To use the split, create the issues you want "
-            "yourself and add the `agent` label to each: each one then runs as its own "
-            "ticket. Labels the bot applies never start work. A sub-issue can say "
-            "`Depends on #N` (another sub-issue's number) and the worker waits until #N is "
-            "merged before starting it.",
+            "Nothing has been created yet. To use the split as proposed, add the "
+            f"`{ACCEPT_LABEL}` label to this issue: foreman-inator then creates every "
+            "sub-issue with the `agent` label and each runs as its own ticket. Or create "
+            "the issues you want yourself and add the `agent` label to each. Labels the "
+            "bot applies never start work. A sub-issue can say `Depends on #N` (another "
+            "sub-issue's number) and the worker waits until #N is merged before starting "
+            "it.",
             "",
             "To have this issue done as one change instead, remove the `agent` label and "
             "add it again (or add a `tier:N` label first to choose the tier). I propose a "
@@ -643,14 +658,171 @@ def flag_reason(proposal: Proposal | None = None) -> str:
     proposal found on the issue after a crash)."""
     n = f"{len(proposal.sub_issues)} sub-issues" if proposal is not None else "sub-issues"
     return (
-        f"{FLAG_SPLIT_PROPOSED}: {n} proposed on the issue; create and label the ones you "
-        "want, or re-label this issue to run it as one"
+        f"{FLAG_SPLIT_PROPOSED}: {n} proposed on the issue; add the `{ACCEPT_LABEL}` label "
+        "to have them created, create and label the ones you want yourself, or re-label "
+        "this issue to run it as one"
     )
 
 
+# --------------------------------------------------------------------------- accepting (#177)
+
+
+def part_line(position: int, total: int, original: int) -> str:
+    """The first line of a created sub-issue's body. ``depends.py`` names it as plain
+    text: its ``#<original>`` is not a dependency."""
+    return f"Part {position} of {total} of #{original}"
+
+
+def sub_issue_body(
+    s: SubIssue, position: int, total: int, original: int, *, depends_on: Iterable[int] = ()
+) -> str:
+    """The body of the GitHub issue created for stored sub-issue ``s``: the part line,
+    one ``Depends on #N`` line per earlier sub-issue it waits for (``depends.py`` reads
+    them and holds the new ticket until #N is merged), a blank line, then the stored
+    body."""
+    lines = [part_line(position, total, original), *(f"Depends on #{n}" for n in depends_on)]
+    body = clean_body(s.body)
+    return "\n".join([*lines, "", body]) if body else "\n".join(lines)
+
+
+_GAP_WORD = r"(?!(?:no|not|never|none|nor|neither|without)\b)[A-Za-z][A-Za-z'-]*"
+#: A need verb, up to three other words (never a negation), then the part noun:
+#: "Depends on part 1", "after sub-issues 1 to 3", "Builds on the parser from part 2".
+_NEED = re.compile(
+    rf"\b(?:depends?\s+on|needs?|requires?|assumes?|after|blocked\s+by|builds?\s+on"
+    rf"|waits?\s+for)(?:\s+{_GAP_WORD}){{0,3}}\s+(?:parts?|sub-?issues?)\b",
+    re.IGNORECASE,
+)
+_NEGATED = re.compile(r"\b(?:not|never)\s+$|n['’]t\s+$", re.IGNORECASE)
+_FIRST = re.compile(r"\s*(?:numbers?|#|:)?\s*(\d+)")
+_RANGE = re.compile(r"\s*(?:-|–|—|~|to|through|thru)\s*(\d+)", re.IGNORECASE)
+_MORE = re.compile(
+    r"\s*(?:[,&+]|\b(?:and|or|plus)\b)\s*(?:numbers?|parts?|sub-?issues?|#)?\s*",
+    re.IGNORECASE,
+)
+
+
+def _part_numbers(text: str) -> list[int]:
+    """The part numbers that follow the part noun: ``2``, ``1, 2 and 4``, ``1-3``,
+    ``1 to 3``. Nothing once the list ends."""
+    out: list[int] = []
+    m = _FIRST.match(text)
+    while m:
+        first, end = int(m.group(1)), m.end()
+        r = _RANGE.match(text, end)
+        if r is not None and int(r.group(1)) >= first:
+            out.extend(range(first, int(r.group(1)) + 1))
+            end = r.end()
+        else:
+            out.append(first)
+        sep = _MORE.match(text, end)
+        if sep is None:
+            break
+        m = _FIRST.match(text, sep.end())
+    return out
+
+
+def needed_parts(texts: Iterable[str]) -> tuple[int, ...]:
+    """The parts a proposed sub-issue says it needs before it can start: the part numbers
+    (as numbered in the proposal) named right after a sentence's ``depends on``,
+    ``needs``, ``requires``, ``assumes``, ``after``, ``blocked by``, ``builds on`` or
+    ``waits for``, never a negated one ("does not need part 1"). Sorted, unique, within
+    1..``MAX_PARTS``. Deliberately narrow: a sentence that does not clearly say it adds
+    no dependency."""
+    found: set[int] = set()
+    for text in texts:
+        for sentence in re.split(r"[.!?\n;]", text):
+            for m in _NEED.finditer(sentence):
+                if not _NEGATED.search(sentence[: m.start()]):
+                    found.update(_part_numbers(sentence[m.end() :]))
+    return tuple(n for n in sorted(found) if 1 <= n <= MAX_PARTS)
+
+
+def _listed(items: Iterable[str]) -> str:
+    """``a``, ``a and b``, ``a, b and c``."""
+    words = list(items)
+    if len(words) <= 2:
+        return " and ".join(words)
+    return ", ".join(words[:-1]) + " and " + words[-1]
+
+
+def _parts(positions: Iterable[int]) -> str:
+    numbers = [str(p) for p in positions]
+    return ("part " if len(numbers) == 1 else "parts ") + _listed(numbers)
+
+
+def accepted_comment(created: Sequence[int]) -> str:
+    """The one comment on the original issue once its split was accepted and every
+    sub-issue was created: ``created`` are their issue numbers in proposal order. Issue
+    numbers only, no model text (module docstring)."""
+    return "\n".join(
+        [
+            "The split of this issue was accepted, so I created its sub-issues. Each one "
+            "runs as its own ticket; this issue itself is not being worked.",
+            "",
+            *(f"- #{n} (part {i})" for i, n in enumerate(created, 1)),
+        ]
+    )
+
+
+def accepted_reason(created: Sequence[int]) -> str:
+    """``split_accepted: ...``: the ``flag_reason`` of the original ticket, dropped."""
+    return (
+        f"{FLAG_SPLIT_ACCEPTED}: split into {_listed(f'#{n}' for n in created)}; each "
+        "runs as its own ticket"
+    )
+
+
+def failed_comment(created: Sequence[int], missing: Sequence[int], why: str) -> str:
+    """The one comment when sub-issues could not be created. ``created``: the issue
+    numbers that exist; ``missing``: the parts (numbered as in the proposal) that do
+    not; ``why``: the cause. The missing ones are the user's to create."""
+    text = [
+        "foreman-inator could not create the sub-issues of this issue's accepted split "
+        f"because {why}.",
+        "",
+        f"Created: {_listed(f'#{n}' for n in created) or 'none'}. Not created: {_parts(missing)}.",
+        "",
+        "Create the missing ones yourself from the proposal above and add the `agent` "
+        "label to each: each one then runs as its own ticket. Labels the bot applies "
+        "never start work.",
+    ]
+    if not created:
+        text.append(
+            " To have this issue done as one change instead, remove the `agent` label and "
+            "add it again."
+        )
+    return "\n".join(text)
+
+
+def failed_reason(missing: Sequence[int], created: Sequence[int]) -> str:
+    """``split_create_failed: ...``: the ``flag_reason`` of the original ticket when some
+    of its sub-issues could not be created."""
+    return (
+        f"{FLAG_SPLIT_FAILED}: {_parts(missing)} could not be created (created: "
+        f"{_listed(f'#{n}' for n in created) or 'none'}); create them by hand from the "
+        "proposal on the issue"
+    )
+
+
+#: #177: posted once on an issue whose `split:accept` label found no stored proposal.
+BY_HAND_TEXT = (
+    "foreman-inator has no stored copy of the split proposed for this issue (it was "
+    "proposed before split proposals were stored), so the `split:accept` label created "
+    "nothing. Create the sub-issues you want from the proposal above yourself and add the "
+    "`agent` label to each: each one then runs as its own ticket. Labels the bot applies "
+    "never start work. To have this issue done as one change instead, remove the `agent` "
+    "label and add it again."
+)
+
+
 __all__ = [
+    "ACCEPT_LABEL",
+    "BY_HAND_TEXT",
     "DEFAULT_ENABLED",
     "DEFAULT_TIMEOUT",
+    "FLAG_SPLIT_ACCEPTED",
+    "FLAG_SPLIT_FAILED",
     "FLAG_SPLIT_PROPOSED",
     "MAX_PARTS",
     "MAX_TOKENS",
@@ -663,20 +835,27 @@ __all__ = [
     "Skipped",
     "SplitError",
     "SubIssue",
+    "accepted_comment",
+    "accepted_reason",
     "budget_refusal",
     "build_messages",
     "clean_body",
     "clean_file",
     "clean_title",
     "eligible",
+    "failed_comment",
+    "failed_reason",
     "find_proposal",
     "flag_reason",
     "load_split_template",
+    "needed_parts",
     "parse_answer",
+    "part_line",
     "propose",
     "proposal_comment",
     "proposal_ticket",
     "render",
     "skip_reason",
     "splitter_for",
+    "sub_issue_body",
 ]

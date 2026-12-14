@@ -274,6 +274,9 @@ class GitHubAPI(Protocol):
     def add_labels(self, repo: str, number: int, labels: Sequence[str]) -> list[str]: ...
     def remove_label(self, repo: str, number: int, label: str) -> list[str]: ...
     def close_issue(self, repo: str, number: int, *, reason: str = "completed") -> Issue: ...
+    def open_issue(
+        self, repo: str, title: str, body: str, *, labels: Sequence[str] = ()
+    ) -> Issue: ...
 
     def get_branch_sha(self, repo: str, branch: str) -> str: ...
     def create_branch(self, repo: str, branch: str, sha: str) -> Ref: ...
@@ -316,6 +319,7 @@ WRITE_METHODS = frozenset(
         "add_labels",
         "remove_label",
         "close_issue",
+        "open_issue",
         "create_branch",
         "update_branch",
         "delete_branch",
@@ -730,6 +734,19 @@ class GitHubClient:
             f"/repos/{o}/{r}/issues/{number}",
             json={"state": "closed", "state_reason": reason},
         )
+        return issue_from_json(data)
+
+    def open_issue(self, repo: str, title: str, body: str, *, labels: Sequence[str] = ()) -> Issue:
+        """Create an issue (#177: the sub-issues of an accepted split). A 403 means the App
+        lacks the ``issues: write`` permission."""
+        o, r = _split(repo)
+        payload: dict[str, Any] = {"title": title, "body": body}
+        if labels:
+            payload["labels"] = list(labels)
+        try:
+            data = self._json("POST", f"/repos/{o}/{r}/issues", json=payload)
+        except GitHubError as exc:
+            raise _as_missing("issues", exc) from None
         return issue_from_json(data)
 
     # -- branches
