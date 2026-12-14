@@ -409,7 +409,9 @@ def line_chart(
     dot's ``<title>``, which starts with ``titles[i]`` (default: the point's label) and
     ends with ``notes[i]`` (default: nothing), both in parentheses after the value.
     A point flagged in ``partial`` (a period not over yet, #186) is a hollow dot.
-    Escapes every label."""
+    Beside each dot sits a transparent, full-height hit column with the same
+    ``<title>``, so the value shows from a wide area around the point, not only on the
+    dot itself (#191). Escapes every label."""
     if not any(v is not None for _, v in points):
         return f'<p class="empty">{e(label)}: no accepted tickets in this range.</p>'
     w, h, left, right, top, bottom = 640, 220, 64, 16, 16, 40
@@ -451,18 +453,31 @@ def line_chart(
     for run in runs:
         if len(run) > 1:
             parts.append(f'<polyline class="line" points="{" ".join(run)}"/>')
-    for i, (k, v) in enumerate(points):
-        if v is not None:
-            behind = [f"{counts[i]} accepted"] if counts is not None else []
-            if notes is not None and notes[i]:
-                behind.append(notes[i])
-            tail = f" ({'; '.join(behind)})" if behind else ""
-            name = titles[i] if titles is not None else k
-            cls = "dot partial" if partial is not None and partial[i] else "dot"
-            parts.append(
-                f'<circle class="{cls}" cx="{x(i):.1f}" cy="{y(v):.1f}" r="3.5">'
-                f"<title>{e(name)}: {e(fmt(v))}{tail}</title></circle>"
-            )
+    # Each point's hit target (#191) is a transparent column beside its dot, as high as
+    # the plot and reaching halfway to the points drawn next to it (the plot's edge
+    # where there is none). The columns share edges and never overlap, so no point's
+    # target hides a neighbour's, however close together the points are.
+    plotted = [i for i, (_, v) in enumerate(points) if v is not None]
+    edges = [left] + [(x(a) + x(b)) / 2 for a, b in zip(plotted, plotted[1:], strict=False)]
+    edges.append(w - right)
+    for j, i in enumerate(plotted):
+        k, v = points[i]
+        behind = [f"{counts[i]} accepted"] if counts is not None else []
+        if notes is not None and notes[i]:
+            behind.append(notes[i])
+        tail = f" ({'; '.join(behind)})" if behind else ""
+        name = titles[i] if titles is not None else k
+        title = f"{e(name)}: {e(fmt(v))}{tail}"
+        parts.append(
+            f'<rect class="hit" fill="transparent" x="{edges[j]:.1f}" y="{top}"'
+            f' width="{edges[j + 1] - edges[j]:.1f}" height="{ph}">'
+            f"<title>{title}</title></rect>"
+        )
+        cls = "dot partial" if partial is not None and partial[i] else "dot"
+        parts.append(
+            f'<circle class="{cls}" cx="{x(i):.1f}" cy="{y(v):.1f}" r="3.5">'
+            f"<title>{title}</title></circle>"
+        )
     shown = sorted({0, n - 1, (n - 1) // 2}) if n > 2 else list(range(n))
     for i in shown:
         anchor = "start" if i == 0 and n > 1 else "end" if i == n - 1 and n > 1 else "middle"
