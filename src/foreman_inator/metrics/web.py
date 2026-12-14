@@ -63,6 +63,19 @@ log = logging.getLogger("foreman_inator.metrics")
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8642
 NO_DATA = "no data"
+#: #170: what the amortised cost of a flat-fee plan call means, and the notes that go
+#: with it, said once wherever such a figure is shown (``_plan_notes``).
+PLAN_COST_LEAD = (
+    "A call on a flat-fee plan is counted at its share of the plan's monthly fee (its "
+    "credits over all the credits the plan used that month). Its list price, what the "
+    "same call would cost per token, is shown beside it, and so is the cost if the "
+    "whole plan were used (the fee over the month's credit allowance)."
+)
+PLAN_COST_NOTES = (
+    "This month's figures will fall as more of the plan is used.",
+    "Credits are this app's own estimate, made from token counts.",
+    "A month with no plan credits shows the fee as unused.",
+)
 
 
 def is_loopback(host: str) -> bool:
@@ -168,10 +181,43 @@ def fmt_mean(m: q.Mean, *, unit: str = "") -> str:
     return f"{m.value:.2f}{unit} <small>({m.total:g} over {m.count})</small>"
 
 
+def fmt_plan_secondary(p: q.PlanCost, per: int = 1) -> str:
+    """#170: the figures beside an amortised plan cost, as plain text (callers escape
+    it): the list price of the same calls and their cost had the whole plan been used,
+    both per ``per`` accepted tickets. A figure whose plan calls could not be priced
+    says it is at list price, and why."""
+    if p.at_list_price:
+        why = (
+            "plan credits not recorded" if p.unrecorded == p.calls else "model no longer on a plan"
+        )
+        return f"at list price ({why})"
+    out = f"list price {format_cost(p.list_usd / per)}"
+    if p.whole_plan_usd is not None:
+        out += f" · {format_cost(p.whole_plan_usd / per)} if the whole plan were used"
+    if p.unpriced:
+        out += f" · {p.unpriced} of {p.calls} plan calls at list price"
+    return out
+
+
 def fmt_cost(m: q.Mean) -> str:
+    """A cost per accepted ticket, as recorded (plan calls at list price)."""
     if m.value is None:
         return NO_DATA
     return f"{e(format_cost(m.value))} <small>({m.count} accepted)</small>"
+
+
+def fmt_plan_cost(m: q.Mean) -> str:
+    """#170: a cost per accepted ticket with flat-fee plan calls behind it: their share
+    of the plan's monthly fee, then the list price beside it. Without a plan call
+    behind it, the figure as recorded (``fmt_cost``)."""
+    if m.value is None:
+        return NO_DATA
+    if m.plan is None:
+        return fmt_cost(m)
+    return (
+        f"{e(format_cost(m.real_value))} <small>({m.count} accepted)</small>"
+        f" <small>({e(fmt_plan_secondary(m.plan, m.count))})</small>"
+    )
 
 
 def fmt_per_accepted(m: q.Mean, *, unit: str = "") -> str:
@@ -355,11 +401,13 @@ def line_chart(
     counts: Sequence[int] | None = None,
     titles: Sequence[str] | None = None,
     partial: Sequence[bool] | None = None,
+    notes: Sequence[str] | None = None,
 ) -> str:
     """An inline SVG line chart; None values leave a gap, whose ends a dashed segment
     joins. Without ``y_max`` the axis ends on a round number above the data
     (``nice_max``). ``counts`` (the accepted tickets behind each point) go into each
-    dot's ``<title>``, which starts with ``titles[i]`` (default: the point's label).
+    dot's ``<title>``, which starts with ``titles[i]`` (default: the point's label) and
+    ends with ``notes[i]`` (default: nothing), both in parentheses after the value.
     A point flagged in ``partial`` (a period not over yet, #186) is a hollow dot.
     Escapes every label."""
     if not any(v is not None for _, v in points):
@@ -405,12 +453,15 @@ def line_chart(
             parts.append(f'<polyline class="line" points="{" ".join(run)}"/>')
     for i, (k, v) in enumerate(points):
         if v is not None:
-            behind = f" ({counts[i]} accepted)" if counts is not None else ""
+            behind = [f"{counts[i]} accepted"] if counts is not None else []
+            if notes is not None and notes[i]:
+                behind.append(notes[i])
+            tail = f" ({'; '.join(behind)})" if behind else ""
             name = titles[i] if titles is not None else k
             cls = "dot partial" if partial is not None and partial[i] else "dot"
             parts.append(
                 f'<circle class="{cls}" cx="{x(i):.1f}" cy="{y(v):.1f}" r="3.5">'
-                f"<title>{e(name)}: {e(fmt(v))}{behind}</title></circle>"
+                f"<title>{e(name)}: {e(fmt(v))}{tail}</title></circle>"
             )
     shown = sorted({0, n - 1, (n - 1) // 2}) if n > 2 else list(range(n))
     for i in shown:
@@ -647,7 +698,7 @@ def _writer_table(rep: q.Report) -> str:
             f'<tr class="{cls}"><td>{name}</td><td>{fmt_rate(r.first_try_accept_rate)}</td>'
             f"<td>{fmt_kickbacks(r.kickbacks_per_ticket)}</td>"
             f"<td>{fmt_rate(r.escalation_rate)}</td>"
-            f"<td>{fmt_cost(r.cost_per_accepted_ticket)}</td>"
+            f"<td>{fmt_plan_cost(r.cost_per_accepted_ticket)}</td>"
             f"<td>{fmt_per_accepted(r.attempt_minutes_per_accepted_ticket, unit=' min')}</td>"
             f"<td>{fmt_per_accepted(r.user_reviews_per_accepted_ticket)}</td>"
             f"<td>{fmt_duration(r.time_to_accept)}</td>"
@@ -757,6 +808,7 @@ def _spend_block(rep: q.Report) -> str:
             f"{format_cost(sub.remaining_usd)} left",
         ),
     )
+    rows += tuple(_plan_rows(sp))
     body = "".join(
         f'<tr><td>{e(a)}</td><td>{e(b)}</td><td class="muted">{e(c)}</td></tr>' for a, b, c in rows
     )
@@ -765,6 +817,55 @@ def _spend_block(rep: q.Report) -> str:
         '<div class="scroll"><table><tr><th>Who</th><th>Spend in range</th><th>Notes</th>'
         f"</tr>{body}</table></div></section>"
     )
+
+
+def _plan_rows(sp: q.SpendSplit) -> list[tuple[str, str, str]]:
+    """#170: the flat-fee plan side of the spend block: the plan calls in the range at
+    their share of the plan's fee, then each plan month they were charged to, with its
+    fee. Nothing when no plan call is in the range."""
+    if sp.plan is None:
+        return []
+    return [
+        ("Calls on a flat-fee plan", format_cost(sp.plan.usd), fmt_plan_secondary(sp.plan)),
+        *(
+            (f"Plan fee, {_plan_month_label(m)}", format_cost(m.fee_usd), _plan_month_note(m))
+            for m in sp.plan_months
+        ),
+    ]
+
+
+def _plan_month_label(m: q.PlanMonthCost) -> str:
+    """``Dec 2026 (glm)``: the month on the plan's calendar, and the models on its plan."""
+    return f"{_MONTHS[m.month.month - 1]} {m.month.year} ({', '.join(m.models)})"
+
+
+def _plan_month_note(m: q.PlanMonthCost) -> str:
+    """#170: how much of a plan month's credits its calls have used so far."""
+    if m.unused:  # no call has a share of the fee: it is not in any figure
+        so_far = " so far" if m.partial else ""
+        return f"no plan credits recorded{so_far}: the fee shows as unused"
+    used = (
+        f"used so far: {m.credits:,.0f} credits" if m.partial else f"used: {m.credits:,.0f} credits"
+    )
+    if m.allowance_credits is not None:
+        used += f" of a {m.allowance_credits:,.0f} credit allowance"
+    return used
+
+
+def _plan_notes(rep: q.Report) -> str:
+    """#170: what an amortised plan cost means and the notes that go with it, said once
+    under the headline, and only when the page shows such a figure."""
+    means = [
+        rep.overall.cost_per_accepted_ticket,
+        *(w.cost_per_accepted_ticket for w in rep.writers),
+    ]
+    shown = any(m.plan is not None for m in means) or any(p.plan is not None for p in rep.trend)
+    if getattr(rep.spend, "plan", None) is not None or getattr(rep.spend, "plan_months", ()):
+        shown = True
+    if not shown:
+        return ""
+    items = "".join(f"<li><small>{e(n)}</small></li>" for n in PLAN_COST_NOTES)
+    return f'<div class="note"><small>{e(PLAN_COST_LEAD)}</small><ul>{items}</ul></div>'
 
 
 def has_local_writer(cfg: Any) -> bool:
@@ -869,8 +970,11 @@ def render_report(
         if any(partial)
         else ""
     )
-    cost_points = [(lbl, p.cost_per_accepted) for lbl, p in zip(labels, rep.trend, strict=True)]
-    cost = f"Cost per accepted ticket: {fmt_cost(rep.overall.cost_per_accepted_ticket)}"
+    # #170: a plan call at its share of the plan's fee; the list price is in the dot's title
+    points = rep.trend
+    cost_points = [(lbl, p.real_cost_per_accepted) for lbl, p in zip(labels, points, strict=True)]
+    notes = [fmt_plan_secondary(p.plan, p.accepted) if p.plan is not None else "" for p in points]
+    cost = f"Cost per accepted ticket: {fmt_plan_cost(rep.overall.cost_per_accepted_ticket)}"
     headline = (
         f'<p class="headline">Solved locally: {fmt_rate(rep.local_share)} · {cost}</p>'
         if show_local
@@ -885,6 +989,7 @@ def render_report(
             counts=counts,
             titles=titles,
             partial=partial,
+            notes=notes,
         )
         + caption
         + "</div>"
@@ -912,10 +1017,13 @@ def render_report(
         "accepted change costs. Dropped tickets are left out; failed exploration attempts "
         "never count against a model. The last three writer columns count tickets by the "
         "model that wrote the accepted change and what happened after you merged it. "
-        "Cost per accepted ticket (here, in the tables and in the trend) counts calls on a "
-        "flat-fee plan at their list price, though they cost nothing extra.</p>"
+        "Cost per accepted ticket (the headline, the Writers table and the trend) counts "
+        "a call on a flat-fee plan at its share of the plan's monthly fee, with its list "
+        "price beside it; the pipeline table and the head-to-head count plan calls at "
+        "list price.</p>"
         + _form(rep.filter, rep.bucket, opts)
         + headline
+        + _plan_notes(rep)
         + (render_resources_block(resources) if resources is not None else "")
         + _spend_block(rep)
         + "<h2>Writers</h2>"
@@ -967,12 +1075,15 @@ def metrics_routes(
         filt, bucket = parse_filter(request.query_params)
         store = open_store(store_path)
         try:
+            sp = Spend(store, cfg)
             rep = q.report(
                 store,
                 filt,
                 bucket=bucket,  # type: ignore[arg-type]
                 chat_monthly_usd=cfg.spend_caps.chat_monthly_usd,
-                month=Spend(store, cfg).month_window(),  # the month the caps count
+                month=sp.month_window(),  # the month the caps count
+                models=cfg.models,  # #170: prices the flat-fee plan calls
+                tz=sp.tz,
             )
             return rep, q.filter_options(store)
         finally:

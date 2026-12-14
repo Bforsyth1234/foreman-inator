@@ -46,7 +46,11 @@ Readings shared by every metric (SPEC leaves these open; also listed in the item
 * **Ticket spend** = every attempt's ``cost_usd`` plus every non-shadow review's
   ``cost_usd`` (SPEC reviews table: review tokens and cost are "Counted in cost per
   accepted ticket"). Shadow reviews are experiment cost and never count, here or as the
-  review of record.
+  review of record. Those are list prices: a call on a flat-fee plan is recorded at
+  what it would have cost per token. #170: cost per accepted ticket (the headline,
+  the Writers table, the trend) and the spend block count each plan call at its share
+  of the plan's monthly fee (``plan_prices``) and keep the list price beside it; the
+  pipeline table and the head-to-head count plan calls at list price.
 * **After merge** (#24 / todo 47): ``post_merge_quality`` counts closed tickets by the
   model of their *accepted* attempt (the model that wrote the merged change, as
   ``metrics.quality.quality_by_model`` does), not the start model, and how many of them
@@ -83,15 +87,16 @@ Readings shared by every metric (SPEC leaves these open; also listed in the item
 from __future__ import annotations
 
 import statistics
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
-from datetime import UTC, date, datetime, time, timedelta
+from datetime import UTC, date, datetime, time, timedelta, tzinfo
 from typing import Any, Literal
 
-from foreman_inator.config import DEFAULT_CHAT_MONTHLY_USD
+from foreman_inator.config import DEFAULT_CHAT_MONTHLY_USD, ModelEndpoint
 from foreman_inator.db.store import PlanSpend, Store
 from foreman_inator.experiments import pair as pair_mod
 from foreman_inator.experiments.pair import PairRecord
+from foreman_inator.plan_quota import CallPrice, PlanMonth, PlanQuota
 
 Bucket = Literal["day", "week", "month"]
 BUCKETS: tuple[str, ...] = ("day", "week", "month")
@@ -168,14 +173,23 @@ class Rate:
 
 @dataclass(frozen=True, slots=True)
 class Mean:
-    """``total ÷ count``; ``value`` is None when count is 0."""
+    """``total ÷ count``; ``value`` is None when count is 0. ``plan`` (#170) is the
+    flat-fee plan calls behind a cost, when it has some: ``total`` and ``value`` keep
+    their list price, ``real_total`` and ``real_value`` count those calls at their
+    share of the plan's fee (the same numbers when there is none)."""
 
     total: float
     count: int
+    plan: PlanCost | None = None
     value: float | None = field(init=False)
+    real_total: float = field(init=False)
+    real_value: float | None = field(init=False)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "value", self.total / self.count if self.count else None)
+        real = self.total - self.plan.list_usd + self.plan.usd if self.plan else self.total
+        object.__setattr__(self, "real_total", real)
+        object.__setattr__(self, "real_value", real / self.count if self.count else None)
 
 
 @dataclass(frozen=True, slots=True)
@@ -228,17 +242,28 @@ class PipelineCost:
 
 @dataclass(frozen=True, slots=True)
 class TrendPoint:
+    """One trend bucket. ``spend_usd`` and ``cost_per_accepted`` are list prices;
+    ``plan`` (#170) is the bucket's flat-fee plan calls, which ``real_spend_usd`` and
+    ``real_cost_per_accepted`` count at their share of the plan's fee."""
+
     bucket: str  # ISO date of the bucket start
     accepted: int
     spend_usd: float
     local: int
+    plan: PlanCost | None = None
     cost_per_accepted: float | None = field(init=False)
     local_share: float | None = field(init=False)
+    real_spend_usd: float = field(init=False)
+    real_cost_per_accepted: float | None = field(init=False)
 
     def __post_init__(self) -> None:
         a = self.accepted
         object.__setattr__(self, "cost_per_accepted", self.spend_usd / a if a else None)
         object.__setattr__(self, "local_share", self.local / a if a else None)
+        plan = self.plan
+        real = self.spend_usd - plan.list_usd + plan.usd if plan else self.spend_usd
+        object.__setattr__(self, "real_spend_usd", real)
+        object.__setattr__(self, "real_cost_per_accepted", real / a if a else None)
 
 
 @dataclass(frozen=True, slots=True)
@@ -319,6 +344,9 @@ started AS (
              JOIN reviews r ON r.attempt_id = ra.id
              WHERE p.status = 'decided' AND p.winner_ticket_id = s.id AND r.shadow = 0)
           AS pair_loser_spend_usd,
+        (SELECT GROUP_CONCAT(lt.id) FROM pairs p JOIN tickets lt
+          ON lt.id = p.ticket_a + p.ticket_b - s.id AND lt."column" = 'dropped'
+          WHERE p.status = 'decided' AND p.winner_ticket_id = s.id) AS loser_ids,
         (SELECT COALESCE(SUM(a.seconds), 0) FROM attempts a
          WHERE a.ticket_id = s.id) AS attempt_seconds,
         (SELECT COUNT(*) FROM kickbacks k JOIN attempts ka ON ka.id = k.attempt_id
@@ -345,6 +373,145 @@ def _p(filt: MetricsFilter | None) -> dict[str, Any]:
 
 def _rate(row: Any) -> Rate:
     return Rate(int(row["num"] or 0), int(row["den"] or 0))
+
+
+# --- what a flat-fee plan call really costs (#170) --------------------------------------
+#
+# A plan call costs nothing per call: its real cost is its share of the subscription's
+# monthly fee (``plan_quota``, #169). A cost figure keeps its list-price number and
+# carries the plan calls behind it (``PlanCost``), so the real cost can be shown beside
+# the list price. Only what holds no ``PlanMonth`` goes into ``/api/metrics``: a month
+# names the plan's account.
+
+
+@dataclass(frozen=True, slots=True)
+class PlanCost:
+    """#170: the flat-fee plan calls behind one cost figure. ``list_usd`` is what they
+    are recorded at; ``usd`` is what they cost, each call's share of its month's fee
+    (``CallPrice.usd``). A call that cannot be priced keeps its list price and counts
+    in ``unpriced``; ``unrecorded`` is those with no credits recorded (a row from
+    before migration 014). ``whole_plan_usd`` is what their credits would have cost had
+    the whole monthly allowance been used (None when no call has an allowance to rate
+    it)."""
+
+    list_usd: float
+    usd: float
+    credits: float
+    calls: int
+    unpriced: int
+    unrecorded: int
+    whole_plan_usd: float | None
+
+    @property
+    def at_list_price(self) -> bool:
+        """No call could be priced: the figure is the list price, and the page says so."""
+        return self.calls > 0 and self.unpriced == self.calls
+
+
+@dataclass(frozen=True, slots=True)
+class PlanMonthCost:
+    """#170: one subscription's month behind a figure, as the spend block shows it (a
+    ``PlanMonth`` without its account). ``month`` is the first day of the month on the
+    plan's calendar."""
+
+    models: tuple[str, ...]
+    month: date
+    fee_usd: float
+    credits: float
+    allowance_credits: float | None
+    partial: bool  # the month is not over: more of the fee is still to be accounted for
+    unused: bool  # no plan credits recorded that month
+
+
+@dataclass(frozen=True, slots=True)
+class PlanPrices:
+    """#170: every plan ledger row priced once per report, for its figures to pick from:
+    ``calls`` by ledger row id, ``by_ticket`` the live rows that have a ticket (attempts
+    and non-shadow reviews: the plan rows a ticket's spend is made of), ``months`` the
+    plan months they were charged to, on the calendar of ``tz``."""
+
+    calls: dict[int, CallPrice]
+    by_ticket: dict[int, list[CallPrice]]
+    months: tuple[PlanMonth, ...]
+    tz: tzinfo | None = None
+
+
+def plan_prices(
+    store: Store,
+    models: Iterable[ModelEndpoint] = (),
+    *,
+    now: datetime | None = None,
+    tz: tzinfo | None = None,
+) -> PlanPrices:
+    """#170: the real-dollar price of every plan ledger row (``PlanQuota.prices``),
+    priced against the ``models`` that are on a flat-fee plan. Once per report, over
+    the whole ledger: a month's credits are read whole, so a call's share of the fee
+    does not depend on the filter's range. With no model on a plan every plan call
+    keeps its list price (``CallPrice.unpriced``)."""
+    rows = [en for en in store.spend_entries() if en.plan]
+    if not rows:
+        return PlanPrices({}, {}, (), tz)
+    priced = PlanQuota(store, models, tz=tz).prices(rows, now=now or store.now())
+    by_ticket: dict[int, list[CallPrice]] = {}
+    for c in priced.calls.values():
+        if c.entry.bucket == "live" and c.entry.ticket_id is not None:
+            by_ticket.setdefault(c.entry.ticket_id, []).append(c)
+    return PlanPrices(priced.calls, by_ticket, priced.months, tz)
+
+
+def _ids(joined: Any) -> list[int]:
+    """``GROUP_CONCAT`` output (``"3,1,2"``; NULL or ``''`` when there is none) → ids."""
+    return [int(x) for x in str(joined or "").split(",") if x]
+
+
+def _plan_cost(calls: Iterable[CallPrice]) -> PlanCost | None:
+    """The plan calls among ``calls`` as a ``PlanCost``; None when there is none."""
+    plan = [c for c in calls if c.entry.plan]
+    if not plan:
+        return None
+    whole: float | None = None
+    for c in plan:
+        rate = c.month.allowance_rate if c.month is not None else None
+        if rate is not None and c.entry.credits:
+            whole = (whole or 0.0) + c.entry.credits * rate
+    return PlanCost(
+        list_usd=sum(c.entry.cost_usd for c in plan),
+        usd=sum(c.usd for c in plan),
+        credits=sum(c.entry.credits or 0.0 for c in plan),
+        calls=len(plan),
+        unpriced=sum(c.unpriced for c in plan),
+        unrecorded=sum(1 for c in plan if c.entry.credits is None),
+        whole_plan_usd=whole,
+    )
+
+
+def _ticket_plan(prices: PlanPrices | None, tickets: Iterable[int]) -> PlanCost | None:
+    """The plan calls charged to these tickets, or None (nothing is priced, or no plan
+    call behind them)."""
+    if prices is None:
+        return None
+    return _plan_cost(c for t in tickets for c in prices.by_ticket.get(t, ()))
+
+
+def _month_cost(m: PlanMonth, tz: tzinfo | None) -> PlanMonthCost:
+    """A ``PlanMonth`` for display and the JSON. The month is read on the plan's
+    calendar: ``start`` is UTC and can fall on the previous day there."""
+    local = m.start.astimezone(tz) if tz is not None else m.start.astimezone()
+    return PlanMonthCost(
+        models=m.models,
+        month=local.date().replace(day=1),
+        fee_usd=m.fee_usd,
+        credits=m.credits,
+        allowance_credits=m.allowance_credits,
+        partial=m.partial,
+        unused=m.unused,
+    )
+
+
+def _months_of(calls: Iterable[CallPrice], prices: PlanPrices) -> tuple[PlanMonthCost, ...]:
+    """The plan months ``calls`` were charged to, in ``PlanQuota``'s order."""
+    used = {c.month for c in calls if c.month is not None}
+    return tuple(_month_cost(m, prices.tz) for m in prices.months if m in used)
 
 
 # --- the 6 core metrics ---------------------------------------------------------------
@@ -425,7 +592,9 @@ def escalation_rate(store: Store, filt: MetricsFilter | None = None) -> Rate:
     return _rate(store.query(sql, _p(filt))[0])
 
 
-def cost_per_accepted_ticket(store: Store, filt: MetricsFilter | None = None) -> Mean:
+def cost_per_accepted_ticket(
+    store: Store, filt: MetricsFilter | None = None, *, prices: PlanPrices | None = None
+) -> Mean:
     """Cost per accepted ticket.
 
     SPEC: "Total spend on all attempts ÷ accepted tickets, including the failed attempts".
@@ -437,13 +606,19 @@ def cost_per_accepted_ticket(store: Store, filt: MetricsFilter | None = None) ->
     winner also carries its losing sibling's spend (attempts plus non-shadow reviews,
     through ``pairs``): the loser is dropped, so without this its spend would vanish
     from every metric, and the head-to-head is what bought the accepted change.
+
+    #170: with ``prices``, the flat-fee plan calls behind the figure (those tickets'
+    and their pair losers') ride along in ``Mean.plan``: ``value`` stays at list
+    price, ``real_value`` counts each of them at its share of the plan's fee.
     """
     sql = _STARTED + (
-        "SELECT COALESCE(SUM(spend_usd + pair_loser_spend_usd), 0) AS total, COUNT(*) AS n"
+        "SELECT COALESCE(SUM(spend_usd + pair_loser_spend_usd), 0) AS total, COUNT(*) AS n,"
+        " GROUP_CONCAT(id) AS ids, GROUP_CONCAT(loser_ids) AS loser_ids"
         " FROM started WHERE closed"
     )
     row = store.query(sql, _p(filt))[0]
-    return Mean(float(row["total"]), int(row["n"]))
+    plan = _ticket_plan(prices, _ids(row["ids"]) + _ids(row["loser_ids"]))
+    return Mean(float(row["total"]), int(row["n"]), plan)
 
 
 def attempt_minutes_per_accepted_ticket(store: Store, filt: MetricsFilter | None = None) -> Mean:
@@ -612,7 +787,11 @@ FROM started WHERE closed
 
 
 def trend(
-    store: Store, filt: MetricsFilter | None = None, *, bucket: Bucket = "week"
+    store: Store,
+    filt: MetricsFilter | None = None,
+    *,
+    bucket: Bucket = "week",
+    prices: PlanPrices | None = None,
 ) -> list[TrendPoint]:
     """Both trend lines, one point per bucket (``day``, ``week`` from Monday, ``month``).
 
@@ -627,17 +806,27 @@ def trend(
     Buckets with no accepted ticket between the first and the last are filled with an
     empty point (value None) so the x axis is evenly spaced in time. The date range
     still selects tickets by ``created_at``, like every other metric.
+
+    #170: with ``prices``, each bucket's flat-fee plan calls ride along in
+    ``TrendPoint.plan``, for its real cost (``real_cost_per_accepted``).
     """
     if bucket not in _BUCKET_SQL:
         raise ValueError(f"bucket must be one of {BUCKETS}")
     sql = _STARTED + (
         f"SELECT {_bucket_sql(bucket, 'done_at')} AS bucket, COUNT(*) AS accepted,"
         " COALESCE(SUM(spend_usd + pair_loser_spend_usd), 0) AS spend,"
-        " COALESCE(SUM(accepted_local), 0) AS local"
+        " COALESCE(SUM(accepted_local), 0) AS local,"
+        " GROUP_CONCAT(id) AS ids, GROUP_CONCAT(loser_ids) AS loser_ids"
         " FROM started WHERE closed AND done_at IS NOT NULL GROUP BY 1 ORDER BY 1"
     )
     found = {
-        r["bucket"]: TrendPoint(r["bucket"], int(r["accepted"]), float(r["spend"]), int(r["local"]))
+        r["bucket"]: TrendPoint(
+            r["bucket"],
+            int(r["accepted"]),
+            float(r["spend"]),
+            int(r["local"]),
+            _ticket_plan(prices, _ids(r["ids"]) + _ids(r["loser_ids"])),
+        )
         for r in store.query(sql, _p(filt))
     }
     if not found:
@@ -789,6 +978,11 @@ class SpendSplit:
     chat_turns_by_status: dict[str, int]  # finished / aborted / ... / running (NULL)
     chat_fallback_turns: int
     chat_subcap: ChatSubCap
+    # #170: the flat-fee plan rows in the range, each at its share of its plan's fee
+    # (None: no prices given, or no plan call in range), and the plan months they were
+    # charged to. The sums above stay metered calls at list price.
+    plan: PlanCost | None = None
+    plan_months: tuple[PlanMonthCost, ...] = ()
     live_usd: float = field(init=False)  # tickets + chat: what daily/monthly caps see
     total_usd: float = field(init=False)
 
@@ -831,18 +1025,23 @@ class ChatStatus:
         return out + (" [chat sub-cap reached]" if self.chat_blocked else "")
 
 
-# led: plan = 0 ledger rows in the range, each with the repo it belongs to.
+# led: ledger rows in the range, each with the repo it belongs to. A template: ``plan``
+# picks the rows and ``id`` names an extra column.
 _LEDGER = """
 led AS (
-    SELECT l.bucket, l.cost_usd, l.created_at, l.chat_session_id,
+    SELECT {id}l.bucket, l.cost_usd, l.created_at, l.chat_session_id,
            COALESCE(cs.repo, t.repo) AS repo
     FROM spend_ledger l
     LEFT JOIN chat_sessions cs ON cs.id = l.chat_session_id
     LEFT JOIN tickets t ON t.id = l.ticket_id
-    WHERE l.plan = 0
+    WHERE l.plan = {plan}
       AND (:since IS NULL OR l.created_at >= :since)
       AND (:until IS NULL OR l.created_at < :until)
 )"""
+#: Metered rows, at list price: what the caps count (plan calls are not in the caps).
+_METERED = _LEDGER.format(id="", plan=0)
+#: Flat-fee plan rows, each with its ledger row id (#170: ``_plan_in_range`` prices them).
+_PLAN_ROWS = _LEDGER.format(id="l.id, ", plan=1)
 
 _SPLIT_SUMS = """
     COALESCE(SUM(CASE WHEN bucket = 'live' AND chat_session_id IS NULL
@@ -860,10 +1059,17 @@ def _ts(value: datetime) -> str:
 
 
 def _split_sums(store: Store, params: dict[str, Any]) -> tuple[float, float, float]:
-    sql = "WITH " + _LEDGER + "\nSELECT" + _SPLIT_SUMS + " FROM led"
+    sql = "WITH " + _METERED + "\nSELECT" + _SPLIT_SUMS + " FROM led"
     sql += " WHERE (:repo IS NULL OR repo = :repo)"
     r = store.query(sql, params)[0]
     return float(r["tickets"]), float(r["chat"]), float(r["experiments"])
+
+
+def _plan_in_range(store: Store, prices: PlanPrices, params: dict[str, Any]) -> list[CallPrice]:
+    """#170: the flat-fee plan ledger rows in the filter's range, picked as the spend
+    block picks its metered rows (``created_at``, repo), each with its price."""
+    sql = "WITH " + _PLAN_ROWS + "\nSELECT id FROM led WHERE (:repo IS NULL OR repo = :repo)"
+    return [prices.calls[int(r["id"])] for r in store.query(sql, params)]
 
 
 def utc_month(now: datetime) -> tuple[datetime, datetime]:
@@ -894,10 +1100,16 @@ def spend_split(
     *,
     chat_monthly_usd: float = DEFAULT_CHAT_MONTHLY_USD,
     month: tuple[datetime, datetime] | None = None,
+    prices: PlanPrices | None = None,
 ) -> SpendSplit:
     """Live ticket spend vs chat spend vs experiments in the filter's range (ledger
     ``created_at``; repo applies, model ignored), chat sessions and turns started in the
-    range, turns that used the cloud fallback, and the chat sub-cap for ``month``."""
+    range, turns that used the cloud fallback, and the chat sub-cap for ``month``.
+
+    #170: with ``prices``, the flat-fee plan ledger rows in the range are picked too and
+    priced: ``plan`` is what they cost, each at its share of its plan's monthly fee,
+    with the plan months they were charged to (``plan_months``). The three sums stay
+    metered calls (plan calls are not in the caps)."""
     params = _p(filt)
     tickets, chat, experiments = _split_sums(store, params)
     in_range = (
@@ -933,6 +1145,7 @@ def spend_split(
           AND l.model IS NOT NULL AND l.model != ct.model)""",
         params,
     )[0]["n"]
+    in_plan = _plan_in_range(store, prices, params) if prices is not None else []
     return SpendSplit(
         tickets_usd=tickets,
         chat_usd=chat,
@@ -942,6 +1155,8 @@ def spend_split(
         chat_turns_by_status=by_status,
         chat_fallback_turns=int(fallback),
         chat_subcap=chat_subcap(store, chat_monthly_usd=chat_monthly_usd, month=month),
+        plan=_plan_cost(in_plan),
+        plan_months=_months_of(in_plan, prices) if prices is not None else (),
     )
 
 
@@ -949,12 +1164,13 @@ def spend_trend(
     store: Store, filt: MetricsFilter | None = None, *, bucket: Bucket = "week"
 ) -> list[SpendPoint]:
     """The spend split per ``day`` / ``week`` (from Monday) / ``month`` of the ledger
-    row's ``created_at`` (UTC); empty buckets between the first and last are filled."""
+    row's ``created_at`` (UTC); empty buckets between the first and last are filled.
+    Metered rows only, as the spend block's sums."""
     if bucket not in _BUCKET_SQL:
         raise ValueError(f"bucket must be one of {BUCKETS}")
     sql = (
         "WITH "
-        + _LEDGER
+        + _METERED
         + f"\nSELECT {_bucket_sql(bucket, 'created_at')} AS bucket,"
         + _SPLIT_SUMS
         + " FROM led WHERE (:repo IS NULL OR repo = :repo) GROUP BY 1 ORDER BY 1"
@@ -1043,13 +1259,13 @@ class Report:
     pairs: list[PairRecord] = field(default_factory=list)
 
 
-def writer_row(store: Store, filt: MetricsFilter) -> WriterRow:
+def writer_row(store: Store, filt: MetricsFilter, *, prices: PlanPrices | None = None) -> WriterRow:
     return WriterRow(
         model=filt.model,
         first_try_accept_rate=first_try_accept_rate(store, filt),
         kickbacks_per_ticket=kickbacks_per_ticket(store, filt),
         escalation_rate=escalation_rate(store, filt),
-        cost_per_accepted_ticket=cost_per_accepted_ticket(store, filt),
+        cost_per_accepted_ticket=cost_per_accepted_ticket(store, filt, prices=prices),
         attempt_minutes_per_accepted_ticket=attempt_minutes_per_accepted_ticket(store, filt),
         user_reviews_per_accepted_ticket=user_reviews_per_accepted_ticket(store, filt),
         time_to_accept=time_to_accept(store, filt),
@@ -1066,27 +1282,38 @@ def report(
     bucket: Bucket = "week",
     chat_monthly_usd: float = DEFAULT_CHAT_MONTHLY_USD,
     month: tuple[datetime, datetime] | None = None,
+    models: Iterable[ModelEndpoint] | None = None,
+    tz: tzinfo | None = None,
 ) -> Report:
     """Every metric for the filter: an overall row plus one row per writer model, one
     row per reviewer model, the pipeline comparison and the trend lines, plus the spend
-    split (#60; ``chat_monthly_usd`` and ``month`` are for its chat sub-cap)."""
+    split (#60; ``chat_monthly_usd`` and ``month`` are for its chat sub-cap).
+
+    #170: with ``models`` (the configured ones), every flat-fee plan call is priced
+    once (``plan_prices``, on the calendar of ``tz``) for the figures that count a
+    plan call at its share of the plan's fee: cost per accepted ticket (the overall
+    and the Writers rows, the trend) and the spend block. Without ``models``, and
+    wherever no plan call is behind a figure, it is as recorded (list price)."""
     filt = filt or MetricsFilter()
     opts = filter_options(store)
     writers: Sequence[str] = [filt.model] if filt.model else opts.writer_models
     reviewers: Sequence[str] = [filt.model] if filt.model else opts.reviewer_models
+    prices = plan_prices(store, models, tz=tz) if models else None
     return Report(
         filter=filt,
         bucket=bucket,
-        overall=writer_row(store, filt),
-        writers=[writer_row(store, filt.with_model(m)) for m in writers],
+        overall=writer_row(store, filt, prices=prices),
+        writers=[writer_row(store, filt.with_model(m), prices=prices) for m in writers],
         reviewers=[
             ReviewerRow(m, reviewer_miss_rate(store, filt.with_model(m))) for m in reviewers
         ],
         pipeline=writer_reviewer_vs_strong_writer(store, filt),
         local_share=local_share(store, filt),
-        trend=trend(store, filt, bucket=bucket),
+        trend=trend(store, filt, bucket=bucket, prices=prices),
         recent=recent_tickets(store, filt),
-        spend=spend_split(store, filt, chat_monthly_usd=chat_monthly_usd, month=month),
+        spend=spend_split(
+            store, filt, chat_monthly_usd=chat_monthly_usd, month=month, prices=prices
+        ),
         spend_trend=spend_trend(store, filt, bucket=bucket),
         pairs=pair_record(store, filt),
     )
@@ -1210,6 +1437,9 @@ __all__ = [
     "Mean",
     "MetricsFilter",
     "PipelineCost",
+    "PlanCost",
+    "PlanMonthCost",
+    "PlanPrices",
     "PostMerge",
     "Rate",
     "RecentTicket",
